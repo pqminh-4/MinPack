@@ -163,7 +163,7 @@ $NotesEn
 ---
 
 ### 📦 Tệp đính kèm (Windows 10/11 64-bit)
-- **`$setupName`** *(Khuyên dùng — 0 UAC, 0 NSIS)*: Bộ cài đặt 1 tệp thuần Rust tự cài vào `%LOCALAPPDATA%\Programs\MinPack`, tạo Start Menu, thêm `mpk` vào PATH và đăng ký Menu chuột phải Windows.
+- **`$setupName`** *(Khuyên dùng — 0 UAC, 0 NSIS, 0% WebView2)*: Bộ cài đặt & gỡ cài đặt 1 tệp thuần Rust (**Native Iced 0.14 `tiny-skia` • Frameless COSMIC Aurora + Windows 11 Mica/Acrylic**) hỗ trợ song ngữ VI/EN, đổi Sáng/Tối, tùy chỉnh thư mục/phím tắt/PATH/Menu chuột phải, tiến độ giải nén Zstd trực tiếp và tự nâng cấp giữ nguyên cấu hình.
 - **`$zipName`**: Bộ Portable đầy đủ (`MinPack.exe`, `mpk.exe`, `minpack_shell_win.dll`, `AppxManifest.xml`, `register-win11-shell.ps1`).
 - **`MinPack.exe`** & **`mpk.exe`**: Tệp chạy độc lập.
 - **`latest.json`** + **`latest.json.sig`**: Manifest song ngữ VI/EN đã ký số **Ed25519** + kiểm chứng **SHA-256 & BLAKE3** cho hệ thống Tự động Cập nhật trong ứng dụng.
@@ -180,7 +180,7 @@ if (-not $SkipGitPush) {
     git add -A
     $dirty = git status --porcelain
     if ($dirty) {
-        git commit -m "release: MinPack $tag (Ed25519 Auto-Update + Pure-Rust 1-File Setup)"
+        git commit -m "release: MinPack $tag (Native Iced Frameless Mica Setup UI + Ed25519 Auto-Update)"
     }
     git push origin main
     if ($LASTEXITCODE -ne 0) { throw "git push failed!" }
@@ -198,7 +198,7 @@ for ($attempt = 1; $attempt -le 4; $attempt++) {
         $manifestSigPath `
         $sumsPath `
         --repo $Repo `
-        --title "MinPack $tag — Native Rust Iced 0.14 (Auto-Update + 1-File Setup)" `
+        --title "MinPack $tag — Native Rust Iced 0.14 (Frameless Mica Setup UI + Auto-Update)" `
         --notes-file $notesPath `
         --latest
     if ($LASTEXITCODE -eq 0) {

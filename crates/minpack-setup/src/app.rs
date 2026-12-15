@@ -1,0 +1,1421 @@
+//! Frameless Native Iced 0.14 (`tiny-skia`) Installer & Maintenance Application.
+
+use crate::backdrop::{
+    AuroraBackdrop, AuroraProgressBar, ChromeGlyph, ChromeIcon, SpinnerIconHalo, StepStatusDot,
+    StepVisualState, SuccessHeroBadge,
+};
+use crate::engine::{
+    APP_VERSION, ExistingInstall, InstallAction, InstallOptions, ProgressEvent, SetupArgs,
+    UninstallOptions, available_disk_space, classify_install_action, compressed_payload_bytes,
+    detect_existing_install, format_bytes, format_speed, launch_minpack, open_folder_native,
+    required_disk_bytes, run_install_with_progress, run_uninstall_with_progress,
+    spawn_self_cleanup_worker,
+};
+use crate::i18n::Lang;
+use crate::theme::{self, Palette, SetupTheme};
+use crate::win_chrome;
+use iced::widget::{
+    Column, Container, Row, Space, button, canvas, checkbox, column, container, image, mouse_area,
+    row, stack, text, text_input,
+};
+use iced::{
+    Alignment, Element, Font, Length, Padding, Size, Subscription, Task, Theme, font, time, window,
+};
+
+const FONT_BOLD: Font = Font {
+    weight: font::Weight::Bold,
+    ..Font::DEFAULT
+};
+const FONT_SEMIBOLD: Font = Font {
+    weight: font::Weight::Semibold,
+    ..Font::DEFAULT
+};
+
+fn decode_hero_icon() -> image::Handle {
+    let img = ::image::load_from_memory(HERO_ICON_PNG)
+        .expect("embedded hero PNG")
+        .to_rgba8();
+    let (w, h) = img.dimensions();
+    image::Handle::from_rgba(w, h, img.into_raw())
+}
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::Duration;
+
+const HERO_ICON_PNG: &[u8] = include_bytes!("../../minpack-ui/assets/icons/128x128@2x.png");
+pub const WINDOW_WIDTH: f32 = 580.0;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Screen {
+    Welcome,
+    UninstallConfirm,
+    Running { is_uninstall: bool },
+    Finished {
+        is_uninstall: bool,
+        target_dir: PathBuf,
+        created_start_menu: bool,
+        created_desktop: bool,
+        added_to_path: bool,
+        registered_context_menu: bool,
+        needs_self_cleanup_worker: bool,
+    },
+    Error {
+        message: String,
+        was_uninstall: bool,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub enum Message {
+    ChromeReady(bool),
+    DragWindow,
+    MinimizeWindow,
+    CloseWindow,
+    SetLang(Lang),
+    ToggleTheme,
+    ToggleCustomize,
+    TargetDirChanged(String),
+    BrowseFolder,
+    FolderPicked(Option<PathBuf>),
+    ToggleStartMenu(bool),
+    ToggleDesktop(bool),
+    TogglePath(bool),
+    ToggleContextMenu(bool),
+    ToggleRemoveUserData(bool),
+    ToggleLaunchAfter(bool),
+    GoToUninstall,
+    StartInstall,
+    StartUninstall,
+    Tick,
+    OpenInstalledFolder,
+    FinishAndExit,
+    RetryFromError,
+}
+
+#[derive(Debug, Clone)]
+struct StepItem {
+    state: StepVisualState,
+    right_note: String,
+}
+
+pub struct SetupApp {
+    args: SetupArgs,
+    screen: Screen,
+    lang: Lang,
+    theme: SetupTheme,
+    translucent: bool,
+    hero_handle: image::Handle,
+
+    existing: Option<ExistingInstall>,
+    action: InstallAction,
+
+    // Express & Custom options
+    customize_expanded: bool,
+    target_dir_input: String,
+    free_space_bytes: Option<u64>,
+    create_start_menu: bool,
+    create_desktop: bool,
+    add_to_path: bool,
+    register_context_menu: bool,
+
+    // Uninstall & Completion options
+    remove_user_data: bool,
+    launch_after_finish: bool,
+
+    // Running state
+    progress: f32,
+    current_file: String,
+    current_file_size: u64,
+    speed_bps: f64,
+    steps: Vec<StepItem>,
+    anim_phase: f32,
+    rx: Option<Arc<Mutex<mpsc::Receiver<ProgressEvent>>>>,
+    preview_mode: bool,
+}
+
+impl SetupApp {
+    pub fn initial_height(args: &SetupArgs) -> f32 {
+        match args.preview.as_deref() {
+            Some("expanded") => 545.0,
+            Some("progress") => 425.0,
+            Some("done") => 440.0,
+            Some("uninstall") => 460.0,
+            _ if args.uninstall => 460.0,
+            _ => 385.0,
+        }
+    }
+
+    pub fn boot(args: SetupArgs) -> (Self, Task<Message>) {
+        let existing = detect_existing_install();
+        let action = classify_install_action(existing.as_ref(), APP_VERSION);
+
+        let initial_target = if args.target_dir_explicit {
+            args.target_dir.clone()
+        } else if let Some(ref ex) = existing {
+            ex.install_dir.clone()
+        } else {
+            args.target_dir.clone()
+        };
+
+        let free_space_bytes = available_disk_space(&initial_target);
+        let mut lang = Lang::detect();
+        let mut theme = SetupTheme::CosmicAurora;
+        let mut customize_expanded = false;
+        let mut preview_mode = false;
+        let mut progress = 0.0f32;
+        let mut current_file = String::new();
+        let mut current_file_size = 0u64;
+        let mut speed_bps = 0.0f64;
+        let mut steps = Vec::new();
+
+        let screen = if let Some(ref p) = args.preview {
+            preview_mode = true;
+            lang = Lang::Vi;
+            match p.as_str() {
+                "expanded" => {
+                    customize_expanded = true;
+                    Screen::Welcome
+                }
+                "progress" => {
+                    progress = 0.68;
+                    current_file = "MinPack.exe".into();
+                    current_file_size = 37_800_000;
+                    speed_bps = 184.0 * 1024.0 * 1024.0;
+                    steps = vec![
+                        StepItem {
+                            state: StepVisualState::Done,
+                            right_note: lang.step_done().into(),
+                        },
+                        StepItem {
+                            state: StepVisualState::Active,
+                            right_note: "MinPack.exe".into(),
+                        },
+                        StepItem {
+                            state: StepVisualState::Pending,
+                            right_note: String::new(),
+                        },
+                        StepItem {
+                            state: StepVisualState::Pending,
+                            right_note: String::new(),
+                        },
+                    ];
+                    Screen::Running {
+                        is_uninstall: false,
+                    }
+                }
+                "done" => Screen::Finished {
+                    is_uninstall: false,
+                    target_dir: initial_target.clone(),
+                    created_start_menu: true,
+                    created_desktop: true,
+                    added_to_path: true,
+                    registered_context_menu: true,
+                    needs_self_cleanup_worker: false,
+                },
+                "uninstall" => {
+                    theme = SetupTheme::SwissPorcelain;
+                    Screen::UninstallConfirm
+                }
+                _ => Screen::Welcome,
+            }
+        } else if args.uninstall {
+            Screen::UninstallConfirm
+        } else {
+            Screen::Welcome
+        };
+
+        let app = Self {
+            args,
+            screen,
+            lang,
+            theme,
+            translucent: false,
+            hero_handle: decode_hero_icon(),
+            existing,
+            action,
+            customize_expanded,
+            target_dir_input: initial_target.display().to_string(),
+            free_space_bytes,
+            create_start_menu: true,
+            create_desktop: true,
+            add_to_path: true,
+            register_context_menu: true,
+            remove_user_data: false,
+            launch_after_finish: true,
+            progress,
+            current_file,
+            current_file_size,
+            speed_bps,
+            steps,
+            anim_phase: 0.0,
+            rx: None,
+            preview_mode,
+        };
+
+        let is_dark = app.theme.is_dark();
+        let target_h = app.desired_height();
+        let boot_task = Task::batch([
+            win_chrome::apply_frameless_chrome(is_dark, Message::ChromeReady),
+            resize_window(target_h),
+        ]);
+        (app, boot_task)
+    }
+
+    pub fn title(&self) -> String {
+        format!("{} v{APP_VERSION}", self.lang.window_title())
+    }
+
+    pub fn iced_theme(&self) -> Theme {
+        self.theme.iced_theme()
+    }
+
+    pub fn subscription(&self) -> Subscription<Message> {
+        if matches!(self.screen, Screen::Running { .. }) {
+            time::every(Duration::from_millis(33)).map(|_| Message::Tick)
+        } else {
+            Subscription::none()
+        }
+    }
+
+    fn desired_height(&self) -> f32 {
+        match &self.screen {
+            Screen::Welcome => {
+                let extra_banner = if self.existing.is_some() { 36.0 } else { 0.0 };
+                if self.customize_expanded {
+                    545.0 + extra_banner
+                } else {
+                    385.0 + extra_banner
+                }
+            }
+            Screen::UninstallConfirm => 460.0,
+            Screen::Running { is_uninstall } => {
+                if *is_uninstall { 390.0 } else { 425.0 }
+            }
+            Screen::Finished { is_uninstall, .. } => {
+                if *is_uninstall { 340.0 } else { 440.0 }
+            }
+            Screen::Error { .. } => 380.0,
+        }
+    }
+
+    pub fn update(&mut self, msg: Message) -> Task<Message> {
+        match msg {
+            Message::ChromeReady(translucent) => {
+                self.translucent = translucent;
+                Task::none()
+            }
+            Message::DragWindow => window::oldest().then(|id| match id {
+                Some(id) => window::drag(id),
+                None => Task::none(),
+            }),
+            Message::MinimizeWindow => window::oldest().then(|id| match id {
+                Some(id) => window::minimize(id, true),
+                None => Task::none(),
+            }),
+            Message::CloseWindow => {
+                if matches!(self.screen, Screen::Running { .. }) && !self.preview_mode {
+                    return Task::none();
+                }
+                self.exit_cleanly(false)
+            }
+            Message::SetLang(lang) => {
+                self.lang = lang;
+                Task::none()
+            }
+            Message::ToggleTheme => {
+                self.theme = self.theme.toggle();
+                win_chrome::apply_frameless_chrome(self.theme.is_dark(), Message::ChromeReady)
+            }
+            Message::ToggleCustomize => {
+                self.customize_expanded = !self.customize_expanded;
+                resize_window(self.desired_height())
+            }
+            Message::TargetDirChanged(v) => {
+                self.target_dir_input = v;
+                self.free_space_bytes = available_disk_space(&PathBuf::from(&self.target_dir_input));
+                Task::none()
+            }
+            Message::BrowseFolder => {
+                let cur = PathBuf::from(&self.target_dir_input);
+                Task::perform(
+                    async move {
+                        let mut dlg = rfd::AsyncFileDialog::new();
+                        if cur.exists() {
+                            dlg = dlg.set_directory(&cur);
+                        }
+                        dlg.pick_folder().await.map(|h| h.path().to_path_buf())
+                    },
+                    Message::FolderPicked,
+                )
+            }
+            Message::FolderPicked(Some(path)) => {
+                let chosen = if path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().eq_ignore_ascii_case("MinPack"))
+                    .unwrap_or(false)
+                {
+                    path
+                } else {
+                    path.join("MinPack")
+                };
+                self.free_space_bytes = available_disk_space(&chosen);
+                self.target_dir_input = chosen.display().to_string();
+                Task::none()
+            }
+            Message::FolderPicked(None) => Task::none(),
+            Message::ToggleStartMenu(v) => {
+                self.create_start_menu = v;
+                Task::none()
+            }
+            Message::ToggleDesktop(v) => {
+                self.create_desktop = v;
+                Task::none()
+            }
+            Message::TogglePath(v) => {
+                self.add_to_path = v;
+                Task::none()
+            }
+            Message::ToggleContextMenu(v) => {
+                self.register_context_menu = v;
+                Task::none()
+            }
+            Message::ToggleRemoveUserData(v) => {
+                self.remove_user_data = v;
+                Task::none()
+            }
+            Message::ToggleLaunchAfter(v) => {
+                self.launch_after_finish = v;
+                Task::none()
+            }
+            Message::GoToUninstall => {
+                self.screen = Screen::UninstallConfirm;
+                resize_window(self.desired_height())
+            }
+            Message::StartInstall => {
+                if self.preview_mode {
+                    return Task::none();
+                }
+                let target = PathBuf::from(self.target_dir_input.trim());
+                let opts = InstallOptions {
+                    target_dir: if target.as_os_str().is_empty() {
+                        crate::engine::default_install_dir()
+                    } else {
+                        target
+                    },
+                    create_start_menu: self.create_start_menu,
+                    create_desktop: self.create_desktop,
+                    add_to_path: self.add_to_path,
+                    register_context_menu: self.register_context_menu,
+                };
+                self.begin_worker(false, Some(opts), None)
+            }
+            Message::StartUninstall => {
+                if self.preview_mode {
+                    return Task::none();
+                }
+                let target = PathBuf::from(self.target_dir_input.trim());
+                let opts = UninstallOptions {
+                    target_dir: if target.as_os_str().is_empty() {
+                        crate::engine::default_install_dir()
+                    } else {
+                        target
+                    },
+                    remove_user_data: self.remove_user_data,
+                };
+                self.begin_worker(true, None, Some(opts))
+            }
+            Message::Tick => {
+                self.anim_phase += 0.033;
+                let mut resize_needed = false;
+                let drained: Vec<ProgressEvent> = if let Some(ref rx_arc) = self.rx {
+                    if let Ok(rx) = rx_arc.lock() {
+                        let mut out = Vec::new();
+                        while let Ok(ev) = rx.try_recv() {
+                            out.push(ev);
+                        }
+                        out
+                    } else {
+                        Vec::new()
+                    }
+                } else {
+                    Vec::new()
+                };
+
+                for ev in drained {
+                    match ev {
+                        ProgressEvent::StepStarted { step, detail } => {
+                            if let Some(item) = self.steps.get_mut(step) {
+                                item.state = StepVisualState::Active;
+                                item.right_note = detail;
+                            }
+                        }
+                        ProgressEvent::ExtractionProgress {
+                            fraction,
+                            current_file,
+                            file_size_bytes,
+                            speed_bps,
+                        } => {
+                            self.progress = fraction.clamp(self.progress, 1.0);
+                            if !current_file.is_empty() {
+                                self.current_file = current_file;
+                            }
+                            if file_size_bytes > 0 {
+                                self.current_file_size = file_size_bytes;
+                            }
+                            if speed_bps > 0.0 {
+                                self.speed_bps = speed_bps;
+                            }
+                        }
+                        ProgressEvent::StepFinished { step } => {
+                            if let Some(item) = self.steps.get_mut(step) {
+                                item.state = StepVisualState::Done;
+                                item.right_note = self.lang.step_done().to_string();
+                            }
+                        }
+                        ProgressEvent::Completed {
+                            is_uninstall,
+                            target_dir,
+                            created_start_menu,
+                            created_desktop,
+                            added_to_path,
+                            registered_context_menu,
+                            needs_self_cleanup_worker,
+                        } => {
+                            self.progress = 1.0;
+                            self.rx = None;
+                            self.screen = Screen::Finished {
+                                is_uninstall,
+                                target_dir,
+                                created_start_menu,
+                                created_desktop,
+                                added_to_path,
+                                registered_context_menu,
+                                needs_self_cleanup_worker,
+                            };
+                            resize_needed = true;
+                        }
+                        ProgressEvent::Failed(err) => {
+                            let was_uninstall =
+                                matches!(self.screen, Screen::Running { is_uninstall: true });
+                            self.rx = None;
+                            self.screen = Screen::Error {
+                                message: err,
+                                was_uninstall,
+                            };
+                            resize_needed = true;
+                        }
+                    }
+                }
+
+                if resize_needed {
+                    resize_window(self.desired_height())
+                } else {
+                    Task::none()
+                }
+            }
+            Message::OpenInstalledFolder => {
+                if let Screen::Finished { ref target_dir, .. } = self.screen {
+                    open_folder_native(target_dir);
+                }
+                Task::none()
+            }
+            Message::FinishAndExit => self.exit_cleanly(true),
+            Message::RetryFromError => {
+                let was_uninst = matches!(
+                    self.screen,
+                    Screen::Error {
+                        was_uninstall: true,
+                        ..
+                    }
+                );
+                self.screen = if was_uninst {
+                    Screen::UninstallConfirm
+                } else {
+                    Screen::Welcome
+                };
+                resize_window(self.desired_height())
+            }
+        }
+    }
+
+    fn begin_worker(
+        &mut self,
+        is_uninstall: bool,
+        install_opts: Option<InstallOptions>,
+        uninstall_opts: Option<UninstallOptions>,
+    ) -> Task<Message> {
+        let step_count = if is_uninstall { 3 } else { 4 };
+        self.steps = (0..step_count)
+            .map(|_| StepItem {
+                state: StepVisualState::Pending,
+                right_note: String::new(),
+            })
+            .collect();
+        self.progress = 0.04;
+        self.current_file.clear();
+        self.current_file_size = 0;
+        self.speed_bps = 0.0;
+        self.screen = Screen::Running { is_uninstall };
+
+        let (tx, rx) = mpsc::channel::<ProgressEvent>();
+        self.rx = Some(Arc::new(Mutex::new(rx)));
+
+        std::thread::spawn(move || {
+            let res = if let Some(opts) = install_opts {
+                run_install_with_progress(&opts, |ev| {
+                    let _ = tx.send(ev);
+                })
+            } else if let Some(opts) = uninstall_opts {
+                run_uninstall_with_progress(&opts, |ev| {
+                    let _ = tx.send(ev);
+                })
+            } else {
+                Ok(())
+            };
+            if let Err(err) = res {
+                let _ = tx.send(ProgressEvent::Failed(err));
+            }
+        });
+
+        resize_window(self.desired_height())
+    }
+
+    fn exit_cleanly(&self, trigger_finish_actions: bool) -> Task<Message> {
+        if let Screen::Finished {
+            is_uninstall,
+            ref target_dir,
+            needs_self_cleanup_worker,
+            ..
+        } = self.screen
+        {
+            if is_uninstall && needs_self_cleanup_worker && !self.preview_mode {
+                spawn_self_cleanup_worker(target_dir);
+            } else if !is_uninstall
+                && trigger_finish_actions
+                && self.launch_after_finish
+                && !self.preview_mode
+            {
+                launch_minpack(target_dir, self.args.updated_from.as_deref());
+            }
+        }
+        iced::exit()
+    }
+
+    pub fn view(&self) -> Element<'_, Message> {
+        let p = self.theme.palette(self.translucent);
+
+        let bg = canvas(AuroraBackdrop {
+            palette: p,
+            accent_phase: self.anim_phase,
+        })
+        .width(Length::Fill)
+        .height(Length::Fill);
+
+        let body: Element<'_, Message> = match &self.screen {
+            Screen::Welcome => self.view_welcome(p),
+            Screen::UninstallConfirm => self.view_uninstall_confirm(p),
+            Screen::Running { is_uninstall } => self.view_running(p, *is_uninstall),
+            Screen::Finished {
+                is_uninstall,
+                target_dir,
+                created_start_menu,
+                created_desktop,
+                added_to_path,
+                registered_context_menu,
+                ..
+            } => self.view_finished(
+                p,
+                *is_uninstall,
+                target_dir,
+                *created_start_menu,
+                *created_desktop,
+                *added_to_path,
+                *registered_context_menu,
+            ),
+            Screen::Error { message, .. } => self.view_error(p, message),
+        };
+
+        let foreground = column![self.view_titlebar(p), body]
+            .width(Length::Fill)
+            .height(Length::Fill);
+
+        stack![bg, foreground]
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+    }
+
+    fn view_titlebar(&self, p: Palette) -> Element<'_, Message> {
+        let brand_left = mouse_area(
+            row![
+                image(self.hero_handle.clone()).width(20).height(20),
+                text(self.lang.window_title())
+                    .size(13)
+                    .font(FONT_SEMIBOLD)
+                    .color(p.text_primary),
+                container(
+                    text(format!("v{APP_VERSION}"))
+                        .size(11)
+                        .color(p.text_muted),
+                )
+                .padding([2, 7])
+                .style(move |_| theme::version_badge(p)),
+                Space::new().width(Length::Fill),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .width(Length::Fill)
+            .height(42),
+        )
+        .on_press(Message::DragWindow);
+
+        let lang_switch = container(
+            row![
+                button(text("VI").size(11))
+                    .padding([3, 8])
+                    .style(move |_, s| theme::lang_pill_button(p, self.lang == Lang::Vi, s))
+                    .on_press(Message::SetLang(Lang::Vi)),
+                button(text("EN").size(11))
+                    .padding([3, 8])
+                    .style(move |_, s| theme::lang_pill_button(p, self.lang == Lang::En, s))
+                    .on_press(Message::SetLang(Lang::En)),
+            ]
+            .spacing(2),
+        )
+        .padding(2)
+        .style(move |_| theme::lang_group_container(p));
+
+        let theme_btn = button(
+            canvas(ChromeIcon {
+                glyph: if self.theme.is_dark() {
+                    ChromeGlyph::Moon
+                } else {
+                    ChromeGlyph::Sun
+                },
+                color: p.text_secondary,
+            })
+            .width(16)
+            .height(16),
+        )
+        .padding([6, 7])
+        .style(move |_, s| theme::ghost_button(p, s))
+        .on_press(Message::ToggleTheme);
+
+        let min_btn = button(
+            canvas(ChromeIcon {
+                glyph: ChromeGlyph::Minimize,
+                color: p.text_secondary,
+            })
+            .width(14)
+            .height(14),
+        )
+        .padding([7, 9])
+        .style(move |_, s| theme::ghost_button(p, s))
+        .on_press(Message::MinimizeWindow);
+
+        let can_close = !matches!(self.screen, Screen::Running { .. }) || self.preview_mode;
+        let close_btn = button(
+            canvas(ChromeIcon {
+                glyph: ChromeGlyph::Close,
+                color: if can_close {
+                    p.text_secondary
+                } else {
+                    p.text_muted
+                },
+            })
+            .width(14)
+            .height(14),
+        )
+        .padding([7, 9])
+        .style(move |_, s| theme::close_button(p, s))
+        .on_press_maybe(can_close.then_some(Message::CloseWindow));
+
+        container(
+            row![brand_left, lang_switch, theme_btn, min_btn, close_btn]
+                .spacing(6)
+                .align_y(Alignment::Center),
+        )
+        .padding(Padding {
+            top: 0.0,
+            right: 10.0,
+            bottom: 0.0,
+            left: 16.0,
+        })
+        .height(42)
+        .width(Length::Fill)
+        .into()
+    }
+
+    fn view_welcome(&self, p: Palette) -> Element<'_, Message> {
+        let pills = row![
+            pill_tag(p, "Native Iced 0.14"),
+            pill_tag(p, "0% WebView2"),
+            pill_tag(p, self.lang.pill_no_uac()),
+        ]
+        .spacing(7);
+
+        let hero = row![
+            image(self.hero_handle.clone()).width(74).height(74),
+            column![
+                text("MinPack")
+                    .size(28)
+                    .font(FONT_BOLD)
+                    .color(p.text_primary),
+                text(self.lang.hero_subtitle())
+                    .size(13)
+                    .color(p.text_secondary),
+                Space::new().height(4),
+                pills,
+            ]
+            .spacing(4),
+        ]
+        .spacing(18)
+        .align_y(Alignment::Center);
+
+        let mut content = Column::new().spacing(14).push(hero);
+
+        // Existing install banner (Upgrade / Repair detection)
+        match &self.action {
+            InstallAction::Upgrade { from } => {
+                content = content.push(
+                    container(
+                        text(self.lang.upgrade_banner(from, APP_VERSION))
+                            .size(12)
+                            .color(p.accent),
+                    )
+                    .padding([7, 12])
+                    .width(Length::Fill)
+                    .style(move |_| container::Style {
+                        background: Some(iced::Background::Color(p.accent_soft)),
+                        border: iced::Border {
+                            color: p.accent_border,
+                            width: 1.0,
+                            radius: 9.0.into(),
+                        },
+                        ..Default::default()
+                    }),
+                );
+            }
+            InstallAction::Repair { current } => {
+                content = content.push(
+                    container(
+                        text(self.lang.installed_banner(current))
+                            .size(12)
+                            .color(p.text_secondary),
+                    )
+                    .padding([7, 12])
+                    .width(Length::Fill)
+                    .style(move |_| theme::frosted_card(p)),
+                );
+            }
+            InstallAction::Fresh => {}
+        }
+
+        // Expandable Customize Card
+        let req_str = format_bytes(required_disk_bytes());
+        let free_str = self.free_space_bytes.map(format_bytes);
+
+        let header_btn = button(
+            row![
+                text(self.lang.customize_label(self.customize_expanded))
+                    .size(13)
+                    .font(FONT_SEMIBOLD)
+                    .color(p.text_primary),
+                Space::new().width(Length::Fill),
+                if !self.customize_expanded {
+                    text(req_str.clone()).size(11.5).color(p.text_muted)
+                } else {
+                    text("").size(11.5)
+                },
+            ]
+            .align_y(Alignment::Center)
+            .width(Length::Fill),
+        )
+        .padding([4, 2])
+        .width(Length::Fill)
+        .style(move |_, s| theme::ghost_button(p, s))
+        .on_press(Message::ToggleCustomize);
+
+        let mut custom_col = Column::new().spacing(10).push(header_btn);
+
+        if self.customize_expanded {
+            let path_row = row![
+                text_input("", &self.target_dir_input)
+                    .on_input(Message::TargetDirChanged)
+                    .padding([9, 12])
+                    .size(12.5)
+                    .style(move |_, s| theme::path_input_style(p, s))
+                    .width(Length::Fill),
+                button(text(self.lang.browse_btn()).size(12.5))
+                    .padding([9, 14])
+                    .style(move |_, s| theme::secondary_button(p, s))
+                    .on_press(Message::BrowseFolder),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center);
+
+            let space_caption = text(self.lang.space_info(&req_str, free_str.as_deref()))
+                .size(11.5)
+                .color(p.text_muted);
+
+            let grid_row_1 = row![
+                container(
+                    checkbox(self.create_start_menu)
+                        .label(self.lang.opt_start_menu())
+                        .on_toggle(Message::ToggleStartMenu)
+                        .size(16)
+                        .text_size(12.5)
+                        .spacing(8)
+                        .style(move |_, s| theme::setup_checkbox(p, s)),
+                )
+                .width(Length::FillPortion(1)),
+                container(
+                    checkbox(self.create_desktop)
+                        .label(self.lang.opt_desktop())
+                        .on_toggle(Message::ToggleDesktop)
+                        .size(16)
+                        .text_size(12.5)
+                        .spacing(8)
+                        .style(move |_, s| theme::setup_checkbox(p, s)),
+                )
+                .width(Length::FillPortion(1)),
+            ]
+            .spacing(12);
+
+            let grid_row_2 = row![
+                container(
+                    checkbox(self.add_to_path)
+                        .label(self.lang.opt_path())
+                        .on_toggle(Message::TogglePath)
+                        .size(16)
+                        .text_size(12.5)
+                        .spacing(8)
+                        .style(move |_, s| theme::setup_checkbox(p, s)),
+                )
+                .width(Length::FillPortion(1)),
+                container(
+                    checkbox(self.register_context_menu)
+                        .label(self.lang.opt_context_menu())
+                        .on_toggle(Message::ToggleContextMenu)
+                        .size(16)
+                        .text_size(12.5)
+                        .spacing(8)
+                        .style(move |_, s| theme::setup_checkbox(p, s)),
+                )
+                .width(Length::FillPortion(1)),
+            ]
+            .spacing(12);
+
+            custom_col = custom_col
+                .push(path_row)
+                .push(space_caption)
+                .push(Space::new().height(2))
+                .push(grid_row_1)
+                .push(grid_row_2);
+        } else {
+            custom_col = custom_col.push(
+                text(self.target_dir_input.clone())
+                    .size(11.5)
+                    .color(p.text_muted),
+            );
+        }
+
+        content = content.push(
+            container(custom_col)
+                .padding([12, 16])
+                .width(Length::Fill)
+                .style(move |_| theme::frosted_card(p)),
+        );
+
+        content = content.push(Space::new().height(Length::Fill));
+
+        // Primary CTA Button
+        let cta_label = match &self.action {
+            InstallAction::Fresh => self.lang.install_now().to_string(),
+            InstallAction::Upgrade { .. } => self.lang.upgrade_now(APP_VERSION),
+            InstallAction::Repair { .. } => self.lang.repair_now(APP_VERSION),
+        };
+
+        let cta_btn = button(
+            container(text(cta_label).size(15).font(FONT_BOLD))
+                .width(Length::Fill)
+                .align_x(Alignment::Center),
+        )
+        .padding([12, 20])
+        .width(Length::Fill)
+        .style(move |_, s| theme::primary_cta_button(p, s))
+        .on_press(Message::StartInstall);
+
+        content = content.push(cta_btn);
+
+        // Footer license + optional Uninstall link if already installed
+        let footer: Element<'_, Message> = if self.existing.is_some() {
+            row![
+                text(self.lang.license_note())
+                    .size(11)
+                    .color(p.text_muted),
+                Space::new().width(Length::Fill),
+                button(text(self.lang.uninstall_link()).size(11.5).color(p.danger))
+                    .padding([2, 6])
+                    .style(move |_, s| theme::ghost_button(p, s))
+                    .on_press(Message::GoToUninstall),
+            ]
+            .align_y(Alignment::Center)
+            .width(Length::Fill)
+            .into()
+        } else {
+            container(
+                text(self.lang.license_note())
+                    .size(11)
+                    .color(p.text_muted),
+            )
+            .width(Length::Fill)
+            .align_x(Alignment::Center)
+            .into()
+        };
+
+        content = content.push(footer);
+
+        container(content)
+            .padding(Padding {
+                top: 20.0,
+                right: 26.0,
+                bottom: 20.0,
+                left: 26.0,
+            })
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+    }
+
+    fn view_running(&self, p: Palette, is_uninstall: bool) -> Element<'_, Message> {
+        let pct = (self.progress * 100.0).round().clamp(0.0, 100.0) as u32;
+
+        let icon_badge = stack![
+            canvas(SpinnerIconHalo {
+                phase: self.anim_phase,
+                palette: p,
+            })
+            .width(48)
+            .height(48),
+            container(image(self.hero_handle.clone()).width(30).height(30))
+                .width(48)
+                .height(48)
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center),
+        ]
+        .width(48)
+        .height(48);
+
+        let title_str = if is_uninstall {
+            self.lang.uninstalling_title().to_string()
+        } else {
+            self.lang.installing_title(APP_VERSION)
+        };
+
+        let header = row![
+            icon_badge,
+            text(title_str)
+                .size(17)
+                .font(FONT_BOLD)
+                .color(p.text_primary),
+            Space::new().width(Length::Fill),
+            text(format!("{pct}%"))
+                .size(18)
+                .font(FONT_BOLD)
+                .color(p.accent),
+        ]
+        .spacing(12)
+        .align_y(Alignment::Center)
+        .width(Length::Fill);
+
+        let bar = canvas(AuroraProgressBar {
+            progress: self.progress,
+            phase: self.anim_phase,
+            palette: p,
+        })
+        .width(Length::Fill)
+        .height(10);
+
+        let file_label = if self.current_file.is_empty() {
+            String::new()
+        } else {
+            let sz = (self.current_file_size > 0).then(|| format_bytes(self.current_file_size));
+            self.lang.extracting_file(&self.current_file, sz.as_deref())
+        };
+        let speed_label = if self.speed_bps > 1024.0 {
+            format_speed(self.speed_bps)
+        } else {
+            String::new()
+        };
+
+        let detail_row = row![
+            text(file_label).size(12).color(p.text_secondary),
+            Space::new().width(Length::Fill),
+            text(speed_label).size(12).color(p.accent),
+        ]
+        .width(Length::Fill);
+
+        // Live checklist card
+        let zstd_sz = format_bytes(compressed_payload_bytes());
+        let labels: Vec<String> = if is_uninstall {
+            self.lang.uninstall_step_labels().to_vec()
+        } else {
+            self.lang.install_step_labels(&zstd_sz).to_vec()
+        };
+
+        let mut step_col = Column::new().spacing(12);
+        for (idx, label) in labels.iter().enumerate() {
+            let item = self.steps.get(idx).cloned().unwrap_or(StepItem {
+                state: StepVisualState::Pending,
+                right_note: String::new(),
+            });
+            let text_color = match item.state {
+                StepVisualState::Done | StepVisualState::Active => p.text_primary,
+                StepVisualState::Pending => p.text_muted,
+            };
+            let note_color = match item.state {
+                StepVisualState::Done => p.success,
+                StepVisualState::Active => p.accent,
+                StepVisualState::Pending => p.text_muted,
+            };
+
+            let step_row = row![
+                canvas(StepStatusDot {
+                    state: item.state,
+                    phase: self.anim_phase,
+                    palette: p,
+                })
+                .width(18)
+                .height(18),
+                text(label.clone()).size(13).color(text_color),
+                Space::new().width(Length::Fill),
+                text(item.right_note).size(12).color(note_color),
+            ]
+            .spacing(11)
+            .align_y(Alignment::Center)
+            .width(Length::Fill);
+
+            step_col = step_col.push(step_row);
+        }
+
+        let steps_card = container(step_col)
+            .padding([16, 18])
+            .width(Length::Fill)
+            .style(move |_| theme::frosted_card(p));
+
+        let footer = container(
+            text(self.lang.running_footer())
+                .size(11.5)
+                .color(p.text_muted),
+        )
+        .width(Length::Fill)
+        .align_x(Alignment::Center);
+
+        container(
+            column![
+                header,
+                bar,
+                detail_row,
+                Space::new().height(4),
+                steps_card,
+                Space::new().height(Length::Fill),
+                footer,
+            ]
+            .spacing(11)
+            .width(Length::Fill)
+            .height(Length::Fill),
+        )
+        .padding(Padding {
+            top: 22.0,
+            right: 26.0,
+            bottom: 20.0,
+            left: 26.0,
+        })
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn view_finished(
+        &self,
+        p: Palette,
+        is_uninstall: bool,
+        target_dir: &PathBuf,
+        created_start_menu: bool,
+        created_desktop: bool,
+        added_to_path: bool,
+        registered_context_menu: bool,
+    ) -> Element<'_, Message> {
+        let badge = canvas(SuccessHeroBadge { is_error: false })
+            .width(82)
+            .height(82);
+
+        let title_str = if is_uninstall {
+            self.lang.done_uninstall_title()
+        } else {
+            self.lang.done_install_title()
+        };
+        let sub_str = if is_uninstall {
+            self.lang.done_uninstall_sub().to_string()
+        } else {
+            self.lang
+                .done_install_sub(APP_VERSION, &target_dir.display().to_string())
+        };
+
+        let mut col = Column::new()
+            .spacing(12)
+            .align_x(Alignment::Center)
+            .width(Length::Fill)
+            .push(badge)
+            .push(text(title_str).size(22).font(FONT_BOLD).color(p.text_primary))
+            .push(text(sub_str).size(12.5).color(p.text_secondary));
+
+        if !is_uninstall {
+            let mut pills = Row::new().spacing(8).align_y(Alignment::Center);
+            if created_start_menu && created_desktop {
+                pills = pills.push(done_pill(p, self.lang.pill_shortcuts()));
+            } else if created_start_menu {
+                pills = pills.push(done_pill(p, self.lang.pill_start_only()));
+            }
+            if added_to_path {
+                pills = pills.push(done_pill(p, self.lang.pill_path()));
+            }
+            if registered_context_menu {
+                pills = pills.push(done_pill(p, self.lang.pill_explorer()));
+            }
+            col = col.push(Space::new().height(4)).push(pills);
+
+            let launch_row = container(
+                checkbox(self.launch_after_finish)
+                    .label(self.lang.launch_now_check())
+                    .on_toggle(Message::ToggleLaunchAfter)
+                    .size(16)
+                    .text_size(13)
+                    .spacing(9)
+                    .style(move |_, s| theme::setup_checkbox(p, s)),
+            )
+            .width(Length::Fill)
+            .padding([6, 4]);
+            col = col.push(launch_row);
+        }
+
+        col = col.push(Space::new().height(Length::Fill));
+
+        let action_row: Element<'_, Message> = if is_uninstall {
+            row![
+                Space::new().width(Length::Fill),
+                button(text(self.lang.close_btn()).size(13.5))
+                    .padding([10, 28])
+                    .style(move |_, s| theme::solid_accent_button(p, s))
+                    .on_press(Message::FinishAndExit),
+            ]
+            .width(Length::Fill)
+            .into()
+        } else {
+            row![
+                button(text(self.lang.open_folder_btn()).size(13))
+                    .padding([10, 18])
+                    .style(move |_, s| theme::secondary_button(p, s))
+                    .on_press(Message::OpenInstalledFolder),
+                Space::new().width(Length::Fill),
+                button(text(self.lang.finish_btn()).size(13.5).font(FONT_BOLD))
+                    .padding([10, 28])
+                    .style(move |_, s| theme::solid_accent_button(p, s))
+                    .on_press(Message::FinishAndExit),
+            ]
+            .align_y(Alignment::Center)
+            .width(Length::Fill)
+            .into()
+        };
+
+        col = col.push(action_row);
+
+        container(col)
+            .padding(Padding {
+                top: 22.0,
+                right: 28.0,
+                bottom: 22.0,
+                left: 28.0,
+            })
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+    }
+
+    fn view_uninstall_confirm(&self, p: Palette) -> Element<'_, Message> {
+        let installed_ver = self
+            .existing
+            .as_ref()
+            .map(|e| e.version.as_str())
+            .unwrap_or(APP_VERSION);
+
+        let header = row![
+            image(self.hero_handle.clone()).width(50).height(50),
+            column![
+                text(self.lang.manage_title())
+                    .size(19)
+                    .font(FONT_BOLD)
+                    .color(p.text_primary),
+                text(self.lang.manage_sub(installed_ver, &self.target_dir_input))
+                    .size(12)
+                    .color(p.text_secondary),
+            ]
+            .spacing(4),
+        ]
+        .spacing(14)
+        .align_y(Alignment::Center);
+
+        let summary_card = container(
+            column![
+                bullet_row(p, self.lang.uninstall_bullet_1()),
+                bullet_row(p, self.lang.uninstall_bullet_2()),
+                bullet_row(p, self.lang.uninstall_bullet_3()),
+            ]
+            .spacing(11),
+        )
+        .padding([16, 18])
+        .width(Length::Fill)
+        .style(move |_| theme::frosted_card(p));
+
+        let data_card = container(
+            column![
+                checkbox(self.remove_user_data)
+                    .label(self.lang.remove_data_check())
+                    .on_toggle(Message::ToggleRemoveUserData)
+                    .size(16)
+                    .text_size(12.5)
+                    .spacing(9)
+                    .style(move |_, s| theme::setup_checkbox(p, s)),
+                container(
+                    text(self.lang.remove_data_hint())
+                        .size(11.5)
+                        .color(p.text_muted),
+                )
+                .padding(Padding {
+                    top: 0.0,
+                    right: 0.0,
+                    bottom: 0.0,
+                    left: 25.0,
+                }),
+            ]
+            .spacing(5),
+        )
+        .padding([14, 16])
+        .width(Length::Fill)
+        .style(move |_| theme::warning_card(p));
+
+        let actions = row![
+            button(text(self.lang.repair_btn()).size(13))
+                .padding([10, 18])
+                .style(move |_, s| theme::secondary_button(p, s))
+                .on_press(Message::StartInstall),
+            Space::new().width(Length::Fill),
+            button(text(self.lang.uninstall_btn()).size(13.5).font(FONT_BOLD))
+                .padding([10, 26])
+                .style(move |_, s| theme::danger_button(p, s))
+                .on_press(Message::StartUninstall),
+        ]
+        .align_y(Alignment::Center)
+        .width(Length::Fill);
+
+        container(
+            column![
+                header,
+                summary_card,
+                data_card,
+                Space::new().height(Length::Fill),
+                actions,
+            ]
+            .spacing(14)
+            .width(Length::Fill)
+            .height(Length::Fill),
+        )
+        .padding(Padding {
+            top: 22.0,
+            right: 26.0,
+            bottom: 22.0,
+            left: 26.0,
+        })
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
+    }
+
+    fn view_error(&self, p: Palette, err_msg: &str) -> Element<'_, Message> {
+        let badge = canvas(SuccessHeroBadge { is_error: true })
+            .width(72)
+            .height(72);
+
+        let err_card = container(text(err_msg.to_string()).size(12.5).color(p.text_primary))
+            .padding([12, 16])
+            .width(Length::Fill)
+            .style(move |_| theme::warning_card(p));
+
+        let actions = row![
+            button(text(self.lang.close_btn()).size(13))
+                .padding([10, 20])
+                .style(move |_, s| theme::secondary_button(p, s))
+                .on_press(Message::CloseWindow),
+            Space::new().width(Length::Fill),
+            button(text(self.lang.retry_btn()).size(13.5))
+                .padding([10, 24])
+                .style(move |_, s| theme::solid_accent_button(p, s))
+                .on_press(Message::RetryFromError),
+        ]
+        .width(Length::Fill);
+
+        container(
+            column![
+                badge,
+                text(self.lang.error_title()).size(19).color(p.text_primary),
+                err_card,
+                Space::new().height(Length::Fill),
+                actions,
+            ]
+            .spacing(12)
+            .align_x(Alignment::Center)
+            .width(Length::Fill)
+            .height(Length::Fill),
+        )
+        .padding([22, 26])
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
+    }
+}
+
+fn pill_tag<'a>(p: Palette, label: &'a str) -> Container<'a, Message> {
+    container(text(label).size(11).color(p.text_secondary))
+        .padding([3, 9])
+        .style(move |_| theme::micro_pill(p))
+}
+
+fn done_pill<'a>(p: Palette, label: &'a str) -> Container<'a, Message> {
+    container(text(label).size(11.5).color(p.success))
+        .padding([6, 10])
+        .style(move |_| theme::summary_pill(p))
+}
+
+fn bullet_row<'a>(p: Palette, label: &'a str) -> Element<'a, Message> {
+    row![
+        canvas(ChromeIcon {
+            glyph: ChromeGlyph::BulletDot,
+            color: p.accent,
+        })
+        .width(12)
+        .height(12),
+        text(label).size(13).color(p.text_primary),
+    ]
+    .spacing(10)
+    .align_y(Alignment::Center)
+    .into()
+}
+
+fn resize_window(height: f32) -> Task<Message> {
+    window::oldest().then(move |maybe_id| match maybe_id {
+        Some(id) => window::resize(id, Size::new(WINDOW_WIDTH, height)),
+        None => Task::none(),
+    })
+}
