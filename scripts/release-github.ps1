@@ -55,7 +55,7 @@ cargo build --release -p minpack-ui -p minpack-cli -p minpack-shell-win
 if ($LASTEXITCODE -ne 0) { throw "Release build failed!" }
 
 Write-Host "=== [5/7] Staging Portable ZIP & Building 1-File Pure-Rust Setup ===" -ForegroundColor Cyan
-$stageRoot = Join-Path $env:TEMP "minpack_release_v$Version"
+$stageRoot = Join-Path $Root "target\release-stage-v$Version"
 $bundleDir = Join-Path $stageRoot "bundle"
 if (Test-Path $stageRoot) { Remove-Item -Recurse -Force $stageRoot }
 New-Item -ItemType Directory -Force -Path (Join-Path $bundleDir "icons") | Out-Null
