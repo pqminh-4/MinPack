@@ -1,0 +1,4 @@
+LIBRARY minpack_shell_win
+EXPORTS
+    DllCanUnloadNow   PRIVATE
+    DllGetClassObject PRIVATE

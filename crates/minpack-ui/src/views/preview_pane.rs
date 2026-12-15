@@ -1,0 +1,490 @@
+//! Zero-Extract RAM Preview Inspector Panel (Images 4K/SVG, Pure-Rust PDF via hayro,
+//! Syntax-Highlighted Code via iced_highlighter, Native Markdown, Hex Dump & Mojibake Diff).
+
+use crate::app::{MinPackApp, PreviewState};
+use crate::i18n::tr;
+use crate::message::Message;
+use crate::theme::{
+    format_bytes, ghost_button, primary_button, slim_scrollable, surface_style, with_alpha,
+};
+use crate::views::icons;
+use iced::widget::{
+    button, column, container, image, markdown, row, scrollable, space, text, text_editor,
+};
+use iced::{Alignment, ContentFit, Element, Font, Length};
+
+pub fn view_preview_body<'a>(app: &'a MinPackApp, compact: bool) -> Element<'a, Message> {
+    let p = app.theme.palette();
+    let t = tr(app.lang);
+
+    let Some(_tab) = app.active_tab() else {
+        return container(
+            text(t.ram_zero_junk)
+                .size(12)
+                .color(p.text_muted),
+        )
+        .padding(16)
+        .width(Length::Fill)
+        .into();
+    };
+
+    match &app.preview {
+        PreviewState::Empty => container(
+            column![
+                icons::eye_icon(24.0, p.text_muted),
+                text(t.ram_preview_title)
+                    .size(12)
+                    .font(Font {
+                        weight: iced::font::Weight::Semibold,
+                        ..Font::DEFAULT
+                    })
+                    .color(p.text_secondary),
+                text(t.ram_zero_junk).size(11).color(p.text_muted),
+            ]
+            .spacing(6)
+            .align_x(Alignment::Center),
+        )
+        .padding(18)
+        .width(Length::Fill)
+        .align_x(Alignment::Center)
+        .style(surface_style(p.input_bg, p.border_subtle, 10.0))
+        .into(),
+
+        PreviewState::Loading { entry_name } => container(
+            column![
+                text(format!("{}...", entry_name))
+                    .size(12)
+                    .color(p.text_primary),
+                text(t.ram_zero_junk).size(11).color(p.accent),
+            ]
+            .spacing(5)
+            .align_x(Alignment::Center),
+        )
+        .padding(20)
+        .width(Length::Fill)
+        .align_x(Alignment::Center)
+        .style(surface_style(p.input_bg, p.border_subtle, 10.0))
+        .into(),
+
+        PreviewState::Error { entry_name, error } => container(
+            column![
+                text(entry_name).size(12).color(p.danger),
+                text(error).size(11).color(p.text_muted),
+            ]
+            .spacing(4),
+        )
+        .padding(12)
+        .width(Length::Fill)
+        .style(surface_style(p.danger_soft, with_alpha(p.danger, 0.35), 10.0))
+        .into(),
+
+        PreviewState::Image {
+            entry_name,
+            handle,
+            width,
+            height,
+            mime,
+            raw_size,
+            decode_ms,
+        } => {
+            let max_h = if compact { 176.0 } else { 270.0 };
+            let img_stage = container(
+                image(handle.clone())
+                    .width(Length::Fill)
+                    .height(Length::Fixed(max_h))
+                    .content_fit(ContentFit::Contain),
+            )
+            .padding(6)
+            .width(Length::Fill)
+            .style(surface_style(p.input_bg, p.border, 10.0));
+
+            let meta_row = row![
+                text(format!("{width} × {height} px"))
+                    .size(11)
+                    .font(Font::MONOSPACE)
+                    .color(p.text_primary),
+                space::horizontal(),
+                text(format!("{mime} • {} • {decode_ms} ms", format_bytes(*raw_size)))
+                    .size(10.5)
+                    .font(Font::MONOSPACE)
+                    .color(p.success),
+            ]
+            .align_y(Alignment::Center);
+
+            column![
+                row![
+                    text(entry_name)
+                        .size(12)
+                        .font(Font {
+                            weight: iced::font::Weight::Semibold,
+                            ..Font::DEFAULT
+                        })
+                        .color(p.text_primary),
+                    space::horizontal(),
+                    text("RGBA8 GPU")
+                        .size(10)
+                        .font(Font::MONOSPACE)
+                        .color(p.accent),
+                ]
+                .align_y(Alignment::Center),
+                img_stage,
+                meta_row,
+            ]
+            .spacing(7)
+            .into()
+        }
+
+        PreviewState::Pdf {
+            entry_name,
+            handle,
+            page_index,
+            total_pages,
+            raw_size,
+            decode_ms,
+        } => {
+            let max_h = if compact { 205.0 } else { 320.0 };
+            let pdf_stage = container(
+                image(handle.clone())
+                    .width(Length::Fill)
+                    .height(Length::Fixed(max_h))
+                    .content_fit(ContentFit::Contain),
+            )
+            .padding(6)
+            .width(Length::Fill)
+            .style(surface_style(p.input_bg, p.border, 10.0));
+
+            let controls = row![
+                button(text(t.page_prev).size(11))
+                    .padding([4, 9])
+                    .style(ghost_button(p, 7.0))
+                    .on_press_maybe((*page_index > 0).then_some(Message::PdfPrevPage)),
+                space::horizontal(),
+                text(format!(
+                    "{} / {} • {} ({decode_ms} ms)",
+                    page_index + 1,
+                    total_pages,
+                    format_bytes(*raw_size)
+                ))
+                .size(11)
+                .font(Font::MONOSPACE)
+                .color(p.text_secondary),
+                space::horizontal(),
+                button(text(t.page_next).size(11))
+                    .padding([4, 9])
+                    .style(ghost_button(p, 7.0))
+                    .on_press_maybe((*page_index + 1 < *total_pages).then_some(Message::PdfNextPage)),
+            ]
+            .align_y(Alignment::Center);
+
+            column![
+                row![
+                    text(entry_name)
+                        .size(12)
+                        .font(Font {
+                            weight: iced::font::Weight::Semibold,
+                            ..Font::DEFAULT
+                        })
+                        .color(p.text_primary),
+                    space::horizontal(),
+                    text("HAYRO RAM PDF")
+                        .size(10)
+                        .font(Font::MONOSPACE)
+                        .color(p.success),
+                ]
+                .align_y(Alignment::Center),
+                pdf_stage,
+                controls,
+            ]
+            .spacing(7)
+            .into()
+        }
+
+        PreviewState::Code {
+            entry_name,
+            content,
+            language,
+            encoding,
+            raw_size,
+            blake3_short,
+        } => {
+            let ed_h = if compact { 195.0 } else { 390.0 };
+            let syntax_ext = match language.as_str() {
+                "rust" => "rs",
+                "typescript" => "ts",
+                "javascript" => "js",
+                "python" => "py",
+                "markdown" => "md",
+                other => other,
+            };
+
+            let editor = text_editor(content)
+                .height(Length::Fixed(ed_h))
+                .font(Font::MONOSPACE)
+                .size(11.5)
+                .highlight(syntax_ext, app.theme.highlighter_theme())
+                .style(crate::theme::code_editor_style(p))
+                .on_action(Message::CodeEditorAction);
+
+            column![
+                row![
+                    text(entry_name)
+                        .size(12)
+                        .font(Font {
+                            weight: iced::font::Weight::Semibold,
+                            ..Font::DEFAULT
+                        })
+                        .color(p.text_primary),
+                    space::horizontal(),
+                    container(
+                        text(language.to_uppercase())
+                            .size(10)
+                            .font(Font::MONOSPACE)
+                            .color(p.purple),
+                    )
+                    .padding([2, 7])
+                    .style(surface_style(
+                        with_alpha(p.purple, 0.16),
+                        with_alpha(p.purple, 0.34),
+                        6.0
+                    )),
+                ]
+                .align_y(Alignment::Center),
+                editor,
+                row![
+                    text(format!("{encoding} • {}", format_bytes(*raw_size)))
+                        .size(10.5)
+                        .font(Font::MONOSPACE)
+                        .color(p.text_muted),
+                    space::horizontal(),
+                    text(format!("BLAKE3: {blake3_short} ✓"))
+                        .size(10.5)
+                        .font(Font::MONOSPACE)
+                        .color(p.success),
+                ],
+            ]
+            .spacing(7)
+            .into()
+        }
+
+        PreviewState::Markdown {
+            entry_name,
+            content,
+            encoding,
+            raw_size,
+        } => {
+            let max_h = if compact { 195.0 } else { 360.0 };
+            let md_view = scrollable(
+                container(
+                    markdown::view(
+                        content.items(),
+                        markdown::Settings::with_text_size(12.5, app.theme.iced_theme()),
+                    )
+                    .map(Message::MarkdownLinkClicked),
+                )
+                .padding(10),
+            )
+            .height(Length::Fixed(max_h))
+            .style(slim_scrollable(p));
+
+            column![
+                row![
+                    text(entry_name)
+                        .size(12)
+                        .font(Font {
+                            weight: iced::font::Weight::Semibold,
+                            ..Font::DEFAULT
+                        })
+                        .color(p.text_primary),
+                    space::horizontal(),
+                    text(format!("MARKDOWN • {encoding} • {}", format_bytes(*raw_size)))
+                        .size(10)
+                        .font(Font::MONOSPACE)
+                        .color(p.accent),
+                ],
+                container(md_view)
+                    .width(Length::Fill)
+                    .style(surface_style(p.input_bg, p.border_subtle, 10.0)),
+            ]
+            .spacing(7)
+            .into()
+        }
+
+        PreviewState::Hex {
+            entry_name,
+            dump,
+            raw_size,
+            blake3_short,
+        } => {
+            let max_h = if compact { 175.0 } else { 320.0 };
+            let hex_view = scrollable(
+                container(
+                    text(dump)
+                        .font(Font::MONOSPACE)
+                        .size(11)
+                        .color(p.text_secondary),
+                )
+                .padding(10),
+            )
+            .height(Length::Fixed(max_h))
+            .style(slim_scrollable(p));
+
+            column![
+                row![
+                    text(entry_name)
+                        .size(12)
+                        .font(Font {
+                            weight: iced::font::Weight::Semibold,
+                            ..Font::DEFAULT
+                        })
+                        .color(p.text_primary),
+                    space::horizontal(),
+                    text(format!("HEX • {} • {blake3_short}", format_bytes(*raw_size)))
+                        .size(10)
+                        .font(Font::MONOSPACE)
+                        .color(p.warning),
+                ],
+                container(hex_view)
+                    .width(Length::Fill)
+                    .style(surface_style(p.input_bg, p.border_subtle, 10.0)),
+            ]
+            .spacing(7)
+            .into()
+        }
+
+        PreviewState::Info {
+            entry_name,
+            title,
+            detail,
+        } => container(
+            column![
+                text(entry_name)
+                    .size(12.5)
+                    .font(Font {
+                        weight: iced::font::Weight::Semibold,
+                        ..Font::DEFAULT
+                    })
+                    .color(p.text_primary),
+                text(title).size(11.5).color(p.accent),
+                text(detail).size(11).color(p.text_muted),
+            ]
+            .spacing(5),
+        )
+        .padding(12)
+        .width(Length::Fill)
+        .style(surface_style(p.input_bg, p.border_subtle, 10.0))
+        .into(),
+    }
+}
+
+/// Mojibake Vietnamese / CJK Auto-Repair Diff Card + Action buttons (shared across Demo 01 & Demo 03)
+pub fn view_mojibake_card<'a>(app: &'a MinPackApp) -> Element<'a, Message> {
+    let p = app.theme.palette();
+    let t = tr(app.lang);
+
+    let Some(tab) = app.active_tab() else {
+        return space::vertical().height(0).into();
+    };
+    let report = &tab.archive.encoding_report;
+
+    let mut body = column![
+        row![
+            icons::sparkles_icon(13.0, p.success),
+            text(t.mojibake_title)
+                .size(10.5)
+                .font(Font {
+                    weight: iced::font::Weight::Bold,
+                    ..Font::DEFAULT
+                })
+                .color(p.success),
+            space::horizontal(),
+            text(&report.applied_encoding)
+                .size(10)
+                .font(Font::MONOSPACE)
+                .color(p.text_secondary),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center),
+    ]
+    .spacing(5);
+
+    if report.sample_fixes.is_empty() {
+        body = body.push(
+            text(format!("{} ({})", t.mojibake_clean, report.detected_encoding))
+                .size(11)
+                .color(p.text_secondary),
+        );
+    } else {
+        for fix in report.sample_fixes.iter().take(2) {
+            let orig_short = fix.original.rsplit('/').next().unwrap_or(&fix.original);
+            let rep_short = fix.repaired.rsplit('/').next().unwrap_or(&fix.repaired);
+            body = body.push(
+                row![
+                    text(orig_short)
+                        .size(10.5)
+                        .font(Font::MONOSPACE)
+                        .color(p.danger),
+                    text("→").size(10.5).color(p.text_muted),
+                    text(rep_short)
+                        .size(10.5)
+                        .font(Font::MONOSPACE)
+                        .color(p.success),
+                ]
+                .spacing(5)
+                .align_y(Alignment::Center),
+            );
+        }
+    }
+
+    container(body)
+        .padding([10, 12])
+        .width(Length::Fill)
+        .style(surface_style(
+            p.success_soft,
+            with_alpha(p.success, 0.30),
+            11.0,
+        ))
+        .into()
+}
+
+pub fn view_inspector_actions<'a>(app: &'a MinPackApp) -> Element<'a, Message> {
+    let p = app.theme.palette();
+    let t = tr(app.lang);
+    let can_rewrite = app
+        .active_tab()
+        .map(|tab| tab.archive.driver.format().supports_rewrite_utf8())
+        .unwrap_or(false);
+    let has_sel = app
+        .active_tab()
+        .and_then(|tab| tab.selected_entry.as_ref())
+        .is_some();
+
+    row![
+        button(
+            container(text(t.rewrite_utf8_zip).size(11.5))
+                .width(Length::Fill)
+                .align_x(Alignment::Center)
+        )
+        .padding([8, 10])
+        .width(Length::Fill)
+        .style(ghost_button(p, 999.0))
+        .on_press_maybe(can_rewrite.then_some(Message::RewriteUtf8Zip)),
+        button(
+            container(
+                text(t.extract_selected)
+                    .size(11.5)
+                    .font(Font {
+                        weight: iced::font::Weight::Semibold,
+                        ..Font::DEFAULT
+                    })
+            )
+            .width(Length::Fill)
+            .align_x(Alignment::Center)
+        )
+        .padding([8, 10])
+        .width(Length::Fill)
+        .style(primary_button(p, 999.0))
+        .on_press_maybe(has_sel.then_some(Message::PickExtractSelected)),
+    ]
+    .spacing(8)
+    .into()
+}
