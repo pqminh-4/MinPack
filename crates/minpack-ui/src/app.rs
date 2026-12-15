@@ -16,6 +16,10 @@ use minpack_core::{
     SmartExtractMode, VfsItem, classify_preview, create_archive, decode_image_rgba,
     decode_preview_text, num_threads_default, render_pdf_page_rgba, rewrite_zip_utf8,
 };
+use minpack_updater::{
+    AppSettings, CheckOutcome, DownloadProgress, UpdateOffer, check_official_update,
+    detect_install_mode, download_verified_artifact, launch_update_apply, update_staging_root,
+};
 use parking_lot::Mutex;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -95,6 +99,26 @@ pub enum ActiveModal {
         slot: PaneSlot,
         error: Option<String>,
     },
+    Update,
+}
+
+pub enum UpdateState {
+    Idle,
+    Checking,
+    Available {
+        offer: UpdateOffer,
+        notes_vi: markdown::Content,
+        notes_en: markdown::Content,
+    },
+    Downloading {
+        offer: UpdateOffer,
+        notes_vi: markdown::Content,
+        notes_en: markdown::Content,
+        done: u64,
+        total: u64,
+        speed_bps: u64,
+    },
+    Error(String),
 }
 
 pub struct CreateArchiveForm {
@@ -167,11 +191,62 @@ pub struct MinPackApp {
     pub shader_time: f32,
     pub toast: Option<(String, bool)>,
 
+    pub settings: AppSettings,
+    pub update_state: UpdateState,
+    update_progress: Arc<Mutex<DownloadProgress>>,
+    update_cancel: Option<CancelToken>,
+
     progress_shared: Arc<Mutex<SharedProgress>>,
 }
 
+fn parse_saved_theme(name: &str) -> ThemePreset {
+    match name {
+        "ObsidianPrism" => ThemePreset::ObsidianPrism,
+        "SwissPorcelain" => ThemePreset::SwissPorcelain,
+        "HyperionVault" => ThemePreset::HyperionVault,
+        _ => ThemePreset::CosmicAurora,
+    }
+}
+
+fn theme_to_str(t: ThemePreset) -> &'static str {
+    match t {
+        ThemePreset::CosmicAurora => "CosmicAurora",
+        ThemePreset::ObsidianPrism => "ObsidianPrism",
+        ThemePreset::SwissPorcelain => "SwissPorcelain",
+        ThemePreset::HyperionVault => "HyperionVault",
+    }
+}
+
+fn parse_saved_layout(name: &str) -> LayoutMode {
+    match name {
+        "TreemapList" => LayoutMode::TreemapList,
+        "SwissEditorial" => LayoutMode::SwissEditorial,
+        "DualPane" => LayoutMode::DualPane,
+        _ => LayoutMode::MillerColumns,
+    }
+}
+
+fn layout_to_str(l: LayoutMode) -> &'static str {
+    match l {
+        LayoutMode::MillerColumns => "MillerColumns",
+        LayoutMode::TreemapList => "TreemapList",
+        LayoutMode::SwissEditorial => "SwissEditorial",
+        LayoutMode::DualPane => "DualPane",
+    }
+}
+
 impl MinPackApp {
-    pub fn boot(initial_paths: Vec<PathBuf>) -> (Self, Task<Message>) {
+    pub fn boot(initial_paths: Vec<PathBuf>, updated_from: Option<String>) -> (Self, Task<Message>) {
+        let settings = AppSettings::load_default();
+        let theme = parse_saved_theme(&settings.theme);
+        let layout = parse_saved_layout(&settings.layout);
+        let lang = if settings.language.eq_ignore_ascii_case("en") {
+            Language::En
+        } else {
+            Language::Vi
+        };
+        let hide_junk = settings.hide_os_junk;
+
         let threads = num_threads_default().clamp(4, 24);
         let initial_loads = (0..threads.min(16))
             .map(|i| 0.24 + ((i * 7 % 11) as f32) * 0.03)
@@ -181,12 +256,22 @@ impl MinPackApp {
             0.66, 0.74, 0.78, 0.71, 0.76, 0.80,
         ];
 
+        let welcome_toast = updated_from.map(|prev| {
+            let cur = env!("CARGO_PKG_VERSION");
+            let msg = match lang {
+                Language::Vi => format!("Đã cập nhật thành công MinPack v{prev} → v{cur} ✓"),
+                Language::En => format!("Successfully updated MinPack v{prev} → v{cur} ✓"),
+            };
+            (msg, false)
+        });
+
+        let should_auto = settings.should_auto_check(chrono::Utc::now().timestamp());
+
         let app = Self {
-            // Default approved by user: Demo 01 — COSMIC Aurora (Miller Columns)
-            theme: ThemePreset::CosmicAurora,
-            layout: LayoutMode::MillerColumns,
-            lang: Language::Vi,
-            hide_junk: true,
+            theme,
+            layout,
+            lang,
+            hide_junk,
             thread_count: threads,
 
             tabs: Vec::new(),
@@ -210,7 +295,16 @@ impl MinPackApp {
             core_loads: initial_loads,
             wave_samples: initial_wave,
             shader_time: 0.0,
-            toast: None,
+            toast: welcome_toast,
+
+            settings,
+            update_state: UpdateState::Idle,
+            update_progress: Arc::new(Mutex::new(DownloadProgress {
+                bytes_done: 0,
+                total_bytes: 0,
+                speed_bps: 0,
+            })),
+            update_cancel: None,
 
             progress_shared: Arc::new(Mutex::new(SharedProgress::default())),
         };
@@ -219,6 +313,15 @@ impl MinPackApp {
             app.theme.is_dark(),
             || Message::BackdropApplied,
         )];
+
+        if should_auto {
+            tasks.push(Task::perform(
+                async {
+                    tokio::time::sleep(Duration::from_millis(2500)).await;
+                },
+                |_| Message::CheckForUpdates(false),
+            ));
+        }
 
         if let Some(first_path) = initial_paths.into_iter().next() {
             if first_path.exists() {
@@ -232,6 +335,17 @@ impl MinPackApp {
         }
 
         (app, Task::batch(tasks))
+    }
+
+    fn persist_settings(&mut self) {
+        self.settings.theme = theme_to_str(self.theme).to_string();
+        self.settings.layout = layout_to_str(self.layout).to_string();
+        self.settings.language = match self.lang {
+            Language::Vi => "vi".to_string(),
+            Language::En => "en".to_string(),
+        };
+        self.settings.hide_os_junk = self.hide_junk;
+        let _ = self.settings.save_default();
     }
 
     pub fn title(&self) -> String {
@@ -289,6 +403,10 @@ impl MinPackApp {
             subs.push(time::every(Duration::from_millis(80)).map(|_| Message::PollProgress));
         }
 
+        if matches!(self.update_state, UpdateState::Downloading { .. }) {
+            subs.push(time::every(Duration::from_millis(90)).map(|_| Message::PollUpdateDownload));
+        }
+
         Subscription::batch(subs)
     }
 
@@ -335,6 +453,7 @@ impl MinPackApp {
             Message::SelectTheme(preset) => {
                 self.theme = preset;
                 self.layout = preset.default_layout();
+                self.persist_settings();
                 win_effects::apply_native_backdrop(preset.is_dark(), || Message::BackdropApplied)
             }
 
@@ -345,16 +464,19 @@ impl MinPackApp {
 
             Message::SelectLayout(layout) => {
                 self.layout = layout;
+                self.persist_settings();
                 Task::none()
             }
 
             Message::ToggleLanguage => {
                 self.lang = self.lang.toggle();
+                self.persist_settings();
                 Task::none()
             }
 
             Message::ToggleHideJunk => {
                 self.hide_junk = !self.hide_junk;
+                self.persist_settings();
                 Task::none()
             }
 
@@ -1265,6 +1387,254 @@ impl MinPackApp {
                 self.modal = ActiveModal::None;
                 if let Some(cmd) = cmds.into_iter().nth(idx) {
                     return self.update(cmd.message);
+                }
+                Task::none()
+            }
+
+            Message::CheckForUpdates(manual) => {
+                if matches!(self.update_state, UpdateState::Checking | UpdateState::Downloading { .. }) {
+                    return Task::none();
+                }
+                self.update_state = UpdateState::Checking;
+                if manual {
+                    self.toast = Some((tr(self.lang).update_checking.to_string(), false));
+                }
+                let skipped = self.settings.skipped_version.clone();
+                Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || {
+                            let exe = std::env::current_exe().unwrap_or_default();
+                            let mode = detect_install_mode(&exe);
+                            check_official_update(
+                                env!("CARGO_PKG_VERSION"),
+                                mode,
+                                skipped.as_deref(),
+                                manual,
+                            )
+                            .map_err(|e| e.to_string())
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(e.to_string()))
+                    },
+                    move |result| Message::UpdateCheckFinished { manual, result },
+                )
+            }
+
+            Message::UpdateCheckFinished { manual, result } => {
+                self.settings.last_checked_unix = Some(chrono::Utc::now().timestamp());
+                self.persist_settings();
+
+                match result {
+                    Ok(CheckOutcome::UpdateAvailable(offer)) => {
+                        let notes_vi = markdown::Content::parse(if offer.manifest.notes_vi.is_empty() {
+                            &offer.manifest.notes_en
+                        } else {
+                            &offer.manifest.notes_vi
+                        });
+                        let notes_en = markdown::Content::parse(if offer.manifest.notes_en.is_empty() {
+                            &offer.manifest.notes_vi
+                        } else {
+                            &offer.manifest.notes_en
+                        });
+                        let ver = offer.manifest.version.clone();
+                        self.update_state = UpdateState::Available {
+                            offer,
+                            notes_vi,
+                            notes_en,
+                        };
+                        if manual {
+                            self.modal = ActiveModal::Update;
+                        } else {
+                            self.toast = Some((
+                                match self.lang {
+                                    Language::Vi => format!("Có bản cập nhật mới MinPack v{ver} (Ed25519 ✓)"),
+                                    Language::En => format!("MinPack v{ver} update available (Ed25519 ✓)"),
+                                },
+                                false,
+                            ));
+                        }
+                    }
+                    Ok(CheckOutcome::UpToDate { current_version }) => {
+                        self.update_state = UpdateState::Idle;
+                        if manual {
+                            self.toast = Some((
+                                format!("{} (v{current_version}) ✓", tr(self.lang).update_up_to_date),
+                                false,
+                            ));
+                        }
+                    }
+                    Ok(CheckOutcome::Skipped { .. }) => {
+                        self.update_state = UpdateState::Idle;
+                    }
+                    Err(err) => {
+                        self.update_state = UpdateState::Error(err.clone());
+                        if manual {
+                            self.toast = Some((format!("Update check: {err}"), true));
+                        }
+                    }
+                }
+                Task::none()
+            }
+
+            Message::OpenUpdateModal => {
+                if matches!(
+                    self.update_state,
+                    UpdateState::Available { .. } | UpdateState::Downloading { .. }
+                ) {
+                    self.modal = ActiveModal::Update;
+                } else {
+                    return self.update(Message::CheckForUpdates(true));
+                }
+                Task::none()
+            }
+
+            Message::StartUpdateDownload => {
+                let prev = std::mem::replace(&mut self.update_state, UpdateState::Idle);
+                let UpdateState::Available {
+                    offer,
+                    notes_vi,
+                    notes_en,
+                } = prev
+                else {
+                    self.update_state = prev;
+                    return Task::none();
+                };
+
+                let total = offer.artifact.size_bytes;
+                let artifact = offer.artifact.clone();
+                let offer_clone = offer.clone();
+                let cancel = CancelToken::new();
+                self.update_cancel = Some(cancel.clone());
+                {
+                    let mut p = self.update_progress.lock();
+                    p.bytes_done = 0;
+                    p.total_bytes = total;
+                    p.speed_bps = 0;
+                }
+                self.update_state = UpdateState::Downloading {
+                    offer,
+                    notes_vi,
+                    notes_en,
+                    done: 0,
+                    total,
+                    speed_bps: 0,
+                };
+                let prog_arc = self.update_progress.clone();
+                Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || {
+                            let staging = update_staging_root()
+                                .join(format!("v{}", offer_clone.manifest.version));
+                            let path = download_verified_artifact(
+                                &artifact,
+                                &staging,
+                                true,
+                                &cancel,
+                                |p| {
+                                    *prog_arc.lock() = p;
+                                },
+                            )
+                            .map_err(|e| e.to_string())?;
+                            Ok((path, offer_clone))
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(e.to_string()))
+                    },
+                    Message::UpdateDownloadFinished,
+                )
+            }
+
+            Message::CancelUpdateDownload => {
+                if let Some(tok) = self.update_cancel.take() {
+                    tok.cancel();
+                }
+                Task::none()
+            }
+
+            Message::PollUpdateDownload => {
+                let snap = *self.update_progress.lock();
+                if let UpdateState::Downloading {
+                    done,
+                    total,
+                    speed_bps,
+                    ..
+                } = &mut self.update_state
+                {
+                    *done = snap.bytes_done;
+                    *total = snap.total_bytes;
+                    *speed_bps = snap.speed_bps;
+                }
+                Task::none()
+            }
+
+            Message::UpdateDownloadFinished(res) => {
+                self.update_cancel = None;
+                match res {
+                    Ok((downloaded_path, offer)) => {
+                        let exe = std::env::current_exe().unwrap_or_default();
+                        match launch_update_apply(
+                            &downloaded_path,
+                            offer.install_mode,
+                            &exe,
+                            env!("CARGO_PKG_VERSION"),
+                            true,
+                        ) {
+                            Ok(()) => {
+                                // Cleanly exit current process so setup/swapper replaces binary & relaunches!
+                                return iced::exit();
+                            }
+                            Err(e) => {
+                                self.toast = Some((format!("Lỗi áp dụng bản cập nhật: {e}"), true));
+                                self.update_state = UpdateState::Error(e.to_string());
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        // Restore Available state if cancelled or failed
+                        let prev = std::mem::replace(&mut self.update_state, UpdateState::Idle);
+                        if let UpdateState::Downloading {
+                            offer,
+                            notes_vi,
+                            notes_en,
+                            ..
+                        } = prev
+                        {
+                            self.update_state = UpdateState::Available {
+                                offer,
+                                notes_vi,
+                                notes_en,
+                            };
+                        }
+                        self.toast = Some((format!("Cập nhật: {err}"), true));
+                    }
+                }
+                Task::none()
+            }
+
+            Message::SkipAvailableVersion => {
+                if let UpdateState::Available { offer, .. } = &self.update_state {
+                    let ver = offer.manifest.version.clone();
+                    self.settings.skipped_version = Some(ver.clone());
+                    self.persist_settings();
+                    self.toast = Some((format!("Đã bỏ qua phiên bản v{ver}"), false));
+                }
+                self.update_state = UpdateState::Idle;
+                self.modal = ActiveModal::None;
+                Task::none()
+            }
+
+            Message::ToggleAutoCheckUpdates => {
+                self.settings.auto_check_updates = !self.settings.auto_check_updates;
+                self.persist_settings();
+                Task::none()
+            }
+
+            Message::OpenReleasePage(url) => {
+                #[cfg(windows)]
+                {
+                    let _ = std::process::Command::new("cmd")
+                        .args(["/C", "start", "", &url])
+                        .spawn();
                 }
                 Task::none()
             }

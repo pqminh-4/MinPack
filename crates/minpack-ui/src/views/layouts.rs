@@ -4,7 +4,7 @@
 //! - Layout 3:           Swiss Porcelain (Top Composition Telemetry Strip + 2-Pane Crisp Light Studio)
 //! - Layout 4:           Hyperion Vault (Dual-Pane Commander + Center Action Spine + 32 AEAD Chunks)
 
-use crate::app::{ArchiveTab, MinPackApp};
+use crate::app::{ArchiveTab, MinPackApp, UpdateState};
 use crate::canvas::category_color;
 use crate::canvas::sunburst::SunburstChart;
 use crate::canvas::telemetry::{AeadChunkStrip, CompositionBar, CpuThreadsCanvas, ThroughputWave};
@@ -190,18 +190,61 @@ fn view_topbar<'a>(app: &'a MinPackApp) -> Element<'a, Message> {
     .style(ghost_button(p, 7.0))
     .on_press(Message::ToggleLanguage);
 
-    let bar_content = row![
-        brand,
-        tabs_box,
-        space::horizontal(),
-        search,
-        cmd_btn,
-        vault_btn,
-        extract_btn,
-        lang_btn,
-    ]
-    .spacing(8)
-    .align_y(Alignment::Center);
+    // Subtle glowing Auto-Update Pill (visible when an Ed25519-verified update is ready or downloading)
+    let update_pill: Option<Element<'a, Message>> = match &app.update_state {
+        UpdateState::Available { offer, .. } => Some(
+            button(
+                row![
+                    icons::sparkles_icon(12.0, p.success),
+                    text(format!("↑ v{}", offer.manifest.version))
+                        .size(11)
+                        .font(Font {
+                            weight: iced::font::Weight::Bold,
+                            ..Font::DEFAULT
+                        })
+                        .color(p.success),
+                ]
+                .spacing(5)
+                .align_y(Alignment::Center),
+            )
+            .padding([5, 11])
+            .style(ghost_button(p, 999.0))
+            .on_press(Message::OpenUpdateModal)
+            .into(),
+        ),
+        UpdateState::Downloading { done, total, .. } => {
+            let pct = if *total > 0 {
+                (*done as f64 / *total as f64 * 100.0).round() as u32
+            } else {
+                0
+            };
+            Some(
+                button(
+                    text(format!("↓ {pct}%"))
+                        .size(11)
+                        .font(Font::MONOSPACE)
+                        .color(p.accent),
+                )
+                .padding([5, 11])
+                .style(ghost_button(p, 999.0))
+                .on_press(Message::OpenUpdateModal)
+                .into(),
+            )
+        }
+        _ => None,
+    };
+
+    let mut bar_content = row![brand, tabs_box, space::horizontal(), search]
+        .spacing(8)
+        .align_y(Alignment::Center);
+    if let Some(pill) = update_pill {
+        bar_content = bar_content.push(pill);
+    }
+    bar_content = bar_content
+        .push(cmd_btn)
+        .push(vault_btn)
+        .push(extract_btn)
+        .push(lang_btn);
 
     container(bar_content)
         .padding([8, 14])

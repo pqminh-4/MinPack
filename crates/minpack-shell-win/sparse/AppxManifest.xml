@@ -1,4 +1,4 @@
-<?xml version="1.0" encoding="utf-8"?>
+<?xml Version="0.2.0.0" encoding="utf-8"?>
 <Package
   xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
   xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
@@ -12,7 +12,7 @@
   <Identity
     Name="MinPack.ShellExtension"
     Publisher="CN=MinPack"
-    Version="0.1.0.0"
+    Version="0.2.0.0"
     ProcessorArchitecture="x64" />
 
   <Properties>
@@ -23,7 +23,7 @@
   </Properties>
 
   <Dependencies>
-    <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.22000.0" MaxVersionTested="10.0.26100.0" />
+    <TargetDeviceFamily Name="Windows.Desktop" MinVersion="0.2.0.0" MaxVersionTested="10.0.26100.0" />
   </Dependencies>
 
   <Capabilities>

@@ -1,0 +1,18 @@
+[package]
+name = "minpack-setup"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "minpack-setup"
+path = "src/main.rs"
+
+[dependencies]
+zstd = "0.14"
+tar = "0.4"
+winreg = "0.56"
+
+[build-dependencies]
+zstd = "0.14"
+tar = "0.4"

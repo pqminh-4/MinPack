@@ -189,6 +189,52 @@ enum Commands {
         #[command(subcommand)]
         action: ShellAction,
     },
+
+    /// Check for and install verified Ed25519-signed updates from GitHub Releases
+    Update {
+        /// Only check if a newer version is available without downloading
+        #[arg(long)]
+        check: bool,
+        /// Download and apply the update automatically without interactive confirmation
+        #[arg(short = 'y', long)]
+        yes: bool,
+    },
+
+    /// Generate an Ed25519 release signing keypair (stores private key outside git)
+    ReleaseKeygen {
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+
+    /// Sign a latest.json manifest with Ed25519 and write latest.json.sig
+    ReleaseSign {
+        #[arg(long)]
+        manifest: PathBuf,
+        #[arg(long)]
+        key: Option<PathBuf>,
+        #[arg(long)]
+        out: PathBuf,
+    },
+
+    /// Print dual SHA-256 + BLAKE3 + byte size JSON for a release asset
+    ReleaseHash {
+        file: PathBuf,
+    },
+
+    /// Internal detached portable swapper invoked by MinPack self-updater
+    #[command(hide = true)]
+    InternalApplyUpdate {
+        #[arg(long)]
+        wait_pid: Option<u32>,
+        #[arg(long)]
+        source: PathBuf,
+        #[arg(long)]
+        target: PathBuf,
+        #[arg(long)]
+        relaunch_exe: Option<String>,
+        #[arg(long)]
+        updated_from: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -473,6 +519,147 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
 
         Commands::Shell { action } => {
             handle_shell_command(action)?;
+        }
+
+        Commands::Update { check, yes } => {
+            handle_update_command(check, yes)?;
+        }
+
+        Commands::ReleaseKeygen { out } => {
+            let key_path = out.unwrap_or_else(minpack_updater::default_private_key_path);
+            if key_path.exists() {
+                let (_, pub_hex) = minpack_updater::sign_manifest_bytes(b"minpack-key-probe", &key_path)?;
+                println!("Existing Ed25519 private key found at: {}", key_path.display());
+                println!("PUBLIC_KEY_HEX={pub_hex}");
+            } else {
+                let pub_hex = minpack_updater::generate_release_keypair(&key_path)?;
+                println!("Generated new Ed25519 private key at: {}", key_path.display());
+                println!("PUBLIC_KEY_HEX={pub_hex}");
+                println!("IMPORTANT: Back up this private key securely and NEVER commit it to git.");
+            }
+        }
+
+        Commands::ReleaseSign { manifest, key, out } => {
+            let key_path = key.unwrap_or_else(minpack_updater::default_private_key_path);
+            let bytes = std::fs::read(&manifest)?;
+            let (sig_b64, pub_hex) = minpack_updater::sign_manifest_bytes(&bytes, &key_path)?;
+            std::fs::write(&out, format!("{sig_b64}\n"))?;
+            println!(
+                "Signed {} -> {} (Ed25519 pubkey {}...{})",
+                manifest.display(),
+                out.display(),
+                &pub_hex[..12],
+                &pub_hex[pub_hex.len() - 8..]
+            );
+        }
+
+        Commands::ReleaseHash { file } => {
+            let (sha256, blake3, size_bytes) = minpack_updater::compute_dual_hashes(&file)?;
+            let payload = serde_json::json!({
+                "fileName": file.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default(),
+                "sha256": sha256,
+                "blake3": blake3,
+                "sizeBytes": size_bytes,
+            });
+            println!("{}", serde_json::to_string(&payload)?);
+        }
+
+        Commands::InternalApplyUpdate {
+            wait_pid,
+            source,
+            target,
+            relaunch_exe,
+            updated_from,
+        } => {
+            minpack_updater::execute_portable_swap(
+                wait_pid,
+                &source,
+                &target,
+                relaunch_exe.as_deref(),
+                updated_from.as_deref(),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn handle_update_command(check_only: bool, auto_yes: bool) -> Result<(), Box<dyn std::error::Error>> {
+    let current_exe = std::env::current_exe()?;
+    let mode = minpack_updater::detect_install_mode(&current_exe);
+    let current_ver = env!("CARGO_PKG_VERSION");
+
+    println!("MinPack v{current_ver} — Checking GitHub Releases (Ed25519 verified)...");
+    match minpack_updater::check_official_update(current_ver, mode, None, true)? {
+        minpack_updater::CheckOutcome::UpToDate { current_version } => {
+            println!("You are already on the latest version (v{current_version}).");
+            return Ok(());
+        }
+        minpack_updater::CheckOutcome::Skipped { version } => {
+            println!("Version v{version} is skipped.");
+            return Ok(());
+        }
+        minpack_updater::CheckOutcome::UpdateAvailable(offer) => {
+            println!(
+                "\nNew version available: v{} -> v{} [Ed25519 Verified ✓]",
+                offer.current_version, offer.manifest.version
+            );
+            println!("Mode: {}", offer.install_mode.label_en());
+            println!(
+                "Asset: {} ({:.2} MB)",
+                offer.artifact.file_name,
+                offer.artifact.size_bytes as f64 / (1024.0 * 1024.0)
+            );
+            if !offer.manifest.notes_en.is_empty() {
+                println!("\nRelease Notes:\n{}", offer.manifest.notes_en);
+            }
+            if check_only {
+                println!("\nRun `mpk update --yes` to download and install.");
+                return Ok(());
+            }
+            if !auto_yes {
+                print!("\nDownload and install v{} now? [y/N]: ", offer.manifest.version);
+                let _ = std::io::stdout().flush();
+                let mut answer = String::new();
+                std::io::stdin().read_line(&mut answer)?;
+                if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+                    println!("Update cancelled.");
+                    return Ok(());
+                }
+            }
+
+            let staging = minpack_updater::update_staging_root().join(format!("v{}", offer.manifest.version));
+            let cancel = CancelToken::new();
+            let downloaded = minpack_updater::download_verified_artifact(
+                &offer.artifact,
+                &staging,
+                true,
+                &cancel,
+                |p| {
+                    let pct = if p.total_bytes > 0 {
+                        p.bytes_done as f64 / p.total_bytes as f64 * 100.0
+                    } else {
+                        0.0
+                    };
+                    eprint!(
+                        "\r  Downloading [{:>5.1}%] {:>5.1} MB/s ({:.1}/{:.1} MB)",
+                        pct,
+                        p.speed_bps as f64 / (1024.0 * 1024.0),
+                        p.bytes_done as f64 / (1024.0 * 1024.0),
+                        p.total_bytes as f64 / (1024.0 * 1024.0),
+                    );
+                    let _ = std::io::stderr().flush();
+                },
+            )?;
+            eprintln!("\nSHA-256 & BLAKE3 verified ✓");
+            println!("Applying update in background...");
+            minpack_updater::launch_update_apply(
+                &downloaded,
+                offer.install_mode,
+                &current_exe,
+                current_ver,
+                false,
+            )?;
+            println!("Updater started. Exiting mpk.exe for safe replacement.");
         }
     }
     Ok(())

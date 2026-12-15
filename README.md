@@ -25,20 +25,28 @@
 - **Xem trước trực tiếp từ RAM (Zero-Disk-Write)**:
   - Bộ đệm RAM LRU 64 MiB — **0 tệp rác trên ổ đĩa**.
   - Xem ảnh (`PNG/JPEG/WebP/GIF/BMP/ICO/TIFF/TGA/QOI`) trực tiếp lên GPU Texture, **SVG** thuần Rust (`resvg`), **PDF** nhiều trang thuần Rust (`hayro`), mã nguồn tô màu cú pháp 60+ ngôn ngữ (`iced_highlighter` / `syntect`), **Markdown** gốc, và **Hex Viewer** kèm kiểm chứng BLAKE3.
+- **Tự động Cập nhật an toàn (Auto-Update • Ed25519 + SHA-256 & BLAKE3)**:
+  - Tự kiểm tra nền theo chu kỳ 6 giờ (hoặc thủ công qua `Ctrl+K` / `mpk update`), xác thực chữ ký **Ed25519 (`latest.json.sig`)** với khóa công khai nhúng trong binary + kiểm tra song song **SHA-256 & BLAKE3** + khóa tên miền GitHub chính chủ.
+  - Tự nhận diện chế độ **Bản cài đặt 1 tệp thuần Rust (`MinPack_X.Y.Z_x64-setup.exe`, 0 UAC)** hoặc **Portable Swap** (tự sao lưu `.bak`, xử lý khóa DLL Explorer qua `.old` và tự rollback nếu lỗi).
+  - Lưu bền vững cấu hình người dùng (Theme, Layout, VI/EN, `autoCheckUpdates`, bản bỏ qua) tại `%APPDATA%\MinPack\settings.json`.
 - **Tích hợp Windows 11**:
-  - Hiệu ứng nền **Windows 11 Mica** (`window-vibrancy`), kéo-thả kho nén trực tiếp vào cửa sổ, CLI đa nhân `mpk.exe`, và Windows 11 Explorer Context Menu COM DLL (`minpack_shell_win.dll` thực thi `IExplorerCommand`).
+  - Hiệu ứng nền **Windows 11 Mica** (`window-vibrancy`), kéo-thả kho nén trực tiếp vào cửa sổ, CLI đa nhân `mpk.exe`, bộ cài đặt thuần Rust 1-file (`minpack-setup`), và Windows 11 Explorer Context Menu COM DLL (`minpack_shell_win.dll` thực thi `IExplorerCommand`).
 
 ## Lệnh phát triển & Đóng gói (100% Pure Rust)
 
 ```powershell
-# Chạy toàn bộ kiểm thử Rust (Core + Encoding + PDF/SVG RAM Preview + Argon2id Vault)
+# Chạy toàn bộ kiểm thử Rust (Core + Encoding + PDF/SVG RAM Preview + Argon2id Vault + Auto-Update Ed25519)
 cargo test --workspace
 
 # Chạy ứng dụng Desktop Native Iced 0.14
 cargo run --release -p minpack-ui
 
-# Biên dịch toàn bộ bản Release (MinPack.exe + mpk.exe + minpack_shell_win.dll)
-cargo build --release --workspace
+# Kiểm tra / cài đặt bản cập nhật từ dòng lệnh
+.\target\release\mpk.exe update --check
+.\target\release\mpk.exe update --yes
+
+# Phát hành phiên bản mới lên GitHub Releases chỉ với 1 lệnh (build + 1-file setup + ký Ed25519 + upload)
+powershell -ExecutionPolicy Bypass -File scripts\release-github.ps1 -Version "0.2.0"
 
 # Chạy benchmark đa nhân
 .\target\release\mpk.exe bench --size-mb 32

@@ -3,16 +3,17 @@
 //! 2. Create Multi-Core Archive / Argon2id `.mpk` Vault Modal with live Password Strength meter
 //! 3. Password & 2FA Keyfile Unlock Modal for encrypted `.7z` / `.rar` / `.zip` / `.mpk`
 
-use crate::app::{ActiveModal, MinPackApp};
-use crate::i18n::tr;
+use crate::app::{ActiveModal, MinPackApp, UpdateState};
+use crate::i18n::{Language, tr};
 use crate::message::Message;
 use crate::theme::{
-    LayoutMode, ThemePreset, ghost_button, modal_card_style, primary_button, row_button,
-    search_input_style, seg_button, surface_style,
+    LayoutMode, ThemePreset, format_bytes, ghost_button, modal_card_style, primary_button,
+    row_button, search_input_style, seg_button, slim_scrollable, surface_style, with_alpha,
 };
 use crate::views::icons;
 use iced::widget::{
-    button, column, container, mouse_area, opaque, row, slider, space, text, text_input,
+    button, column, container, markdown, mouse_area, opaque, progress_bar, row, scrollable, slider,
+    space, text, text_input,
 };
 use iced::{Alignment, Color, Element, Font, Length};
 use minpack_core::{Argon2Preset, CreateFormat, evaluate_password_strength};
@@ -24,6 +25,7 @@ pub fn view_modal_overlay<'a>(app: &'a MinPackApp) -> Option<Element<'a, Message
         ActiveModal::CommandPalette => view_command_palette(app),
         ActiveModal::CreateArchive => view_create_modal(app),
         ActiveModal::UnlockArchive { .. } => view_unlock_modal(app),
+        ActiveModal::Update => view_update_modal(app),
     };
 
     let backdrop = mouse_area(
@@ -107,6 +109,24 @@ pub fn build_palette_commands(app: &MinPackApp) -> Vec<PaletteCommand> {
             label: format!("Layout → {} (Demo 04)", t.mode_dual),
             shortcut: "Alt+4",
             message: Message::SelectLayout(LayoutMode::DualPane),
+        },
+        PaletteCommand {
+            label: t.check_updates_cmd.to_string(),
+            shortcut: "Update",
+            message: Message::CheckForUpdates(true),
+        },
+        PaletteCommand {
+            label: format!(
+                "{}: {}",
+                t.update_auto_check,
+                if app.settings.auto_check_updates {
+                    "ON"
+                } else {
+                    "OFF"
+                }
+            ),
+            shortcut: "Auto",
+            message: Message::ToggleAutoCheckUpdates,
         },
         PaletteCommand {
             label: t.demo_sample_btn.to_string(),
@@ -505,6 +525,233 @@ fn view_unlock_modal<'a>(app: &'a MinPackApp) -> Element<'a, Message> {
 
     container(body)
         .width(Length::Fixed(460.0))
+        .padding(18)
+        .style(modal_card_style(p))
+        .into()
+}
+
+fn view_update_modal<'a>(app: &'a MinPackApp) -> Element<'a, Message> {
+    let p = app.theme.palette();
+    let t = tr(app.lang);
+
+    let (offer, notes_md, dl_stats) = match &app.update_state {
+        UpdateState::Available {
+            offer,
+            notes_vi,
+            notes_en,
+        } => (
+            offer,
+            match app.lang {
+                Language::Vi => notes_vi,
+                Language::En => notes_en,
+            },
+            None,
+        ),
+        UpdateState::Downloading {
+            offer,
+            notes_vi,
+            notes_en,
+            done,
+            total,
+            speed_bps,
+        } => (
+            offer,
+            match app.lang {
+                Language::Vi => notes_vi,
+                Language::En => notes_en,
+            },
+            Some((*done, *total, *speed_bps)),
+        ),
+        _ => {
+            let (msg, is_err) = match &app.update_state {
+                UpdateState::Error(e) => (e.clone(), true),
+                _ => (t.update_up_to_date.to_string(), false),
+            };
+            return container(
+                column![
+                    text(msg)
+                        .size(13)
+                        .color(if is_err { p.danger } else { p.text_primary }),
+                    button(text(t.cancel_btn).size(12))
+                        .padding([7, 14])
+                        .style(ghost_button(p, 8.0))
+                        .on_press(Message::CloseModal),
+                ]
+                .spacing(12)
+                .align_x(Alignment::Center),
+            )
+            .width(Length::Fixed(420.0))
+            .padding(20)
+            .style(modal_card_style(p))
+            .into();
+        }
+    };
+
+    let mode_lbl = match app.lang {
+        Language::Vi => offer.install_mode.label_vi(),
+        Language::En => offer.install_mode.label_en(),
+    };
+
+    let header = row![
+        icons::sparkles_icon(19.0, p.accent),
+        column![
+            text(t.update_modal_title)
+                .size(15)
+                .font(Font {
+                    weight: iced::font::Weight::Bold,
+                    ..Font::DEFAULT
+                })
+                .color(p.text_primary),
+            text(format!(
+                "v{} → v{} • {} • {}",
+                offer.current_version,
+                offer.manifest.version,
+                format_bytes(offer.artifact.size_bytes),
+                mode_lbl
+            ))
+            .size(11.5)
+            .font(Font::MONOSPACE)
+            .color(p.accent),
+        ]
+        .spacing(2),
+        space::horizontal(),
+        button(text("✕").size(12))
+            .padding([4, 9])
+            .style(ghost_button(p, 7.0))
+            .on_press(Message::CloseModal),
+    ]
+    .spacing(10)
+    .align_y(Alignment::Center);
+
+    let security_badge = container(
+        row![
+            icons::shield_icon(14.0, p.success),
+            text(t.update_verified_ed25519)
+                .size(11.5)
+                .font(Font {
+                    weight: iced::font::Weight::Semibold,
+                    ..Font::DEFAULT
+                })
+                .color(p.success),
+            space::horizontal(),
+            text("SHA-256 + BLAKE3")
+                .size(10.5)
+                .font(Font::MONOSPACE)
+                .color(p.text_secondary),
+        ]
+        .spacing(7)
+        .align_y(Alignment::Center),
+    )
+    .padding([7, 11])
+    .width(Length::Fill)
+    .style(surface_style(
+        p.success_soft,
+        with_alpha(p.success, 0.34),
+        9.0,
+    ));
+
+    let changelog_box = container(
+        scrollable(
+            container(
+                markdown::view(
+                    notes_md.items(),
+                    markdown::Settings::with_text_size(12.5, app.theme.iced_theme()),
+                )
+                .map(Message::MarkdownLinkClicked),
+            )
+            .padding(12),
+        )
+        .height(Length::Fixed(180.0))
+        .style(slim_scrollable(p)),
+    )
+    .width(Length::Fill)
+    .style(surface_style(p.input_bg, p.border_subtle, 10.0));
+
+    let mut body = column![header, security_badge, changelog_box].spacing(12);
+
+    if let Some((done, total, speed_bps)) = dl_stats {
+        let pct = if total > 0 {
+            (done as f32 / total as f32).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let mbps = speed_bps as f64 / (1024.0 * 1024.0);
+        body = body.push(
+            column![
+                row![
+                    text(t.update_downloading).size(11.5).color(p.accent),
+                    space::horizontal(),
+                    text(format!(
+                        "{} / {} • {:.1} MB/s ({:.0}%)",
+                        format_bytes(done),
+                        format_bytes(total),
+                        mbps,
+                        pct * 100.0
+                    ))
+                    .size(11)
+                    .font(Font::MONOSPACE)
+                    .color(p.text_secondary),
+                ],
+                progress_bar(0.0..=1.0, pct),
+                row![
+                    space::horizontal(),
+                    button(text(t.update_cancel_download).size(11.5))
+                        .padding([6, 14])
+                        .style(ghost_button(p, 8.0))
+                        .on_press(Message::CancelUpdateDownload),
+                ],
+            ]
+            .spacing(7),
+        );
+    } else {
+        let auto_toggle = button(
+            text(format!(
+                "{}: {}",
+                t.update_auto_check,
+                if app.settings.auto_check_updates {
+                    "BẬT / ON"
+                } else {
+                    "TẮT / OFF"
+                }
+            ))
+            .size(11)
+            .color(p.text_secondary),
+        )
+        .padding([5, 10])
+        .style(ghost_button(p, 7.0))
+        .on_press(Message::ToggleAutoCheckUpdates);
+
+        body = body.push(
+            row![
+                auto_toggle,
+                space::horizontal(),
+                button(text(t.update_skip_btn).size(11.5))
+                    .padding([8, 12])
+                    .style(ghost_button(p, 9.0))
+                    .on_press(Message::SkipAvailableVersion),
+                button(text(t.update_open_github).size(11.5))
+                    .padding([8, 12])
+                    .style(ghost_button(p, 9.0))
+                    .on_press(Message::OpenReleasePage(offer.manifest.release_url.clone())),
+                button(
+                    text(t.update_now_btn)
+                        .size(12)
+                        .font(Font {
+                            weight: iced::font::Weight::Bold,
+                            ..Font::DEFAULT
+                        })
+                )
+                .padding([8, 16])
+                .style(primary_button(p, 9.0))
+                .on_press(Message::StartUpdateDownload),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        );
+    }
+
+    container(body)
+        .width(Length::Fixed(610.0))
         .padding(18)
         .style(modal_card_style(p))
         .into()

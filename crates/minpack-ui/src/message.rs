@@ -7,6 +7,7 @@ use minpack_core::{
     Argon2Preset, CompressReport, CreateFormat, EncodingChoice, ExtractReport, FileCategory,
     OpenedArchive, RenderedPdfPage, RenderedRgba, VerifyReport,
 };
+use minpack_updater::{CheckOutcome, UpdateOffer};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -142,6 +143,21 @@ pub enum Message {
     ToggleCommandPalette,
     CommandQueryChanged(String),
     RunCommandIndex(usize),
+
+    // Auto-Update (Ed25519 + Dual Hash)
+    CheckForUpdates(bool),
+    UpdateCheckFinished {
+        manual: bool,
+        result: Result<CheckOutcome, String>,
+    },
+    OpenUpdateModal,
+    StartUpdateDownload,
+    CancelUpdateDownload,
+    PollUpdateDownload,
+    UpdateDownloadFinished(Result<(PathBuf, UpdateOffer), String>),
+    SkipAvailableVersion,
+    ToggleAutoCheckUpdates,
+    OpenReleasePage(String),
 
     // Notifications
     DismissToast,

@@ -111,6 +111,17 @@ pub struct Strings {
     pub compressing_now: &'static str,
     pub verifying_now: &'static str,
     pub lock_vault_now: &'static str,
+    pub check_updates_cmd: &'static str,
+    pub update_modal_title: &'static str,
+    pub update_now_btn: &'static str,
+    pub update_skip_btn: &'static str,
+    pub update_open_github: &'static str,
+    pub update_verified_ed25519: &'static str,
+    pub update_auto_check: &'static str,
+    pub update_up_to_date: &'static str,
+    pub update_checking: &'static str,
+    pub update_downloading: &'static str,
+    pub update_cancel_download: &'static str,
 }
 
 pub fn tr(lang: Language) -> &'static Strings {
@@ -196,6 +207,17 @@ static VI: Strings = Strings {
     compressing_now: "Đang nén đa nhân",
     verifying_now: "Đang kiểm tra toàn vẹn",
     lock_vault_now: "Tạo Két sắt .mpk",
+    check_updates_cmd: "Kiểm tra bản cập nhật mới (Ed25519)",
+    update_modal_title: "Phiên bản MinPack mới đã sẵn sàng",
+    update_now_btn: "Cập nhật & khởi động lại",
+    update_skip_btn: "Bỏ qua bản này",
+    update_open_github: "Trang GitHub",
+    update_verified_ed25519: "Chữ ký Ed25519 hợp lệ ✓",
+    update_auto_check: "Tự kiểm tra cập nhật khi mở app",
+    update_up_to_date: "Bạn đang dùng phiên bản mới nhất",
+    update_checking: "Đang kiểm tra bản cập nhật từ GitHub...",
+    update_downloading: "Đang tải & xác thực SHA-256 + BLAKE3...",
+    update_cancel_download: "Hủy tải",
 };
 
 static EN: Strings = Strings {
@@ -274,4 +296,15 @@ static EN: Strings = Strings {
     compressing_now: "Multi-core compressing",
     verifying_now: "Verifying integrity",
     lock_vault_now: "Create .mpk Vault",
+    check_updates_cmd: "Check for Updates (Ed25519 Verified)",
+    update_modal_title: "A New Version of MinPack Is Available",
+    update_now_btn: "Update & Relaunch Now",
+    update_skip_btn: "Skip This Version",
+    update_open_github: "GitHub Release",
+    update_verified_ed25519: "Ed25519 Signature Verified ✓",
+    update_auto_check: "Auto-check updates on launch",
+    update_up_to_date: "You are already on the latest version",
+    update_checking: "Checking GitHub Releases for updates...",
+    update_downloading: "Downloading & verifying SHA-256 + BLAKE3...",
+    update_cancel_download: "Cancel Download",
 };

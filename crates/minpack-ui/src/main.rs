@@ -22,14 +22,30 @@ fn load_app_icon() -> Option<window::Icon> {
 }
 
 fn main() -> iced::Result {
-    let cli_paths: Vec<PathBuf> = std::env::args_os()
-        .skip(1)
-        .map(PathBuf::from)
-        .filter(|p| p.exists())
-        .collect();
+    // Clean any `.old` / `.bak` binaries left over from a prior self-update
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            minpack_updater::cleanup_old_update_files(dir);
+        }
+    }
+
+    let mut cli_paths: Vec<PathBuf> = Vec::new();
+    let mut updated_from: Option<String> = None;
+
+    let mut args = std::env::args_os().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--updated-from" {
+            updated_from = args.next().map(|v| v.to_string_lossy().to_string());
+        } else {
+            let p = PathBuf::from(arg);
+            if p.exists() {
+                cli_paths.push(p);
+            }
+        }
+    }
 
     iced::application(
-        move || MinPackApp::boot(cli_paths.clone()),
+        move || MinPackApp::boot(cli_paths.clone(), updated_from.clone()),
         MinPackApp::update,
         MinPackApp::view,
     )

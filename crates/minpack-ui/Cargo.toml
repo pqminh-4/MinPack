@@ -10,6 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 minpack-core = { path = "../minpack-core" }
+minpack-updater = { path = "../minpack-updater" }
 iced = { version = "0.14", features = [
     "wgpu",
     "canvas",
