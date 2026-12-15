@@ -186,18 +186,27 @@ if (-not $SkipGitPush) {
     if ($LASTEXITCODE -ne 0) { throw "git push failed!" }
 }
 
-gh release create $tag `
-    $setupPath `
-    $zipPath `
-    $exePath `
-    $cliPath `
-    $manifestJsonPath `
-    $manifestSigPath `
-    $sumsPath `
-    --repo $Repo `
-    --title "MinPack $tag — Native Rust Iced 0.14 (Auto-Update + 1-File Setup)" `
-    --notes-file $notesPath `
-    --latest
-
-if ($LASTEXITCODE -ne 0) { throw "gh release create failed!" }
+# Retry briefly if Windows Defender is scanning freshly built .exe files
+$published = $false
+for ($attempt = 1; $attempt -le 4; $attempt++) {
+    gh release create $tag `
+        $setupPath `
+        $zipPath `
+        $exePath `
+        $cliPath `
+        $manifestJsonPath `
+        $manifestSigPath `
+        $sumsPath `
+        --repo $Repo `
+        --title "MinPack $tag — Native Rust Iced 0.14 (Auto-Update + 1-File Setup)" `
+        --notes-file $notesPath `
+        --latest
+    if ($LASTEXITCODE -eq 0) {
+        $published = $true
+        break
+    }
+    Write-Host "Upload attempt $attempt failed (possible AV scan lock); retrying in 3s..." -ForegroundColor Yellow
+    Start-Sleep -Seconds 3
+}
+if (-not $published) { throw "gh release create failed after retries!" }
 Write-Host "`nPublished MinPack $tag successfully: https://github.com/$Repo/releases/tag/$tag" -ForegroundColor Green
