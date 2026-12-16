@@ -1,6 +1,7 @@
-//! Defense-in-depth Cryptographic Verification:
-//! 1. Ed25519 strict signature (`latest.json.sig`) against embedded 32-byte Public Key
-//! 2. Official GitHub HTTPS download URL allowlist
+//! Defense-in-depth Cryptographic Verification (Ed25519 v2):
+//! 1. Ed25519 strict signature (`latest.json.sig`) with explicit domain separation
+//!    (`minpack-manifest-v2\0`) and rotatable embedded public key ring
+//! 2. Structural HTTPS GitHub URL allowlist (download, manifest, release page, redirect hosts)
 //! 3. Streaming Dual Hash verification (SHA-256 + BLAKE3) + exact file size check
 
 use crate::error::{UpdateError, UpdateResult};
@@ -12,12 +13,27 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
-/// Official MinPack Ed25519 Release Signing Public Key (32 bytes, hex-encoded).
+/// Explicit domain separation prefix for MinPack Auto-Update v2 manifest signatures.
+pub const MANIFEST_SIG_DOMAIN: &[u8] = b"minpack-manifest-v2\0";
+
+/// Primary official MinPack Ed25519 Release Signing Key ID & Public Key (32 bytes, hex-encoded).
 /// Corresponding private key lives strictly outside git at `%USERPROFILE%\.minpack-signing\release.key`.
+pub const RELEASE_KEY_ID: &str = "main-2026";
 pub const RELEASE_PUBLIC_KEY_HEX: &str =
     "359a500aa897926a79ae6115f00eb6e2b0b5bb9535f7ed0e8bd180346f634874";
 
+/// Embedded public key ring enabling seamless key rotation in future releases.
+pub const RELEASE_PUBLIC_KEYS: &[(&str, &str)] = &[(RELEASE_KEY_ID, RELEASE_PUBLIC_KEY_HEX)];
+
 pub const ALLOWED_DOWNLOAD_PREFIX: &str = "https://github.com/pqminh-4/MinPack/releases/download/";
+pub const ALLOWED_RELEASE_PAGE_PREFIX: &str = "https://github.com/pqminh-4/MinPack/releases/";
+pub const ALLOWED_MANIFEST_PREFIX: &str = "https://github.com/pqminh-4/MinPack/releases/";
+pub const ALLOWED_REDIRECT_HOSTS: &[&str] = &[
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+    "raw.githubusercontent.com",
+];
 
 pub fn default_private_key_path() -> PathBuf {
     if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
@@ -58,7 +74,23 @@ pub fn embedded_public_key() -> UpdateResult<[u8; 32]> {
     decode_hex_32(RELEASE_PUBLIC_KEY_HEX)
 }
 
-/// Strictly verifies a Base64-encoded 64-byte Ed25519 signature over raw `latest.json` bytes.
+pub fn embedded_public_keyring() -> UpdateResult<Vec<(&'static str, [u8; 32])>> {
+    let mut ring = Vec::with_capacity(RELEASE_PUBLIC_KEYS.len());
+    for &(id, hex) in RELEASE_PUBLIC_KEYS {
+        ring.push((id, decode_hex_32(hex)?));
+    }
+    Ok(ring)
+}
+
+fn build_domain_separated_payload(manifest_bytes: &[u8]) -> Vec<u8> {
+    let mut msg = Vec::with_capacity(MANIFEST_SIG_DOMAIN.len() + manifest_bytes.len());
+    msg.extend_from_slice(MANIFEST_SIG_DOMAIN);
+    msg.extend_from_slice(manifest_bytes);
+    msg
+}
+
+/// Strictly verifies a Base64-encoded 64-byte Ed25519 v2 signature (domain-separated)
+/// over raw `latest.json` bytes against a single 32-byte public key.
 pub fn verify_manifest_signature(
     manifest_bytes: &[u8],
     sig_text: &str,
@@ -74,14 +106,92 @@ pub fn verify_manifest_signature(
     let verifying_key = VerifyingKey::from_bytes(public_key_bytes)
         .map_err(|e| UpdateError::SignatureInvalid(format!("Invalid Ed25519 public key: {e}")))?;
 
+    let payload = build_domain_separated_payload(manifest_bytes);
     verifying_key
-        .verify_strict(manifest_bytes, &signature)
+        .verify_strict(&payload, &signature)
         .map_err(|e| UpdateError::SignatureInvalid(format!("Signature mismatch: {e}")))
+}
+
+/// Verifies a manifest signature against a key ring (supports key rotation).
+pub fn verify_manifest_signature_with_keyring(
+    manifest_bytes: &[u8],
+    sig_text: &str,
+    keyring: &[(&str, [u8; 32])],
+) -> UpdateResult<String> {
+    let mut last_err = UpdateError::SignatureInvalid("Empty keyring".to_string());
+    for (key_id, pk) in keyring {
+        match verify_manifest_signature(manifest_bytes, sig_text, pk) {
+            Ok(()) => return Ok((*key_id).to_string()),
+            Err(e) => last_err = e,
+        }
+    }
+    Err(last_err)
+}
+
+/// Structurally validates an HTTPS URL against an exact prefix and rejects path traversal,
+/// percent-encoded dot segments, backslashes, userinfo `@`, and shell metacharacters.
+fn validate_https_github_prefix(url: &str, required_prefix: &str) -> UpdateResult<()> {
+    let trimmed = url.trim();
+    if trimmed != url || trimmed.is_empty() {
+        return Err(UpdateError::DisallowedUrl(url.to_string()));
+    }
+    if !trimmed.starts_with(required_prefix) {
+        return Err(UpdateError::DisallowedUrl(url.to_string()));
+    }
+    // Reject control chars, whitespace, backslashes, shell metacharacters, and userinfo
+    if trimmed.bytes().any(|b| {
+        b <= 0x20
+            || matches!(
+                b,
+                b'\\' | b'"' | b'\'' | b'<' | b'>' | b'|' | b'&' | b'^' | b'`' | b'@'
+            )
+    }) {
+        return Err(UpdateError::DisallowedUrl(url.to_string()));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("..")
+        || lower.contains("%2e")
+        || lower.contains("%5c")
+        || lower.contains("%2f")
+    {
+        return Err(UpdateError::DisallowedUrl(url.to_string()));
+    }
+    Ok(())
 }
 
 /// Enforces that manifest download URLs strictly point to official HTTPS GitHub Releases.
 pub fn validate_allowed_download_url(url: &str) -> UpdateResult<()> {
-    if url.starts_with(ALLOWED_DOWNLOAD_PREFIX) && !url.contains("..") {
+    validate_https_github_prefix(url, ALLOWED_DOWNLOAD_PREFIX)
+}
+
+/// Enforces that manifest / signature metadata URLs point to official HTTPS GitHub Releases.
+pub fn validate_allowed_manifest_url(url: &str) -> UpdateResult<()> {
+    validate_https_github_prefix(url, ALLOWED_MANIFEST_PREFIX)
+}
+
+/// Enforces that `manifest.release_url` is a safe official HTTPS GitHub Releases page URL
+/// (mitigates command/URI injection when opening in the user's browser).
+pub fn validate_allowed_release_url(url: &str) -> UpdateResult<()> {
+    validate_https_github_prefix(url, ALLOWED_RELEASE_PAGE_PREFIX)
+}
+
+/// Validates an HTTP redirect target URL: MUST be HTTPS on an official GitHub / GitHub Assets host.
+pub fn validate_allowed_redirect_url(url: &str) -> UpdateResult<()> {
+    let rest = url
+        .strip_prefix("https://")
+        .ok_or_else(|| UpdateError::DisallowedUrl(url.to_string()))?;
+    if url.bytes().any(|b| b <= 0x20 || b == b'\\' || b == b'@') {
+        return Err(UpdateError::DisallowedUrl(url.to_string()));
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = authority.split(':').next().unwrap_or("");
+    if authority.contains(':') && !authority.ends_with(":443") {
+        return Err(UpdateError::DisallowedUrl(url.to_string()));
+    }
+    if ALLOWED_REDIRECT_HOSTS
+        .iter()
+        .any(|allowed| host.eq_ignore_ascii_case(allowed))
+    {
         Ok(())
     } else {
         Err(UpdateError::DisallowedUrl(url.to_string()))
@@ -144,8 +254,8 @@ pub fn verify_file_integrity(
     Ok(())
 }
 
-/// Generates a fresh Ed25519 release signing keypair, storing the private key securely outside git.
-/// Returns `(public_key_hex, private_key_path)`.
+/// Generates a fresh Ed25519 release signing keypair, storing the private key outside git.
+/// Returns the 64-character hex-encoded public key.
 pub fn generate_release_keypair(private_key_path: &Path) -> UpdateResult<String> {
     let mut rng = rand::rng();
     let mut secret = Zeroizing::new([0u8; 32]);
@@ -157,27 +267,48 @@ pub fn generate_release_keypair(private_key_path: &Path) -> UpdateResult<String>
     if let Some(parent) = private_key_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let key_b64 = Zeroizing::new(base64::engine::general_purpose::STANDARD.encode(&*secret));
+    let key_b64 = Zeroizing::new(base64::engine::general_purpose::STANDARD.encode(*secret));
     std::fs::write(private_key_path, key_b64.as_bytes())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(private_key_path, std::fs::Permissions::from_mode(0o600));
+    }
     Ok(pub_hex)
 }
 
-/// Signs raw `latest.json` bytes using the local Ed25519 private key and returns Base64 signature + public key hex.
-pub fn sign_manifest_bytes(
-    manifest_bytes: &[u8],
-    private_key_path: &Path,
-) -> UpdateResult<(String, String)> {
+fn load_signing_key(private_key_path: &Path) -> UpdateResult<SigningKey> {
     let key_b64 = Zeroizing::new(std::fs::read_to_string(private_key_path)?);
     let raw = Zeroizing::new(
         base64::engine::general_purpose::STANDARD
             .decode(key_b64.trim())
             .map_err(|e| UpdateError::SignatureInvalid(format!("Invalid private key file: {e}")))?,
     );
-    let secret: [u8; 32] = raw.as_slice().try_into().map_err(|_| {
-        UpdateError::SignatureInvalid("Private key must decode to 32 bytes".to_string())
-    })?;
-    let signing_key = SigningKey::from_bytes(&secret);
-    let sig = signing_key.sign(manifest_bytes);
+    let mut secret = Zeroizing::new([0u8; 32]);
+    if raw.len() != 32 {
+        return Err(UpdateError::SignatureInvalid(
+            "Private key must decode to 32 bytes".to_string(),
+        ));
+    }
+    secret.copy_from_slice(&raw);
+    Ok(SigningKey::from_bytes(&secret))
+}
+
+/// Derives the hex-encoded public key from a local Ed25519 private key file without signing probe data.
+pub fn public_key_hex_from_private_key(private_key_path: &Path) -> UpdateResult<String> {
+    let signing_key = load_signing_key(private_key_path)?;
+    Ok(encode_hex(signing_key.verifying_key().as_bytes()))
+}
+
+/// Signs raw `latest.json` bytes using the Ed25519 v2 domain-separated scheme.
+/// Returns `(base64_signature, public_key_hex)`.
+pub fn sign_manifest_bytes(
+    manifest_bytes: &[u8],
+    private_key_path: &Path,
+) -> UpdateResult<(String, String)> {
+    let signing_key = load_signing_key(private_key_path)?;
+    let payload = build_domain_separated_payload(manifest_bytes);
+    let sig = signing_key.sign(&payload);
     let sig_b64 = base64::engine::general_purpose::STANDARD.encode(sig.to_bytes());
     let pub_bytes = *signing_key.verifying_key().as_bytes();
 

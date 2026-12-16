@@ -1,32 +1,67 @@
-//! Safe Update Application & Crash-Resilient Atomic Portable Swap (with Rollback & Locked DLL Rename).
+//! Safe Update Application & Crash-Resilient Atomic Portable Swap (Zero PowerShell,
+//! Private Per-User Staging, Pre-Execution Dual-Hash Re-Verification, Unique `.minpack-upd-*.old`
+//! Backups, Rollback, and Native Win32 `WaitForSingleObject`).
 
 use crate::error::{UpdateError, UpdateResult};
-use crate::manifest::InstallMode;
-use minpack_core::{CancelToken, EncodingChoice, ExtractOptions, NoopProgress, OpenedArchive, SmartExtractMode};
+use crate::manifest::{INSTALLED_MARKER_FILE, SelectedArtifact};
+use crate::verify::verify_file_integrity;
+use minpack_core::{
+    CancelToken, EncodingChoice, ExtractOptions, NoopProgress, OpenedArchive, SmartExtractMode,
+};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, Instant};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+/// Unique marker embedded in MinPack's own update backup filenames so startup cleanup
+/// NEVER touches unrelated user `*.old` or `*.bak` files!
+pub const UPDATE_BACKUP_MARKER: &str = ".minpack-upd-";
+
+/// Private per-user staging root under `%LOCALAPPDATA%\MinPack\UpdateStage` (mitigates `%TEMP%` TOCTOU).
 pub fn update_staging_root() -> PathBuf {
-    std::env::temp_dir().join("MinPackUpdate")
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        PathBuf::from(local).join("MinPack").join("UpdateStage")
+    } else {
+        std::env::temp_dir().join("MinPackUpdateStage")
+    }
 }
 
-/// Launches the appropriate applier for the detected `InstallMode` and returns immediately
-/// so the caller (`MinPack.exe` or `mpk.exe`) can exit cleanly before swap occurs.
+pub fn create_private_staging_dir(tag: &str) -> UpdateResult<PathBuf> {
+    let root = update_staging_root();
+    std::fs::create_dir_all(&root)?;
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir = root.join(format!("{tag}-{}-{nanos}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
+/// Re-verifies downloaded artifact integrity (SHA-256 + BLAKE3 + exact size) immediately before
+/// launching the typed applier, preventing TOCTOU tampering between download and execution.
 pub fn launch_update_apply(
     downloaded_artifact: &Path,
-    mode: InstallMode,
+    selected: &SelectedArtifact,
     current_exe: &Path,
     current_version: &str,
     relaunch_gui: bool,
 ) -> UpdateResult<()> {
+    // Defense-in-depth TOCTOU check immediately before execution / extraction!
+    let info = selected.info();
+    verify_file_integrity(
+        downloaded_artifact,
+        &info.sha256,
+        &info.blake3,
+        info.size_bytes,
+    )?;
+
     let pid = std::process::id();
     let target_dir = current_exe
         .parent()
         .ok_or_else(|| UpdateError::ApplyFailed("Cannot determine executable directory".into()))?;
 
-    match mode {
-        InstallMode::InstalledSetup => {
+    match selected {
+        SelectedArtifact::SetupExe(_) => {
             let mut cmd = Command::new(downloaded_artifact);
             cmd.arg("--silent")
                 .arg("--wait-pid")
@@ -38,19 +73,16 @@ pub fn launch_update_apply(
             if relaunch_gui {
                 cmd.arg("--relaunch");
             }
-            cmd.spawn()
-                .map_err(|e| UpdateError::ApplyFailed(format!("Failed to launch setup installer: {e}")))?;
+            cmd.spawn().map_err(|e| {
+                UpdateError::ApplyFailed(format!("Failed to launch setup installer: {e}"))
+            })?;
             Ok(())
         }
-        InstallMode::PortableSuite => {
-            let staging = update_staging_root();
+        SelectedArtifact::PortableZip(_) => {
+            let staging = create_private_staging_dir("suite")?;
             let unpacked = staging.join("unpacked");
-            if unpacked.exists() {
-                let _ = std::fs::remove_dir_all(&unpacked);
-            }
             std::fs::create_dir_all(&unpacked)?;
 
-            // Extract verified portable ZIP using our own pure-Rust minpack-core!
             let opened = OpenedArchive::open(downloaded_artifact, None, None, EncodingChoice::Auto)
                 .map_err(|e| UpdateError::ApplyFailed(format!("Failed to open update ZIP: {e}")))?;
             let opts = ExtractOptions {
@@ -58,115 +90,124 @@ pub fn launch_update_apply(
                 ..Default::default()
             };
             opened
-                .extract(None, &unpacked, &opts, "self-update", &NoopProgress, &CancelToken::new())
-                .map_err(|e| UpdateError::ApplyFailed(format!("Failed to extract update ZIP: {e}")))?;
+                .extract(
+                    None,
+                    &unpacked,
+                    &opts,
+                    "self-update",
+                    &NoopProgress,
+                    &CancelToken::new(),
+                )
+                .map_err(|e| {
+                    UpdateError::ApplyFailed(format!("Failed to extract update ZIP: {e}"))
+                })?;
 
-            // Use the newly extracted mpk.exe (or existing mpk.exe copied to TEMP) as detached swapper
-            let swapper_src = if unpacked.join("mpk.exe").exists() {
-                unpacked.join("mpk.exe")
+            // Prefer newly extracted mpk.exe, then existing mpk.exe, then current_exe itself
+            let (swapper_src, use_gui_flag) = if unpacked.join("mpk.exe").exists() {
+                (unpacked.join("mpk.exe"), false)
+            } else if target_dir.join("mpk.exe").exists() {
+                (target_dir.join("mpk.exe"), false)
             } else {
-                target_dir.join("mpk.exe")
+                (current_exe.to_path_buf(), true)
             };
-            let swapper_tmp = staging.join("mpk_swapper.exe");
+
+            let swapper_tmp = staging.join("minpack_swapper.exe");
             std::fs::copy(&swapper_src, &swapper_tmp)?;
 
-            let mut cmd = Command::new(&swapper_tmp);
-            cmd.arg("internal-apply-update")
-                .arg("--wait-pid")
-                .arg(pid.to_string())
-                .arg("--source")
-                .arg(&unpacked)
-                .arg("--target")
-                .arg(target_dir)
-                .arg("--updated-from")
-                .arg(current_version);
-            if relaunch_gui {
-                cmd.arg("--relaunch-exe").arg("MinPack.exe");
-            }
-            cmd.spawn()
-                .map_err(|e| UpdateError::ApplyFailed(format!("Failed to launch portable swapper: {e}")))?;
-            Ok(())
+            let relaunch_name = if relaunch_gui {
+                Some("MinPack.exe")
+            } else {
+                None
+            };
+            spawn_native_swapper(
+                &swapper_tmp,
+                use_gui_flag,
+                pid,
+                &unpacked,
+                target_dir,
+                current_version,
+                relaunch_name,
+            )
         }
-        InstallMode::PortableSingleExe => {
-            let staging = update_staging_root();
-            let single_dir = staging.join("single_exe");
-            if single_dir.exists() {
-                let _ = std::fs::remove_dir_all(&single_dir);
-            }
+        SelectedArtifact::SingleGuiExe(_) | SelectedArtifact::SingleCliExe(_) => {
+            let staging = create_private_staging_dir("single")?;
+            let single_dir = staging.join("payload");
             std::fs::create_dir_all(&single_dir)?;
-            let exe_name = current_exe
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("MinPack.exe");
+
+            let exe_name =
+                current_exe
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(match selected {
+                        SelectedArtifact::SingleCliExe(_) => "mpk.exe",
+                        _ => "MinPack.exe",
+                    });
             std::fs::copy(downloaded_artifact, single_dir.join(exe_name))?;
 
-            // If mpk.exe exists alongside, use it; otherwise spawn PowerShell atomic swapper
-            let mpk_local = target_dir.join("mpk.exe");
-            if mpk_local.exists() {
-                let swapper_tmp = staging.join("mpk_swapper.exe");
-                std::fs::copy(&mpk_local, &swapper_tmp)?;
-                let mut cmd = Command::new(&swapper_tmp);
-                cmd.arg("internal-apply-update")
-                    .arg("--wait-pid")
-                    .arg(pid.to_string())
-                    .arg("--source")
-                    .arg(&single_dir)
-                    .arg("--target")
-                    .arg(target_dir)
-                    .arg("--updated-from")
-                    .arg(current_version);
-                if relaunch_gui {
-                    cmd.arg("--relaunch-exe").arg(exe_name);
-                }
-                cmd.spawn().map_err(|e| {
-                    UpdateError::ApplyFailed(format!("Failed to launch single-exe swapper: {e}"))
-                })?;
+            // Pure-Rust detached self-swapper: copy current_exe to private staging and invoke
+            // its built-in swapper command (ZERO powershell.exe, ZERO quoting/wildcard hazards!).
+            let is_cli = matches!(selected, SelectedArtifact::SingleCliExe(_));
+            let swapper_tmp = staging.join("minpack_swapper.exe");
+            std::fs::copy(current_exe, &swapper_tmp)?;
+
+            let relaunch_name = if relaunch_gui && !is_cli {
+                Some(exe_name)
             } else {
-                // Self-contained detached PowerShell swapper for standalone single-file MinPack.exe
-                let target_exe = target_dir.join(exe_name);
-                let new_exe = single_dir.join(exe_name);
-                let ps_script = format!(
-                    "try {{ Wait-Process -Id {pid} -Timeout 12 -ErrorAction SilentlyContinue }} catch {{}}; \
-                     Start-Sleep -Milliseconds 350; \
-                     $old = '{t}.old'; if (Test-Path $old) {{ Remove-Item -Force $old -ErrorAction SilentlyContinue }}; \
-                     if (Test-Path '{t}') {{ Move-Item -Force '{t}' $old }}; \
-                     Move-Item -Force '{n}' '{t}'; \
-                     {relaunch}",
-                    t = target_exe.display().to_string().replace('\'', "''"),
-                    n = new_exe.display().to_string().replace('\'', "''"),
-                    relaunch = if relaunch_gui {
-                        format!(
-                            "Start-Process -FilePath '{}' -ArgumentList '--updated-from','{}'",
-                            target_exe.display().to_string().replace('\'', "''"),
-                            current_version.replace('\'', "''")
-                        )
-                    } else {
-                        String::new()
-                    }
-                );
-                #[cfg(windows)]
-                {
-                    use std::os::windows::process::CommandExt;
-                    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-                    Command::new("powershell.exe")
-                        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps_script])
-                        .creation_flags(CREATE_NO_WINDOW)
-                        .spawn()
-                        .map_err(|e| {
-                            UpdateError::ApplyFailed(format!("Failed to spawn PowerShell swapper: {e}"))
-                        })?;
-                }
-                #[cfg(not(windows))]
-                {
-                    let _ = ps_script;
-                }
-            }
-            Ok(())
+                None
+            };
+            spawn_native_swapper(
+                &swapper_tmp,
+                !is_cli,
+                pid,
+                &single_dir,
+                target_dir,
+                current_version,
+                relaunch_name,
+            )
         }
     }
 }
 
-/// Executes the detached crash-safe directory swap with automatic `.bak` rollback and `.old` rename for locked DLLs.
+#[allow(clippy::too_many_arguments)]
+fn spawn_native_swapper(
+    swapper_exe: &Path,
+    use_gui_flag: bool,
+    wait_pid: u32,
+    source_dir: &Path,
+    target_dir: &Path,
+    updated_from: &str,
+    relaunch_exe: Option<&str>,
+) -> UpdateResult<()> {
+    let mut cmd = Command::new(swapper_exe);
+    if use_gui_flag {
+        cmd.arg("--internal-apply-update");
+    } else {
+        cmd.arg("internal-apply-update");
+    }
+    cmd.arg("--wait-pid")
+        .arg(wait_pid.to_string())
+        .arg("--source")
+        .arg(source_dir)
+        .arg("--target")
+        .arg(target_dir)
+        .arg("--updated-from")
+        .arg(updated_from);
+    if let Some(exe) = relaunch_exe {
+        cmd.arg("--relaunch-exe").arg(exe);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd.spawn()
+        .map_err(|e| UpdateError::ApplyFailed(format!("Failed to launch native swapper: {e}")))?;
+    Ok(())
+}
+
+/// Executes the detached crash-safe directory swap with full rollback (files + newly created dirs)
+/// and unique `.minpack-upd-*.old` backup naming for Explorer-locked DLLs.
 pub fn execute_portable_swap(
     wait_pid: Option<u32>,
     source_dir: &Path,
@@ -175,18 +216,29 @@ pub fn execute_portable_swap(
     updated_from: Option<&str>,
 ) -> UpdateResult<()> {
     if let Some(pid) = wait_pid {
-        wait_for_pid_exit(pid, Duration::from_secs(12));
+        wait_for_pid_exit(pid, Duration::from_secs(15));
     }
 
     std::fs::create_dir_all(target_dir)?;
     let mut backups: Vec<(PathBuf, PathBuf)> = Vec::new();
-    let mut newly_created: Vec<PathBuf> = Vec::new();
+    let mut newly_created_files: Vec<PathBuf> = Vec::new();
+    let mut newly_created_dirs: Vec<PathBuf> = Vec::new();
+    let mut seq = 0u32;
 
-    let copy_result = copy_tree_with_backup(source_dir, target_dir, &mut backups, &mut newly_created);
+    let copy_result = copy_tree_with_backup(
+        source_dir,
+        target_dir,
+        &mut backups,
+        &mut newly_created_files,
+        &mut newly_created_dirs,
+        &mut seq,
+    );
     if let Err(err) = copy_result {
-        // Automatic rollback!
-        for created in newly_created.into_iter().rev() {
+        for created in newly_created_files.into_iter().rev() {
             let _ = std::fs::remove_file(created);
+        }
+        for dir in newly_created_dirs.into_iter().rev() {
+            let _ = std::fs::remove_dir(dir);
         }
         for (orig, bak) in backups.into_iter().rev() {
             let _ = std::fs::remove_file(&orig);
@@ -195,7 +247,7 @@ pub fn execute_portable_swap(
         return Err(err);
     }
 
-    // Best-effort cleanup of backup files (locked explorer DLL `.old` stays until next launch)
+    // Best-effort cleanup of backup files (Explorer-locked DLL stays until next launch)
     for (_, bak) in backups {
         let _ = std::fs::remove_file(&bak);
     }
@@ -218,8 +270,11 @@ fn copy_tree_with_backup(
     src_root: &Path,
     dst_root: &Path,
     backups: &mut Vec<(PathBuf, PathBuf)>,
-    newly_created: &mut Vec<PathBuf>,
+    newly_created_files: &mut Vec<PathBuf>,
+    newly_created_dirs: &mut Vec<PathBuf>,
+    seq: &mut u32,
 ) -> UpdateResult<()> {
+    let pid = std::process::id();
     for entry in std::fs::read_dir(src_root)? {
         let entry = entry?;
         let src_path = entry.path();
@@ -227,35 +282,48 @@ fn copy_tree_with_backup(
         let dst_path = dst_root.join(&file_name);
 
         if src_path.is_dir() {
-            std::fs::create_dir_all(&dst_path)?;
-            copy_tree_with_backup(&src_path, &dst_path, backups, newly_created)?;
+            if !dst_path.exists() {
+                std::fs::create_dir_all(&dst_path)?;
+                newly_created_dirs.push(dst_path.clone());
+            }
+            copy_tree_with_backup(
+                &src_path,
+                &dst_path,
+                backups,
+                newly_created_files,
+                newly_created_dirs,
+                seq,
+            )?;
             continue;
         }
 
         if dst_path.exists() {
-            // Rename existing binary/DLL first (works on NTFS even when Explorer holds a DLL lock!)
-            let bak_name = format!("{}.old", file_name.to_string_lossy());
-            let bak_path = dst_root.join(&bak_name);
-            if bak_path.exists() {
-                let _ = std::fs::remove_file(&bak_path);
-            }
-            let mut renamed = false;
-            for _ in 0..10 {
+            // Generate a unique MinPack-owned backup name so consecutive updates never collide
+            // with an earlier Explorer-locked DLL backup!
+            let mut renamed_bak: Option<PathBuf> = None;
+            for attempt in 0..12u32 {
+                *seq = seq.wrapping_add(1);
+                let bak_name = format!(
+                    "{}{UPDATE_BACKUP_MARKER}{pid}-{}-{attempt}.old",
+                    file_name.to_string_lossy(),
+                    *seq
+                );
+                let bak_path = dst_root.join(&bak_name);
                 if std::fs::rename(&dst_path, &bak_path).is_ok() {
-                    renamed = true;
+                    renamed_bak = Some(bak_path);
                     break;
                 }
-                std::thread::sleep(Duration::from_millis(150));
+                std::thread::sleep(Duration::from_millis(120));
             }
-            if !renamed {
+            let Some(bak_path) = renamed_bak else {
                 return Err(UpdateError::ApplyFailed(format!(
                     "Cannot replace locked file: {}",
                     dst_path.display()
                 )));
-            }
+            };
             backups.push((dst_path.clone(), bak_path));
         } else {
-            newly_created.push(dst_path.clone());
+            newly_created_files.push(dst_path.clone());
         }
 
         std::fs::copy(&src_path, &dst_path)?;
@@ -263,49 +331,86 @@ fn copy_tree_with_backup(
     Ok(())
 }
 
-/// Cleans leftover `.old` / `.bak` binaries and temporary staging folders on app startup.
+/// Safely cleans ONLY MinPack's own `.minpack-upd-*.old` backup files (never deleting
+/// unrelated user `*.old` / `*.bak` files in Downloads/Desktop!) and old staging directories.
 pub fn cleanup_old_update_files(app_dir: &Path) {
-    if let Ok(entries) = std::fs::read_dir(app_dir) {
+    let is_minpack_owned_dir = app_dir.join(INSTALLED_MARKER_FILE).exists()
+        || (app_dir.join("MinPack.exe").exists() && app_dir.join("mpk.exe").exists());
+    clean_marked_backups_in_dir(app_dir, is_minpack_owned_dir, 0);
+
+    // Clean stale staging folders older than 30 seconds so we never race an exiting swapper
+    let staging_root = update_staging_root();
+    if let Ok(entries) = std::fs::read_dir(&staging_root) {
+        let now = SystemTime::now();
         for entry in entries.flatten() {
             let p = entry.path();
-            if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
-                if ext.eq_ignore_ascii_case("old") || ext.eq_ignore_ascii_case("bak") {
+            let old_enough = entry
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| now.duration_since(t).ok())
+                .is_some_and(|age| age >= Duration::from_secs(30));
+            if old_enough {
+                if p.is_dir() {
+                    let _ = std::fs::remove_dir_all(&p);
+                } else {
                     let _ = std::fs::remove_file(&p);
                 }
             }
         }
     }
-    let staging = update_staging_root();
-    if staging.exists() {
-        let _ = std::fs::remove_dir_all(&staging);
-    }
 }
 
-fn wait_for_pid_exit(pid: u32, timeout: Duration) {
-    let start = Instant::now();
-    while start.elapsed() < timeout {
-        if !is_pid_running(pid) {
-            // Brief grace delay for OS file handle flush
-            std::thread::sleep(Duration::from_millis(250));
-            return;
+fn clean_marked_backups_in_dir(dir: &Path, recurse: bool, depth: usize) {
+    if depth > 4 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            if recurse {
+                clean_marked_backups_in_dir(&p, true, depth + 1);
+            }
+            continue;
         }
-        std::thread::sleep(Duration::from_millis(150));
+        if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+            let lower = name.to_ascii_lowercase();
+            if lower.contains(UPDATE_BACKUP_MARKER) && lower.ends_with(".old") {
+                let _ = std::fs::remove_file(&p);
+            }
+        }
     }
 }
 
+/// Waits for `pid` to terminate using native Win32 `OpenProcess(SYNCHRONIZE) + WaitForSingleObject`
+/// (zero `tasklist.exe` process spawns, zero fail-open race!).
 #[cfg(windows)]
-fn is_pid_running(pid: u32) -> bool {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    Command::new("tasklist")
-        .args(["/FI", &format!("PID eq {pid}"), "/NH"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).contains(&pid.to_string()))
-        .unwrap_or(false)
+fn wait_for_pid_exit(pid: u32, timeout: Duration) {
+    type Handle = *mut std::ffi::c_void;
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+
+    unsafe extern "system" {
+        fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> Handle;
+        fn WaitForSingleObject(handle: Handle, millis: u32) -> u32;
+        fn CloseHandle(handle: Handle) -> i32;
+    }
+
+    unsafe {
+        let h = OpenProcess(SYNCHRONIZE, 0, pid);
+        if !h.is_null() {
+            let ms = timeout.as_millis().min(u32::MAX as u128) as u32;
+            let _ = WaitForSingleObject(h, ms);
+            let _ = CloseHandle(h);
+        }
+    }
+    // Brief grace delay for Windows kernel file-handle tear-down
+    std::thread::sleep(Duration::from_millis(200));
 }
 
 #[cfg(not(windows))]
-fn is_pid_running(_pid: u32) -> bool {
-    false
+fn wait_for_pid_exit(_pid: u32, _timeout: Duration) {
+    std::thread::sleep(Duration::from_millis(300));
 }

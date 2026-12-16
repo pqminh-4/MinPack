@@ -117,35 +117,16 @@ pub fn plus_icon<'a>(size: f32, color: Color) -> svg::Svg<'a> {
     make_svg(RAW, size, Some(color))
 }
 
-pub fn layers_icon<'a>(size: f32, color: Color) -> svg::Svg<'a> {
-    const RAW: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none">
-      <path d="M10 3.2L17 7L10 10.8L3 7L10 3.2Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/>
-      <path d="M3 10.6L10 14.4L17 10.6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
-      <path d="M3 14L10 17.6L17 14" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
-    </svg>"#;
-    make_svg(RAW, size, Some(color))
-}
-
-pub fn grid_icon<'a>(size: f32, color: Color) -> svg::Svg<'a> {
-    const RAW: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none">
-      <rect x="3" y="3" width="6" height="6" rx="1.4" stroke="currentColor" stroke-width="1.5"/>
-      <rect x="11" y="3" width="6" height="6" rx="1.4" stroke="currentColor" stroke-width="1.5"/>
-      <rect x="3" y="11" width="6" height="6" rx="1.4" stroke="currentColor" stroke-width="1.5"/>
-      <rect x="11" y="11" width="6" height="6" rx="1.4" stroke="currentColor" stroke-width="1.5"/>
-    </svg>"#;
-    make_svg(RAW, size, Some(color))
-}
-
-pub fn compare_icon<'a>(size: f32, color: Color) -> svg::Svg<'a> {
-    const RAW: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none">
-      <path d="M5 7H15.5M15.5 7L12.5 4M15 13H4.5M4.5 13L7.5 16" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
-    </svg>"#;
-    make_svg(RAW, size, Some(color))
-}
-
 pub fn arrow_right_icon<'a>(size: f32, color: Color) -> svg::Svg<'a> {
     const RAW: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none">
       <path d="M4.5 10H15.5M15.5 10L11 5.5M15.5 10L11 14.5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+    </svg>"#;
+    make_svg(RAW, size, Some(color))
+}
+
+pub fn arrow_left_icon<'a>(size: f32, color: Color) -> svg::Svg<'a> {
+    const RAW: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none">
+      <path d="M15.5 10H4.5M4.5 10L9 5.5M4.5 10L9 14.5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
     </svg>"#;
     make_svg(RAW, size, Some(color))
 }
@@ -169,6 +150,44 @@ pub fn terminal_icon<'a>(size: f32, color: Color) -> svg::Svg<'a> {
     const RAW: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none">
       <rect x="2.8" y="4" width="14.4" height="12" rx="2.4" stroke="currentColor" stroke-width="1.5"/>
       <path d="M6.4 8.2L9.2 10.5L6.4 12.8M10.8 12.8H13.8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+    </svg>"#;
+    make_svg(RAW, size, Some(color))
+}
+
+pub fn settings_icon<'a>(size: f32, color: Color) -> svg::Svg<'a> {
+    const RAW: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none">
+      <circle cx="10" cy="10" r="3.1" stroke="currentColor" stroke-width="1.5"/>
+      <path d="M10 2.8V4.6M10 15.4V17.2M2.8 10H4.6M15.4 10H17.2M4.9 4.9L6.2 6.2M13.8 13.8L15.1 15.1M15.1 4.9L13.8 6.2M6.2 13.8L4.9 15.1" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+    </svg>"#;
+    make_svg(RAW, size, Some(color))
+}
+
+pub fn trash_icon<'a>(size: f32, color: Color) -> svg::Svg<'a> {
+    const RAW: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none">
+      <path d="M4.5 6H15.5M7.5 6V4.2C7.5 3.65 7.95 3.2 8.5 3.2H11.5C12.05 3.2 12.5 3.65 12.5 4.2V6M6 6L6.7 15.4C6.75 16.1 7.35 16.6 8.05 16.6H11.95C12.65 16.6 13.25 16.1 13.3 15.4L14 6" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"/>
+    </svg>"#;
+    make_svg(RAW, size, Some(color))
+}
+
+pub fn edit_icon<'a>(size: f32, color: Color) -> svg::Svg<'a> {
+    const RAW: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none">
+      <path d="M13.4 3.8L16.2 6.6L7.4 15.4L3.8 16.2L4.6 12.6L13.4 3.8Z" stroke="currentColor" stroke-width="1.45" stroke-linejoin="round"/>
+    </svg>"#;
+    make_svg(RAW, size, Some(color))
+}
+
+pub fn hard_drive_icon<'a>(size: f32, color: Color) -> svg::Svg<'a> {
+    const RAW: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none">
+      <rect x="3" y="4.5" width="14" height="11" rx="2.4" fill="currentColor" fill-opacity="0.14" stroke="currentColor" stroke-width="1.45"/>
+      <path d="M3 11.5H17" stroke="currentColor" stroke-width="1.35"/>
+      <circle cx="14" cy="13.5" r="0.9" fill="currentColor"/>
+    </svg>"#;
+    make_svg(RAW, size, Some(color))
+}
+
+pub fn drag_icon<'a>(size: f32, color: Color) -> svg::Svg<'a> {
+    const RAW: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none">
+      <path d="M10 3V17M3 10H17M10 3L7.5 5.5M10 3L12.5 5.5M10 17L7.5 14.5M10 17L12.5 14.5M3 10L5.5 7.5M3 10L5.5 12.5M17 10L14.5 7.5M17 10L14.5 12.5" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"/>
     </svg>"#;
     make_svg(RAW, size, Some(color))
 }

@@ -12,6 +12,18 @@ pub enum CoreError {
     #[error("Incorrect password or corrupted authentication tag")]
     WrongPassword,
 
+    #[error("Keyfile required to unlock this MinPack Vault")]
+    KeyfileRequired,
+
+    #[error("Unsupported MinPack Vault format version v{0} (v2 required)")]
+    UnsupportedVaultVersion(u16),
+
+    #[error("Encryption is not supported for archive format: {0}")]
+    EncryptionUnsupportedForFormat(String),
+
+    #[error("Source and destination archive paths must be different: {0}")]
+    SameSourceAndDestination(String),
+
     #[error("Archive entry not found: {0}")]
     EntryNotFound(u32),
 
@@ -66,6 +78,26 @@ impl From<&CoreError> for ErrorPayload {
             },
             CoreError::WrongPassword => Self {
                 code: "WRONG_PASSWORD",
+                message: err.to_string(),
+                headers_encrypted: None,
+            },
+            CoreError::KeyfileRequired => Self {
+                code: "KEYFILE_REQUIRED",
+                message: err.to_string(),
+                headers_encrypted: Some(true),
+            },
+            CoreError::UnsupportedVaultVersion(_) => Self {
+                code: "UNSUPPORTED_VAULT_VERSION",
+                message: err.to_string(),
+                headers_encrypted: None,
+            },
+            CoreError::EncryptionUnsupportedForFormat(_) => Self {
+                code: "ENCRYPTION_UNSUPPORTED",
+                message: err.to_string(),
+                headers_encrypted: None,
+            },
+            CoreError::SameSourceAndDestination(_) => Self {
+                code: "SAME_SOURCE_AND_DEST",
                 message: err.to_string(),
                 headers_encrypted: None,
             },

@@ -26,20 +26,21 @@ pub fn render_pdf_page_rgba(
         Some(pw) if !pw.is_empty() => hayro::hayro_syntax::Pdf::new_with_password(data, pw),
         _ => hayro::hayro_syntax::Pdf::new(data),
     }
-    .map_err(|e| CoreError::Other(format!("Không thể giải mã PDF trong RAM: {e:?}")))?;
+    .map_err(|e| CoreError::Other(format!("Failed to decode PDF in RAM: {e:?}")))?;
 
     let pages = pdf.pages();
     let total_pages = pages.len();
     if total_pages == 0 {
-        return Err(CoreError::Other("Tệp PDF không có trang nào".to_string()));
+        return Err(CoreError::Other("PDF document has no pages".to_string()));
     }
 
     let clamped = page_index.min(total_pages - 1);
     let page = &pages[clamped];
-    let (raw_w, _raw_h) = page.render_dimensions();
-    let target_w = max_width.clamp(320, 2048) as f32;
-    let scale = if raw_w > 1.0 {
-        (target_w / raw_w).clamp(0.5, 3.0)
+    let (raw_w, raw_h) = page.render_dimensions();
+    let target_max = max_width.clamp(320, 2048) as f32;
+    let max_side = raw_w.max(raw_h);
+    let scale = if max_side.is_finite() && max_side > 1.0 {
+        (target_max / max_side).clamp(0.01, 3.0)
     } else {
         1.5
     };

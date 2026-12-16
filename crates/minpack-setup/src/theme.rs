@@ -232,12 +232,28 @@ pub fn lang_group_container(p: Palette) -> container::Style {
 pub fn primary_cta_button(p: Palette, status: button::Status) -> button::Style {
     let (start, end) = match status {
         button::Status::Hovered => (
-            if p.is_dark { hex(0x6BE3EE) } else { hex(0x14A2BC) },
-            if p.is_dark { hex(0x408BFF) } else { hex(0x3B76F6) },
+            if p.is_dark {
+                hex(0x6BE3EE)
+            } else {
+                hex(0x14A2BC)
+            },
+            if p.is_dark {
+                hex(0x408BFF)
+            } else {
+                hex(0x3B76F6)
+            },
         ),
         button::Status::Pressed => (
-            if p.is_dark { hex(0x47BAC6) } else { hex(0x0B7A90) },
-            if p.is_dark { hex(0x2164D6) } else { hex(0x1D4ED8) },
+            if p.is_dark {
+                hex(0x47BAC6)
+            } else {
+                hex(0x0B7A90)
+            },
+            if p.is_dark {
+                hex(0x2164D6)
+            } else {
+                hex(0x1D4ED8)
+            },
         ),
         button::Status::Disabled => (p.pill_bg, p.pill_bg),
         button::Status::Active => (p.accent, p.accent_alt),
@@ -278,8 +294,20 @@ pub fn primary_cta_button(p: Palette, status: button::Status) -> button::Style {
 
 pub fn solid_accent_button(p: Palette, status: button::Status) -> button::Style {
     let bg = match status {
-        button::Status::Hovered => if p.is_dark { hex(0x6CE2ED) } else { hex(0x12A0B8) },
-        button::Status::Pressed => if p.is_dark { hex(0x44BAC6) } else { hex(0x0A788E) },
+        button::Status::Hovered => {
+            if p.is_dark {
+                hex(0x6CE2ED)
+            } else {
+                hex(0x12A0B8)
+            }
+        }
+        button::Status::Pressed => {
+            if p.is_dark {
+                hex(0x44BAC6)
+            } else {
+                hex(0x0A788E)
+            }
+        }
         _ => p.accent,
     };
     button::Style {
@@ -382,7 +410,11 @@ pub fn lang_pill_button(p: Palette, active: bool, status: button::Status) -> but
             p.text_muted
         },
         border: Border {
-            color: if active { p.accent_border } else { Color::TRANSPARENT },
+            color: if active {
+                p.accent_border
+            } else {
+                Color::TRANSPARENT
+            },
             width: if active { 1.0 } else { 0.0 },
             radius: 6.0.into(),
         },
@@ -443,7 +475,11 @@ pub fn setup_checkbox(p: Palette, status: checkbox::Status) -> checkbox::Style {
         background: Background::Color(if is_checked { p.accent } else { p.input_bg }),
         icon_color: p.accent_fg,
         border: Border {
-            color: if is_checked { p.accent } else { p.border_strong },
+            color: if is_checked {
+                p.accent
+            } else {
+                p.border_strong
+            },
             width: 1.2,
             radius: 5.0.into(),
         },

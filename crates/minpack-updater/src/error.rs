@@ -8,10 +8,18 @@ pub enum UpdateError {
     #[error("Invalid update manifest JSON: {0}")]
     InvalidManifest(String),
 
+    #[error("Update manifest expired at {0} (freeze-attack protection)")]
+    ManifestExpired(String),
+
+    #[error(
+        "Current version {current} is below minimum supported auto-update version {minimum}; manual install required"
+    )]
+    VersionUnsupported { current: String, minimum: String },
+
     #[error("Ed25519 signature verification failed: {0}")]
     SignatureInvalid(String),
 
-    #[error("Blocked disallowed download URL (must originate from official GitHub repository): {0}")]
+    #[error("Blocked disallowed URL (must originate from official HTTPS GitHub repository): {0}")]
     DisallowedUrl(String),
 
     #[error("Download integrity verification failed ({kind}): expected {expected}, got {actual}")]

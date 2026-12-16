@@ -14,5 +14,16 @@ minpack-updater = { path = "../minpack-updater" }
 clap = { version = "4.6", features = ["derive"] }
 serde_json.workspace = true
 blake3.workspace = true
+sha2.workspace = true
 chrono.workspace = true
 zeroize.workspace = true
+tempfile.workspace = true
+rayon.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.56"
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_System_Console",
+    "Win32_UI_Shell",
+] }

@@ -1,21 +1,23 @@
 use crate::error::{CoreError, CoreResult};
+use crate::format::split::BackingSource;
 use crate::format::zip_fmt::emit_progress;
-use crate::format::{ArchiveDriver, ArchiveFormat, RawEntry};
-use crate::progress::{
-    CancelToken, ExtractOptions, ExtractReport, ProgressSink, VerifyReport,
+use crate::format::{
+    ArchiveDriver, ArchiveFormat, PartialFileGuard, RawEntry, system_time_to_unix_i64,
 };
+use crate::progress::{CancelToken, ExtractOptions, ExtractReport, ProgressSink, VerifyReport};
 use crate::security::{
-    ZipBombGuard, is_os_junk_entry, plan_smart_extract, resolve_overwrite_path, safe_join,
-    to_windows_long_path,
+    ZipBombGuard, apply_mtime, is_os_junk_entry, open_output_file_atomic, plan_smart_extract,
+    safe_join, safe_join_file, to_windows_long_path,
 };
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
-use std::path::{Path, PathBuf};
-use std::time::{Instant, UNIX_EPOCH};
+use std::path::Path;
+use std::time::Instant;
 use unrar_rs::{RarArchive, RarError};
+use zeroize::Zeroizing;
 
 pub struct RarDriver {
-    path: PathBuf,
+    source: BackingSource,
     archive_size: u64,
     entries: Vec<RawEntry>,
     is_solid: bool,
@@ -25,23 +27,43 @@ pub struct RarDriver {
 
 impl RarDriver {
     pub fn open(path: &Path, password: Option<&[u8]>) -> CoreResult<Self> {
-        let long_path = to_windows_long_path(path);
-        let archive_size = fs::metadata(&long_path).map(|m| m.len()).unwrap_or(0);
-        let file = File::open(&long_path)?;
+        Self::open_source(BackingSource::from_path(path)?, password)
+    }
 
-        let pw_str = password.map(|b| String::from_utf8_lossy(b).into_owned());
-        let (mut archive, headers_encrypted) = match &pw_str {
-            Some(p) if !p.is_empty() => {
-                let a = RarArchive::open_with_password(file, p)
-                    .map_err(|e| map_rar_err(e, true))?;
-                (a, true)
-            }
-            _ => {
-                let a = RarArchive::open(file).map_err(|e| map_rar_err(e, false))?;
+    pub fn open_source(source: BackingSource, password: Option<&[u8]>) -> CoreResult<Self> {
+        let first_vol_size = source.total_len();
+        let pw_zero: Option<Zeroizing<String>> = password
+            .filter(|b| !b.is_empty())
+            .map(|b| Zeroizing::new(String::from_utf8_lossy(b).into_owned()));
+
+        // Probe without password first to truthfully detect whether headers are encrypted (`-hp`)
+        let (mut archive, headers_encrypted) = match RarArchive::open(source.open_stream()?) {
+            Ok(mut a) => {
+                if let Some(ref p) = pw_zero {
+                    a.set_password(p.as_str());
+                }
                 (a, false)
             }
+            Err(RarError::EncryptedArchive) => match &pw_zero {
+                Some(p) => {
+                    let a = RarArchive::open_with_password(source.open_stream()?, p.as_str())
+                        .map_err(|e| map_rar_err(e, true))?;
+                    (a, true)
+                }
+                None => {
+                    return Err(CoreError::PasswordRequired {
+                        headers_encrypted: true,
+                    });
+                }
+            },
+            Err(e) => return Err(map_rar_err(e, pw_zero.is_some())),
         };
-        attach_sibling_volumes(&mut archive, path);
+
+        let extra_vol_bytes = match &source {
+            BackingSource::File(p) => attach_sibling_volumes(&mut archive, p),
+            _ => 0,
+        };
+        let archive_size = first_vol_size.saturating_add(extra_vol_bytes);
 
         let mut entries = Vec::with_capacity(archive.len());
         let mut has_encrypted = headers_encrypted;
@@ -51,15 +73,11 @@ impl RarDriver {
             if m.is_encrypted {
                 has_encrypted = true;
             }
-            let raw_bytes = m
-                .raw_name_bytes
-                .clone()
-                .unwrap_or_else(|| m.raw_name.as_bytes().to_vec());
-            let is_utf8 = std::str::from_utf8(&raw_bytes).is_ok();
-            let modified_ts = m
-                .mtime
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map(|d| d.as_secs() as i64);
+            let (raw_bytes, is_utf8) = match &m.raw_name_bytes {
+                Some(raw) => (raw.clone(), raw.is_ascii()),
+                None => (m.raw_name.as_bytes().to_vec(), true),
+            };
+            let modified_ts = m.mtime.and_then(system_time_to_unix_i64);
 
             entries.push(RawEntry {
                 id: idx as u32,
@@ -77,7 +95,7 @@ impl RarDriver {
         }
 
         Ok(Self {
-            path: path.to_path_buf(),
+            source,
             archive_size,
             entries,
             is_solid,
@@ -87,20 +105,21 @@ impl RarDriver {
     }
 
     fn open_handle(&self, password: Option<&[u8]>) -> CoreResult<RarArchive> {
-        let file = File::open(to_windows_long_path(&self.path))?;
-        let pw_str = password.map(|b| String::from_utf8_lossy(b).into_owned());
-        let mut archive = match &pw_str {
-            Some(p) if !p.is_empty() => {
-                RarArchive::open_with_password(file, p).map_err(|e| map_rar_err(e, true))?
-            }
-            _ => RarArchive::open(file).map_err(|e| map_rar_err(e, false))?,
+        let stream = self.source.open_stream()?;
+        let pw_zero: Option<Zeroizing<String>> = password
+            .filter(|b| !b.is_empty())
+            .map(|b| Zeroizing::new(String::from_utf8_lossy(b).into_owned()));
+        let mut archive = match &pw_zero {
+            Some(p) => RarArchive::open_with_password(stream, p.as_str())
+                .map_err(|e| map_rar_err(e, true))?,
+            None => RarArchive::open(stream).map_err(|e| map_rar_err(e, false))?,
         };
-        if let Some(p) = pw_str {
-            if !p.is_empty() {
-                archive.set_password(p);
-            }
+        if let Some(ref p) = pw_zero {
+            archive.set_password(p.as_str());
         }
-        attach_sibling_volumes(&mut archive, &self.path);
+        if let BackingSource::File(ref p) = self.source {
+            let _ = attach_sibling_volumes(&mut archive, p);
+        }
         Ok(archive)
     }
 }
@@ -111,7 +130,7 @@ impl ArchiveDriver for RarDriver {
     }
 
     fn archive_path(&self) -> &Path {
-        &self.path
+        self.source.display_path()
     }
 
     fn entries(&self) -> &[RawEntry] {
@@ -149,6 +168,7 @@ impl ArchiveDriver for RarDriver {
             });
         }
 
+        let pw_provided = password.is_some_and(|p| !p.is_empty());
         let mut archive = self.open_handle(password)?;
         let mut sink = BoundedVecWriter {
             buf: Vec::with_capacity((meta.uncompressed_size as usize).min(max_bytes)),
@@ -157,7 +177,7 @@ impl ArchiveDriver for RarDriver {
         };
         let res = archive
             .by_index(entry_id as usize)
-            .map_err(|e| map_rar_err(e, password.is_some()))?
+            .map_err(|e| map_rar_err(e, pw_provided))?
             .copy_to(&mut sink);
 
         if sink.overflowed {
@@ -166,7 +186,7 @@ impl ArchiveDriver for RarDriver {
                 limit: max_bytes,
             });
         }
-        res.map_err(|e| map_rar_err(e, password.is_some()))?;
+        res.map_err(|e| map_rar_err(e, pw_provided))?;
         Ok(sink.buf)
     }
 
@@ -187,7 +207,7 @@ impl ArchiveDriver for RarDriver {
             .collect();
         let plan = plan_smart_extract(
             dest_dir,
-            &self.path,
+            self.source.display_path(),
             &selected_paths,
             opts.mode,
             opts.strip_os_junk,
@@ -199,19 +219,28 @@ impl ArchiveDriver for RarDriver {
         sorted_ids.sort_unstable();
         sorted_ids.dedup();
 
-        let files_total = sorted_ids
-            .iter()
-            .filter_map(|&id| self.entries.get(id as usize))
-            .filter(|e| !e.is_dir && !e.is_symlink)
-            .count() as u64;
-        let bytes_total: u64 = sorted_ids
-            .iter()
-            .filter_map(|&id| self.entries.get(id as usize))
-            .filter(|e| !e.is_dir && !e.is_symlink)
-            .map(|e| e.uncompressed_size)
-            .sum();
+        let mut files_total = 0u64;
+        let mut bytes_total = 0u64;
+        for &id in &sorted_ids {
+            let Some(e) = self.entries.get(id as usize) else {
+                continue;
+            };
+            let Some(dp) = decoded_paths.get(id as usize) else {
+                continue;
+            };
+            if e.is_dir || e.is_symlink || (opts.strip_os_junk && is_os_junk_entry(dp)) {
+                continue;
+            }
+            files_total += 1;
+            bytes_total = bytes_total.saturating_add(e.uncompressed_size);
+        }
 
-        let pw_slice = opts.password.as_ref().map(|s| s.as_bytes());
+        let pw_slice = opts
+            .password
+            .as_ref()
+            .map(|s| s.as_bytes())
+            .filter(|b| !b.is_empty());
+        let pw_provided = pw_slice.is_some();
         let mut archive = self.open_handle(pw_slice)?;
         let bomb_guard = ZipBombGuard::new(self.archive_size, opts.allow_high_ratio);
 
@@ -237,22 +266,34 @@ impl ArchiveDriver for RarDriver {
                 continue;
             }
 
-            let target = safe_join(&plan.effective_dest, dec_path)?;
             if raw.is_dir {
-                fs::create_dir_all(&target)?;
-                dirs_created += 1;
+                if !opts.flat_extract {
+                    let target = safe_join(&plan.effective_dest, dec_path)?;
+                    fs::create_dir_all(&target)?;
+                    dirs_created += 1;
+                }
                 continue;
             }
-            if let Some(parent) = target.parent() {
-                fs::create_dir_all(parent)?;
-            }
 
-            let Some(final_path) = resolve_overwrite_path(&target, opts.overwrite)? else {
+            let target = safe_join_file(&plan.effective_dest, dec_path, opts.flat_extract)?;
+            let Some((file, final_path)) = open_output_file_atomic(&target, opts.overwrite)? else {
                 skipped_files += 1;
+                bytes_written = bytes_written.saturating_add(raw.uncompressed_size);
+                emit_progress(
+                    progress,
+                    task_id,
+                    "extracting",
+                    dec_path,
+                    files_extracted + skipped_files,
+                    files_total,
+                    bytes_written,
+                    bytes_total,
+                    started,
+                );
                 continue;
             };
 
-            let file = File::create(&final_path)?;
+            let mut guard = PartialFileGuard::new(final_path);
             let mut guarded = GuardedWriter {
                 inner: BufWriter::with_capacity(256 * 1024, file),
                 guard: &bomb_guard,
@@ -263,16 +304,24 @@ impl ArchiveDriver for RarDriver {
 
             let copy_res = archive
                 .by_index(eid as usize)
-                .map_err(|e| map_rar_err(e, pw_slice.is_some()))?
+                .map_err(|e| map_rar_err(e, pw_provided))?
                 .copy_to(&mut guarded);
 
             if let Some(err) = guarded.err.take() {
                 drop(guarded);
-                let _ = fs::remove_file(&final_path);
                 return Err(err);
             }
-            copy_res.map_err(|e| map_rar_err(e, pw_slice.is_some()))?;
+            copy_res.map_err(|e| map_rar_err(e, pw_provided))?;
             guarded.inner.flush()?;
+            let inner_file = guarded
+                .inner
+                .into_inner()
+                .map_err(|e| CoreError::Io(e.into_error()))?;
+            if opts.restore_mtime {
+                apply_mtime(&inner_file, raw.modified_ts);
+            }
+            drop(inner_file);
+            guard.defuse();
 
             bytes_written += guarded.written;
             files_extracted += 1;
@@ -308,9 +357,19 @@ impl ArchiveDriver for RarDriver {
         cancel: &CancelToken,
     ) -> CoreResult<VerifyReport> {
         let started = Instant::now();
+        let pw_provided = password.is_some_and(|p| !p.is_empty());
         let mut archive = self.open_handle(password)?;
-        let files_total = self.entries.iter().filter(|e| !e.is_dir).count() as u64;
-        let bytes_total: u64 = self.entries.iter().map(|e| e.uncompressed_size).sum();
+        let files_total = self
+            .entries
+            .iter()
+            .filter(|e| !e.is_dir && !e.is_symlink)
+            .count() as u64;
+        let bytes_total: u64 = self
+            .entries
+            .iter()
+            .filter(|e| !e.is_dir && !e.is_symlink)
+            .map(|e| e.uncompressed_size)
+            .sum();
 
         let mut files_checked = 0u64;
         let mut bytes_checked = 0u64;
@@ -323,15 +382,24 @@ impl ArchiveDriver for RarDriver {
             if entry.is_dir || entry.is_symlink {
                 continue;
             }
-            let mut sink = std::io::sink();
+            let mut sink = CancelSink {
+                cancel,
+                cancelled: false,
+            };
             match archive
                 .by_index(entry.id as usize)
                 .and_then(|e| e.copy_to(&mut sink))
             {
                 Ok(n) => bytes_checked += n,
                 Err(e) => {
-                    let mapped = map_rar_err(e, password.is_some());
-                    if matches!(mapped, CoreError::WrongPassword | CoreError::PasswordRequired { .. }) {
+                    if sink.cancelled || cancel.is_cancelled() {
+                        return Err(CoreError::Cancelled);
+                    }
+                    let mapped = map_rar_err(e, pw_provided);
+                    if matches!(
+                        mapped,
+                        CoreError::WrongPassword | CoreError::PasswordRequired { .. }
+                    ) {
                         return Err(mapped);
                     }
                     failures.push(format!("Entry #{}: {mapped}", entry.id));
@@ -357,14 +425,16 @@ impl ArchiveDriver for RarDriver {
             bytes_checked,
             failures,
             elapsed_ms: started.elapsed().as_millis() as u64,
+            chunks_verified: 0,
+            chunks_total: 0,
         })
     }
 }
 
-struct BoundedVecWriter {
-    buf: Vec<u8>,
-    max_bytes: usize,
-    overflowed: bool,
+pub(crate) struct BoundedVecWriter {
+    pub buf: Vec<u8>,
+    pub max_bytes: usize,
+    pub overflowed: bool,
 }
 
 impl Write for BoundedVecWriter {
@@ -381,19 +451,22 @@ impl Write for BoundedVecWriter {
     }
 }
 
-struct GuardedWriter<'a, W: Write> {
-    inner: W,
-    guard: &'a ZipBombGuard,
-    cancel: &'a CancelToken,
-    written: u64,
-    err: Option<CoreError>,
+pub(crate) struct GuardedWriter<'a, W: Write> {
+    pub inner: W,
+    pub guard: &'a ZipBombGuard,
+    pub cancel: &'a CancelToken,
+    pub written: u64,
+    pub err: Option<CoreError>,
 }
 
 impl<W: Write> Write for GuardedWriter<'_, W> {
     fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
         if self.cancel.is_cancelled() {
             self.err = Some(CoreError::Cancelled);
-            return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "cancelled"));
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "cancelled",
+            ));
         }
         if let Err(e) = self.guard.record(data.len() as u64) {
             self.err = Some(e);
@@ -409,15 +482,38 @@ impl<W: Write> Write for GuardedWriter<'_, W> {
     }
 }
 
-/// Discovers and attaches sibling RAR volumes (`.part2.rar`, `.part02.rar`, `.r00`...) next to volume 0.
-fn attach_sibling_volumes(archive: &mut RarArchive, first_path: &Path) {
+struct CancelSink<'a> {
+    cancel: &'a CancelToken,
+    cancelled: bool,
+}
+
+impl Write for CancelSink<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.cancel.is_cancelled() {
+            self.cancelled = true;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "cancelled",
+            ));
+        }
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Discovers and attaches sibling RAR volumes (`.partN.rar`, `.r00..r99`, `.s00..z99`)
+/// and returns total byte size of all attached sibling volumes so `ZipBombGuard` never false-positives.
+fn attach_sibling_volumes(archive: &mut RarArchive, first_path: &Path) -> u64 {
     let Some(parent) = first_path.parent() else {
-        return;
+        return 0;
     };
     let Some(fname) = first_path.file_name().and_then(|s| s.to_str()) else {
-        return;
+        return 0;
     };
     let lower = fname.to_ascii_lowercase();
+    let mut extra_bytes = 0u64;
 
     // New-style naming: `name.part1.rar`, `name.part01.rar`, `name.part001.rar`
     if let Some(part_pos) = lower.rfind(".part") {
@@ -426,35 +522,54 @@ fn attach_sibling_volumes(archive: &mut RarArchive, first_path: &Path) {
             let digits = &after_part[..dot_rar];
             if !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()) {
                 let width = digits.len();
+                let opened_num: usize = digits.parse().unwrap_or(1);
                 let prefix = &fname[..part_pos + 5];
                 let suffix = &after_part[dot_rar..];
-                for vol_num in 2..=999usize {
+                for vol_num in 1..=999usize {
+                    if vol_num == opened_num {
+                        continue;
+                    }
                     let cand = parent.join(format!("{prefix}{vol_num:0width$}{suffix}"));
                     if !cand.exists() {
-                        break;
+                        if vol_num > opened_num {
+                            break;
+                        }
+                        continue;
                     }
                     if let Ok(f) = File::open(to_windows_long_path(&cand)) {
-                        let _ = archive.add_volume(vol_num - 1, Box::new(f));
+                        let sz = f.metadata().map(|m| m.len()).unwrap_or(0);
+                        if archive.add_volume(vol_num - 1, Box::new(f)).is_ok() {
+                            extra_bytes = extra_bytes.saturating_add(sz);
+                        }
                     }
                 }
-                return;
+                return extra_bytes;
             }
         }
     }
 
-    // Legacy naming: `name.rar` -> `name.r00`, `name.r01`, ...
+    // Legacy naming: `name.rar` -> `name.r00..r99`, `name.s00..z99`
     if lower.ends_with(".rar") {
         let stem = &fname[..fname.len() - 4];
-        for idx in 0..=99usize {
-            let cand = parent.join(format!("{stem}.r{idx:02}"));
-            if !cand.exists() {
-                break;
-            }
-            if let Ok(f) = File::open(to_windows_long_path(&cand)) {
-                let _ = archive.add_volume(idx + 1, Box::new(f));
+        let mut vol_index = 1usize;
+        'outer: for letter in b'r'..=b'z' {
+            let ch = letter as char;
+            for idx in 0..=99usize {
+                let cand = parent.join(format!("{stem}.{ch}{idx:02}"));
+                if !cand.exists() {
+                    break 'outer;
+                }
+                if let Ok(f) = File::open(to_windows_long_path(&cand)) {
+                    let sz = f.metadata().map(|m| m.len()).unwrap_or(0);
+                    if archive.add_volume(vol_index, Box::new(f)).is_ok() {
+                        extra_bytes = extra_bytes.saturating_add(sz);
+                    }
+                }
+                vol_index += 1;
             }
         }
     }
+    extra_bytes
 }
 
 fn map_rar_err(err: RarError, password_provided: bool) -> CoreError {

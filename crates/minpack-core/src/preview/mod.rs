@@ -67,7 +67,28 @@ pub fn classify_preview(name: &str, magic_sample: &[u8]) -> (PreviewKind, String
     // Check nested archive extensions
     if matches!(
         ext.as_str(),
-        "zip" | "7z" | "rar" | "tar" | "zst" | "gz" | "tgz" | "xz" | "txz" | "bz2" | "iso" | "mpk"
+        "zip"
+            | "7z"
+            | "rar"
+            | "tar"
+            | "zst"
+            | "tzst"
+            | "gz"
+            | "tgz"
+            | "xz"
+            | "txz"
+            | "bz2"
+            | "tbz2"
+            | "iso"
+            | "udf"
+            | "mpk"
+            | "jar"
+            | "apk"
+            | "cbz"
+            | "cbr"
+            | "docx"
+            | "xlsx"
+            | "pptx"
     ) {
         return (
             PreviewKind::NestedArchive,
@@ -88,6 +109,10 @@ pub fn classify_preview(name: &str, magic_sample: &[u8]) -> (PreviewKind, String
                 "avif" => "image/avif",
                 "bmp" => "image/bmp",
                 "ico" => "image/x-icon",
+                "tif" | "tiff" => "image/tiff",
+                "tga" => "image/x-tga",
+                "qoi" => "image/qoi",
+                "ppm" | "pgm" => "image/x-portable-anymap",
                 _ => "image/png",
             };
             (PreviewKind::Image, mime.to_string(), None)
@@ -145,7 +170,10 @@ pub fn classify_preview(name: &str, magic_sample: &[u8]) -> (PreviewKind, String
 
 /// If the image format is not natively supported by WebView2 (TIFF, TGA, QOI, PNM),
 /// transcodes it in RAM to PNG bytes without touching the disk.
-pub fn normalize_image_for_webview(bytes: &[u8], mime: &str) -> (Vec<u8>, String, Option<(u32, u32)>) {
+pub fn normalize_image_for_webview(
+    bytes: &[u8],
+    mime: &str,
+) -> (Vec<u8>, String, Option<(u32, u32)>) {
     if mime == "image/svg+xml" {
         return (bytes.to_vec(), mime.to_string(), None);
     }
@@ -156,7 +184,13 @@ pub fn normalize_image_for_webview(bytes: &[u8], mime: &str) -> (Vec<u8>, String
 
     let natively_supported = matches!(
         mime,
-        "image/png" | "image/jpeg" | "image/gif" | "image/webp" | "image/avif" | "image/bmp" | "image/x-icon"
+        "image/png"
+            | "image/jpeg"
+            | "image/gif"
+            | "image/webp"
+            | "image/avif"
+            | "image/bmp"
+            | "image/x-icon"
     );
 
     if natively_supported {
@@ -178,19 +212,30 @@ pub fn normalize_image_for_webview(bytes: &[u8], mime: &str) -> (Vec<u8>, String
 
 /// Decodes any supported raster or SVG image strictly in RAM into straight RGBA8 pixels
 /// ready for zero-copy GPU texture upload (`iced::widget::image::Handle::from_rgba`).
+/// Enforces strict image dimension & allocation limits to prevent image-bomb OOMs.
 pub fn decode_image_rgba(bytes: &[u8], mime: &str, max_dim: u32) -> CoreResult<RenderedRgba> {
-    if mime == "image/svg+xml" || bytes.starts_with(b"<svg") || bytes.starts_with(b"<?xml") {
-        if let Ok(svg_img) = render_svg_rgba(bytes, max_dim) {
-            return Ok(svg_img);
-        }
+    if (mime == "image/svg+xml" || bytes.starts_with(b"<svg") || bytes.starts_with(b"<?xml"))
+        && let Ok(svg_img) = render_svg_rgba(bytes, max_dim)
+    {
+        return Ok(svg_img);
     }
 
-    let dyn_img = image::load_from_memory(bytes)
-        .map_err(|e| CoreError::Other(format!("Không thể giải mã hình ảnh trong RAM: {e}")))?;
+    let mut reader = image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| CoreError::Other(format!("Failed to detect image format in RAM: {e}")))?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(16_384);
+    limits.max_image_height = Some(16_384);
+    limits.max_alloc = Some(128 * 1024 * 1024);
+    reader.limits(limits);
 
-    let (w, h) = (dyn_img.width(), dyn_img.height());
+    let dyn_img = reader
+        .decode()
+        .map_err(|e| CoreError::Other(format!("Failed to decode image in RAM: {e}")))?;
+
+    let (orig_w, orig_h) = (dyn_img.width(), dyn_img.height());
     let limit = max_dim.clamp(128, 4096);
-    let resized = if w > limit || h > limit {
+    let resized = if orig_w > limit || orig_h > limit {
         dyn_img.thumbnail(limit, limit)
     } else {
         dyn_img
@@ -200,17 +245,26 @@ pub fn decode_image_rgba(bytes: &[u8], mime: &str, max_dim: u32) -> CoreResult<R
     Ok(RenderedRgba {
         width: rgba_img.width(),
         height: rgba_img.height(),
+        original_width: orig_w,
+        original_height: orig_h,
         rgba: rgba_img.into_raw(),
     })
 }
 
 /// Decodes bytes to text with optional encoding override for the Code/Markdown/JSON/CSV viewers.
-pub fn decode_preview_text(bytes: &[u8], encoding_override: Option<EncodingChoice>) -> (String, String) {
+pub fn decode_preview_text(
+    bytes: &[u8],
+    encoding_override: Option<EncodingChoice>,
+) -> (String, String) {
     decode_text_preview(bytes, encoding_override)
 }
 
 fn is_likely_text(sample: &[u8]) -> bool {
     if sample.is_empty() {
+        return true;
+    }
+    // Recognize Windows UTF-16 LE/BE BOM text files before NUL-byte rejection
+    if sample.starts_with(&[0xFF, 0xFE]) || sample.starts_with(&[0xFE, 0xFF]) {
         return true;
     }
     let check = &sample[..sample.len().min(4096)];

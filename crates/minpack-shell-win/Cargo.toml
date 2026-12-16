@@ -12,11 +12,10 @@ crate-type = ["cdylib", "rlib"]
 windows = { version = "0.58", features = [
     "implement",
     "Win32_Foundation",
+    "Win32_Globalization",
     "Win32_System_Com",
     "Win32_System_LibraryLoader",
-    "Win32_System_Registry",
     "Win32_UI_Shell",
     "Win32_UI_Shell_Common",
-    "Win32_UI_WindowsAndMessaging",
 ] }
 windows-core = "0.58"

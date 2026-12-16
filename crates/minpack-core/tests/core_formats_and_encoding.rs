@@ -1,6 +1,6 @@
 use minpack_core::encoding::{EncodingChoice, decode_archive_paths};
 use minpack_core::format::RawEntry;
-use minpack_core::security::{plan_smart_extract, sanitize_archive_path, ZipBombGuard};
+use minpack_core::security::{ZipBombGuard, plan_smart_extract, sanitize_archive_path};
 use minpack_core::{
     CancelToken, CompressOptions, CoreError, CreateFormat, ExtractOptions, NoopProgress,
     OpenedArchive, SmartExtractMode, create_archive, rewrite_zip_utf8,
@@ -20,28 +20,116 @@ fn encode_cp1258(s: &str) -> Vec<u8> {
     let mut prepared = String::new();
     for c in s.chars() {
         let decomposed = match c {
-            'à' => "a\u{0300}", 'á' => "a\u{0301}", 'ả' => "a\u{0309}", 'ã' => "a\u{0303}", 'ạ' => "a\u{0323}",
-            'ằ' => "ă\u{0300}", 'ắ' => "ă\u{0301}", 'ẳ' => "ă\u{0309}", 'ẵ' => "ă\u{0303}", 'ặ' => "ă\u{0323}",
-            'ầ' => "â\u{0300}", 'ấ' => "â\u{0301}", 'ẩ' => "â\u{0309}", 'ẫ' => "â\u{0303}", 'ậ' => "â\u{0323}",
-            'è' => "e\u{0300}", 'é' => "e\u{0301}", 'ẻ' => "e\u{0309}", 'ẽ' => "e\u{0303}", 'ẹ' => "e\u{0323}",
-            'ề' => "ê\u{0300}", 'ế' => "ê\u{0301}", 'ể' => "ê\u{0309}", 'ễ' => "ê\u{0303}", 'ệ' => "ê\u{0323}",
-            'ì' => "i\u{0300}", 'í' => "i\u{0301}", 'ỉ' => "i\u{0309}", 'ĩ' => "i\u{0303}", 'ị' => "i\u{0323}",
-            'ò' => "o\u{0300}", 'ó' => "o\u{0301}", 'ỏ' => "o\u{0309}", 'õ' => "o\u{0303}", 'ọ' => "o\u{0323}",
-            'ồ' => "ô\u{0300}", 'ố' => "ô\u{0301}", 'ổ' => "ô\u{0309}", 'ỗ' => "ô\u{0303}", 'ộ' => "ô\u{0323}",
-            'ờ' => "ơ\u{0300}", 'ớ' => "ơ\u{0301}", 'ở' => "ơ\u{0309}", 'ỡ' => "ơ\u{0303}", 'ợ' => "ơ\u{0323}",
-            'ù' => "u\u{0300}", 'ú' => "u\u{0301}", 'ủ' => "u\u{0309}", 'ũ' => "u\u{0303}", 'ụ' => "u\u{0323}",
-            'ừ' => "ư\u{0300}", 'ứ' => "ư\u{0301}", 'ử' => "ư\u{0309}", 'ữ' => "ư\u{0303}", 'ự' => "ư\u{0323}",
-            'ỳ' => "y\u{0300}", 'ý' => "y\u{0301}", 'ỷ' => "y\u{0309}", 'ỹ' => "y\u{0303}", 'ỵ' => "y\u{0323}",
-            'À' => "A\u{0300}", 'Á' => "A\u{0301}", 'Ả' => "A\u{0309}", 'Ã' => "A\u{0303}", 'Ạ' => "A\u{0323}",
-            'Ằ' => "Ă\u{0300}", 'Ắ' => "Ă\u{0301}", 'Ẳ' => "Ă\u{0309}", 'Ẵ' => "Ă\u{0303}", 'Ặ' => "Ă\u{0323}",
-            'Ầ' => "Â\u{0300}", 'Ấ' => "Â\u{0301}", 'Ẩ' => "Â\u{0309}", 'Ẫ' => "Â\u{0303}", 'Ậ' => "Â\u{0323}",
-            'È' => "E\u{0300}", 'É' => "E\u{0301}", 'Ẻ' => "E\u{0309}", 'Ẽ' => "E\u{0303}", 'Ẹ' => "E\u{0323}",
-            'Ề' => "Ê\u{0300}", 'Ế' => "Ê\u{0301}", 'Ể' => "Ê\u{0309}", 'Ễ' => "Ê\u{0303}", 'Ệ' => "Ê\u{0323}",
-            'Ò' => "O\u{0300}", 'Ó' => "O\u{0301}", 'Ỏ' => "O\u{0309}", 'Õ' => "O\u{0303}", 'Ọ' => "O\u{0323}",
-            'Ồ' => "Ô\u{0300}", 'Ố' => "Ô\u{0301}", 'Ổ' => "Ô\u{0309}", 'Ỗ' => "Ô\u{0303}", 'Ộ' => "Ô\u{0323}",
-            'Ờ' => "Ơ\u{0300}", 'Ớ' => "Ơ\u{0301}", 'Ở' => "Ơ\u{0309}", 'Ỡ' => "Ơ\u{0303}", 'Ợ' => "Ơ\u{0323}",
-            'Ù' => "U\u{0300}", 'Ú' => "U\u{0301}", 'Ủ' => "U\u{0309}", 'Ũ' => "U\u{0303}", 'Ụ' => "U\u{0323}",
-            'Ừ' => "Ư\u{0300}", 'Ứ' => "Ư\u{0301}", 'Ử' => "Ư\u{0309}", 'Ữ' => "Ư\u{0303}", 'Ự' => "Ư\u{0323}",
+            'à' => "a\u{0300}",
+            'á' => "a\u{0301}",
+            'ả' => "a\u{0309}",
+            'ã' => "a\u{0303}",
+            'ạ' => "a\u{0323}",
+            'ằ' => "ă\u{0300}",
+            'ắ' => "ă\u{0301}",
+            'ẳ' => "ă\u{0309}",
+            'ẵ' => "ă\u{0303}",
+            'ặ' => "ă\u{0323}",
+            'ầ' => "â\u{0300}",
+            'ấ' => "â\u{0301}",
+            'ẩ' => "â\u{0309}",
+            'ẫ' => "â\u{0303}",
+            'ậ' => "â\u{0323}",
+            'è' => "e\u{0300}",
+            'é' => "e\u{0301}",
+            'ẻ' => "e\u{0309}",
+            'ẽ' => "e\u{0303}",
+            'ẹ' => "e\u{0323}",
+            'ề' => "ê\u{0300}",
+            'ế' => "ê\u{0301}",
+            'ể' => "ê\u{0309}",
+            'ễ' => "ê\u{0303}",
+            'ệ' => "ê\u{0323}",
+            'ì' => "i\u{0300}",
+            'í' => "i\u{0301}",
+            'ỉ' => "i\u{0309}",
+            'ĩ' => "i\u{0303}",
+            'ị' => "i\u{0323}",
+            'ò' => "o\u{0300}",
+            'ó' => "o\u{0301}",
+            'ỏ' => "o\u{0309}",
+            'õ' => "o\u{0303}",
+            'ọ' => "o\u{0323}",
+            'ồ' => "ô\u{0300}",
+            'ố' => "ô\u{0301}",
+            'ổ' => "ô\u{0309}",
+            'ỗ' => "ô\u{0303}",
+            'ộ' => "ô\u{0323}",
+            'ờ' => "ơ\u{0300}",
+            'ớ' => "ơ\u{0301}",
+            'ở' => "ơ\u{0309}",
+            'ỡ' => "ơ\u{0303}",
+            'ợ' => "ơ\u{0323}",
+            'ù' => "u\u{0300}",
+            'ú' => "u\u{0301}",
+            'ủ' => "u\u{0309}",
+            'ũ' => "u\u{0303}",
+            'ụ' => "u\u{0323}",
+            'ừ' => "ư\u{0300}",
+            'ứ' => "ư\u{0301}",
+            'ử' => "ư\u{0309}",
+            'ữ' => "ư\u{0303}",
+            'ự' => "ư\u{0323}",
+            'ỳ' => "y\u{0300}",
+            'ý' => "y\u{0301}",
+            'ỷ' => "y\u{0309}",
+            'ỹ' => "y\u{0303}",
+            'ỵ' => "y\u{0323}",
+            'À' => "A\u{0300}",
+            'Á' => "A\u{0301}",
+            'Ả' => "A\u{0309}",
+            'Ã' => "A\u{0303}",
+            'Ạ' => "A\u{0323}",
+            'Ằ' => "Ă\u{0300}",
+            'Ắ' => "Ă\u{0301}",
+            'Ẳ' => "Ă\u{0309}",
+            'Ẵ' => "Ă\u{0303}",
+            'Ặ' => "Ă\u{0323}",
+            'Ầ' => "Â\u{0300}",
+            'Ấ' => "Â\u{0301}",
+            'Ẩ' => "Â\u{0309}",
+            'Ẫ' => "Â\u{0303}",
+            'Ậ' => "Â\u{0323}",
+            'È' => "E\u{0300}",
+            'É' => "E\u{0301}",
+            'Ẻ' => "E\u{0309}",
+            'Ẽ' => "E\u{0303}",
+            'Ẹ' => "E\u{0323}",
+            'Ề' => "Ê\u{0300}",
+            'Ế' => "Ê\u{0301}",
+            'Ể' => "Ê\u{0309}",
+            'Ễ' => "Ê\u{0303}",
+            'Ệ' => "Ê\u{0323}",
+            'Ò' => "O\u{0300}",
+            'Ó' => "O\u{0301}",
+            'Ỏ' => "O\u{0309}",
+            'Õ' => "O\u{0303}",
+            'Ọ' => "O\u{0323}",
+            'Ồ' => "Ô\u{0300}",
+            'Ố' => "Ô\u{0301}",
+            'Ổ' => "Ô\u{0309}",
+            'Ỗ' => "Ô\u{0303}",
+            'Ộ' => "Ô\u{0323}",
+            'Ờ' => "Ơ\u{0300}",
+            'Ớ' => "Ơ\u{0301}",
+            'Ở' => "Ơ\u{0309}",
+            'Ỡ' => "Ơ\u{0303}",
+            'Ợ' => "Ơ\u{0323}",
+            'Ù' => "U\u{0300}",
+            'Ú' => "U\u{0301}",
+            'Ủ' => "U\u{0309}",
+            'Ũ' => "U\u{0303}",
+            'Ụ' => "U\u{0323}",
+            'Ừ' => "Ư\u{0300}",
+            'Ứ' => "Ư\u{0301}",
+            'Ử' => "Ư\u{0309}",
+            'Ữ' => "Ư\u{0303}",
+            'Ự' => "Ư\u{0323}",
             _ => {
                 prepared.push(c);
                 continue;
@@ -129,10 +217,7 @@ fn test_double_encoded_utf8_cp1252_and_cp437_mojibake() {
 
 #[test]
 fn test_shift_jis_japanese_auto_repair() {
-    let expected = vec![
-        "資料/日本語ドキュメント.txt",
-        "画像/東京タワー写真.png",
-    ];
+    let expected = vec!["資料/日本語ドキュメント.txt", "画像/東京タワー写真.png"];
     let entries: Vec<RawEntry> = expected
         .iter()
         .enumerate()
@@ -211,8 +296,11 @@ fn test_multicore_roundtrip_zip_tar_zst_and_7z_encrypted() {
     let src_dir = dir.path().join("Dự án MinPack");
     fs::create_dir_all(src_dir.join("Tài liệu")).unwrap();
 
-    let payload_txt = "Xin chào MinPack — Lõi Rust đa nhân hỗ trợ tiếng Việt hoàn hảo!\n".repeat(400);
-    let payload_bin: Vec<u8> = (0..32_768u32).map(|i| ((i * 31) ^ (i >> 3)) as u8).collect();
+    let payload_txt =
+        "Xin chào MinPack — Lõi Rust đa nhân hỗ trợ tiếng Việt hoàn hảo!\n".repeat(400);
+    let payload_bin: Vec<u8> = (0..32_768u32)
+        .map(|i| ((i * 31) ^ (i >> 3)) as u8)
+        .collect();
 
     fs::write(src_dir.join("Tài liệu/Báo cáo.txt"), &payload_txt).unwrap();
     fs::write(src_dir.join("sample.bin"), &payload_bin).unwrap();
@@ -230,7 +318,7 @@ fn test_multicore_roundtrip_zip_tar_zst_and_7z_encrypted() {
         ..Default::default()
     };
     let rep = create_archive(
-        &[src_dir.clone()],
+        std::slice::from_ref(&src_dir),
         &zip_path,
         &zip_opts,
         "t1",
@@ -267,7 +355,14 @@ fn test_multicore_roundtrip_zip_tar_zst_and_7z_encrypted() {
         ..Default::default()
     };
     opened_zip
-        .extract(None, &out_zip, &ext_opts, "t2", &NoopProgress, &CancelToken::new())
+        .extract(
+            None,
+            &out_zip,
+            &ext_opts,
+            "t2",
+            &NoopProgress,
+            &CancelToken::new(),
+        )
         .unwrap();
     assert_eq!(
         blake3::hash(&fs::read(out_zip.join("Dự án MinPack/sample.bin")).unwrap()),
@@ -289,7 +384,7 @@ fn test_multicore_roundtrip_zip_tar_zst_and_7z_encrypted() {
         ..Default::default()
     };
     create_archive(
-        &[src_dir.clone()],
+        std::slice::from_ref(&src_dir),
         &tzst_path,
         &tzst_opts,
         "t3",
@@ -315,7 +410,7 @@ fn test_multicore_roundtrip_zip_tar_zst_and_7z_encrypted() {
         ..Default::default()
     };
     create_archive(
-        &[src_dir.clone()],
+        std::slice::from_ref(&src_dir),
         &sz_path,
         &sz_opts,
         "t4",
@@ -327,7 +422,9 @@ fn test_multicore_roundtrip_zip_tar_zst_and_7z_encrypted() {
     // Opening header-encrypted 7z without password must request password
     assert!(matches!(
         OpenedArchive::open(&sz_path, None, None, EncodingChoice::Auto),
-        Err(CoreError::PasswordRequired { headers_encrypted: true })
+        Err(CoreError::PasswordRequired {
+            headers_encrypted: true
+        })
     ));
 
     // Opening with correct password works & previews cleanly
@@ -436,7 +533,14 @@ fn test_iso9660_minimal_image_open_preview_and_extract() {
 
     let out = dir.path().join("iso_out");
     opened
-        .extract(None, &out, &ExtractOptions::default(), "iso1", &NoopProgress, &CancelToken::new())
+        .extract(
+            None,
+            &out,
+            &ExtractOptions::default(),
+            "iso1",
+            &NoopProgress,
+            &CancelToken::new(),
+        )
         .unwrap();
     let extracted_files: Vec<_> = fs::read_dir(&out).unwrap().collect();
     assert_eq!(extracted_files.len(), 1);

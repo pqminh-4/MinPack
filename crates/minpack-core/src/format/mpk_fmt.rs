@@ -1,17 +1,22 @@
 use crate::crypto::{
-    Argon2ParamsConfig, VaultKeys, chunk_nonce, decrypt_aead, derive_vault_keys, encrypt_aead,
-    fill_random, hash_keyfile, index_nonce,
+    Argon2ParamsConfig, MAX_ARGON2_MEM_KIB, MAX_ARGON2_P_COST, MAX_ARGON2_T_COST, VaultKeys,
+    chunk_nonce, decrypt_aead, decrypt_aead_chunk, derive_vault_keys, encrypt_aead, fill_random,
+    hash_keyfile, index_nonce,
 };
 use crate::error::{CoreError, CoreResult};
+use crate::format::split::{BackingSource, SourceStream};
 use crate::format::zip_fmt::emit_progress;
-use crate::format::{ArchiveDriver, ArchiveFormat, RawEntry, collect_input_files};
+use crate::format::{
+    ArchiveDriver, ArchiveFormat, PartialFileGuard, RawEntry, SourceFileItem, collect_input_files,
+    system_time_to_unix_i64,
+};
 use crate::progress::{
     CancelToken, CompressOptions, CompressReport, ExtractOptions, ExtractReport, ProgressSink,
-    VerifyReport,
+    VerifyReport, num_threads_default,
 };
 use crate::security::{
-    ZipBombGuard, is_os_junk_entry, plan_smart_extract, resolve_overwrite_path, safe_join,
-    to_windows_long_path,
+    ZipBombGuard, apply_mtime, is_os_junk_entry, open_output_file_atomic, plan_smart_extract,
+    safe_join, safe_join_file, to_windows_long_path,
 };
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -19,16 +24,20 @@ use std::fs::{self, File};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Instant, UNIX_EPOCH};
+use std::time::Instant;
 
-pub const MPK_MAGIC: &[u8; 4] = b"MPK1";
-pub const MPK_TRAILER_MAGIC: &[u8; 8] = b"MPK1END\0";
+pub const MPK_MAGIC: &[u8; 4] = b"MPK2";
+pub const MPK_LEGACY_MAGIC: &[u8; 4] = b"MPK1";
+pub const MPK_TRAILER_MAGIC: &[u8; 8] = b"MPK2END\0";
 pub const MPK_HEADER_LEN: usize = 64;
 pub const MPK_TRAILER_LEN: usize = 20;
-pub const MPK_VERSION: u16 = 1;
+pub const MPK_VERSION: u16 = 2;
 pub const MPK_FLAG_ZSTD: u16 = 0x0001;
 pub const MPK_FLAG_KEYFILE: u16 = 0x0002;
 pub const MPK_CHUNK_SIZE: usize = 1024 * 1024; // 1 MiB per authenticated chunk
+const MAX_MPK_FOOTER_CIPHER: usize = 64 * 1024 * 1024;
+const MAX_MPK_FOOTER_PLAIN: usize = 64 * 1024 * 1024;
+const MAX_MPK_CHUNK_CIPHER: usize = MPK_CHUNK_SIZE + 128 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct MpkHeader {
@@ -41,7 +50,12 @@ pub struct MpkHeader {
 }
 
 impl MpkHeader {
-    fn encode(flags: u16, argon2: Argon2ParamsConfig, salt: [u8; 32], base_nonce: [u8; 12]) -> Self {
+    pub(crate) fn encode(
+        flags: u16,
+        argon2: Argon2ParamsConfig,
+        salt: [u8; 32],
+        base_nonce: [u8; 12],
+    ) -> Self {
         let mut raw = [0u8; MPK_HEADER_LEN];
         raw[0..4].copy_from_slice(MPK_MAGIC);
         raw[4..6].copy_from_slice(&MPK_VERSION.to_le_bytes());
@@ -61,20 +75,34 @@ impl MpkHeader {
         }
     }
 
-    fn decode(raw: [u8; MPK_HEADER_LEN]) -> CoreResult<Self> {
+    pub(crate) fn decode(raw: [u8; MPK_HEADER_LEN]) -> CoreResult<Self> {
+        if &raw[0..4] == MPK_LEGACY_MAGIC {
+            return Err(CoreError::UnsupportedVaultVersion(1));
+        }
         if &raw[0..4] != MPK_MAGIC {
-            return Err(CoreError::CorruptedArchive("Invalid MPK1 magic header".to_string()));
+            return Err(CoreError::CorruptedArchive(
+                "Invalid MPK2 magic header".to_string(),
+            ));
         }
         let version = u16::from_le_bytes([raw[4], raw[5]]);
         if version != MPK_VERSION {
-            return Err(CoreError::UnsupportedFormat(format!(
-                "Unsupported MinPack Vault version {version}"
-            )));
+            return Err(CoreError::UnsupportedVaultVersion(version));
         }
         let flags = u16::from_le_bytes([raw[6], raw[7]]);
         let m_cost_kib = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
         let t_cost = u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]);
         let p_cost = u32::from_le_bytes([raw[16], raw[17], raw[18], raw[19]]);
+        if !(1024..=MAX_ARGON2_MEM_KIB).contains(&m_cost_kib)
+            || t_cost == 0
+            || t_cost > MAX_ARGON2_T_COST
+            || p_cost == 0
+            || p_cost > MAX_ARGON2_P_COST
+        {
+            return Err(CoreError::Crypto(
+                "Invalid or excessive Argon2id parameters in MPK2 header".to_string(),
+            ));
+        }
+
         let mut salt = [0u8; 32];
         salt.copy_from_slice(&raw[20..52]);
         let mut base_nonce = [0u8; 12];
@@ -104,38 +132,40 @@ impl MpkHeader {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct MpkChunkRef {
-    chunk_id: u64,
-    offset: u64,
-    cipher_len: u32,
-    plain_len: u32,
-    is_final: bool,
+pub(crate) struct MpkChunkRef {
+    pub chunk_id: u64,
+    pub offset: u64,
+    pub cipher_len: u32,
+    pub plain_len: u32,
+    pub is_final: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct MpkFileEntry {
-    path: String,
-    is_dir: bool,
-    size: u64,
-    compressed_size: u64,
-    modified_ts: Option<i64>,
-    blake3_hex: Option<String>,
-    chunks: Vec<MpkChunkRef>,
+pub(crate) struct MpkFileEntry {
+    pub path: String,
+    pub is_dir: bool,
+    pub size: u64,
+    pub compressed_size: u64,
+    pub modified_ts: Option<i64>,
+    pub blake3_hex: Option<String>,
+    pub chunks: Vec<MpkChunkRef>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct MpkIndex {
-    entries: Vec<MpkFileEntry>,
+pub(crate) struct MpkIndex {
+    pub entries: Vec<MpkFileEntry>,
 }
 
 pub struct MpkDriver {
-    path: PathBuf,
+    source: BackingSource,
     archive_size: u64,
-    header: MpkHeader,
-    index: MpkIndex,
+    footer_offset: u64,
+    pub(crate) header: MpkHeader,
+    pub(crate) index: MpkIndex,
     entries: Vec<RawEntry>,
+    total_chunks: u64,
     /// Derived keys kept in `ZeroizeOnDrop` memory for this open tab session!
-    keys: VaultKeys,
+    pub(crate) keys: VaultKeys,
 }
 
 impl MpkDriver {
@@ -144,19 +174,65 @@ impl MpkDriver {
         password: Option<&[u8]>,
         keyfile_path: Option<&Path>,
     ) -> CoreResult<Self> {
-        let long_path = to_windows_long_path(path);
-        let mut file = File::open(&long_path)?;
-        let archive_size = file.metadata()?.len();
+        Self::open_source(BackingSource::from_path(path)?, password, keyfile_path)
+    }
+
+    pub fn open_source(
+        source: BackingSource,
+        password: Option<&[u8]>,
+        keyfile_path: Option<&Path>,
+    ) -> CoreResult<Self> {
+        let mut file = source.open_stream()?;
+        let archive_size = source.total_len();
+        if archive_size >= 4 {
+            let mut magic_probe = [0u8; 4];
+            file.read_exact(&mut magic_probe)?;
+            if &magic_probe == MPK_LEGACY_MAGIC {
+                return Err(CoreError::UnsupportedVaultVersion(1));
+            }
+            file.seek(SeekFrom::Start(0))?;
+        }
         if archive_size < (MPK_HEADER_LEN + MPK_TRAILER_LEN) as u64 {
             return Err(CoreError::CorruptedArchive(
                 "Truncated MinPack Vault file".to_string(),
             ));
         }
 
+        // 1. Validate header magic, version, and Argon2id parameter bounds BEFORE KDF
         let mut hdr_buf = [0u8; MPK_HEADER_LEN];
         file.read_exact(&mut hdr_buf)?;
         let header = MpkHeader::decode(hdr_buf)?;
 
+        // 2. Validate 20-byte trailer & footer bounds BEFORE running expensive Argon2id!
+        file.seek(SeekFrom::End(-(MPK_TRAILER_LEN as i64)))?;
+        let mut trailer = [0u8; MPK_TRAILER_LEN];
+        file.read_exact(&mut trailer)?;
+        if &trailer[12..20] != MPK_TRAILER_MAGIC {
+            return Err(CoreError::CorruptedArchive(
+                "Invalid MPK2 trailer signature".to_string(),
+            ));
+        }
+
+        let footer_offset = u64::from_le_bytes(trailer[0..8].try_into().unwrap());
+        let footer_len = u32::from_le_bytes(trailer[8..12].try_into().unwrap()) as usize;
+        let max_footer_end = archive_size - MPK_TRAILER_LEN as u64;
+        let footer_end = footer_offset
+            .checked_add(footer_len as u64)
+            .ok_or_else(|| {
+                CoreError::CorruptedArchive("Integer overflow in MPK2 footer bounds".to_string())
+            })?;
+
+        if footer_offset < MPK_HEADER_LEN as u64
+            || footer_end > max_footer_end
+            || footer_len == 0
+            || footer_len > MAX_MPK_FOOTER_CIPHER
+        {
+            return Err(CoreError::CorruptedArchive(
+                "Corrupted MPK2 footer bounds".to_string(),
+            ));
+        }
+
+        // 3. Verify credentials presence
         let pw = match password {
             Some(p) if !p.is_empty() => p,
             _ => {
@@ -170,35 +246,14 @@ impl MpkDriver {
             Some(p) => Some(hash_keyfile(p)?),
             None => {
                 if header.requires_keyfile() {
-                    return Err(CoreError::WrongPassword);
+                    return Err(CoreError::KeyfileRequired);
                 }
                 None
             }
         };
 
+        // 4. Derive Argon2id + HKDF-SHA256 v2 keys and decrypt bounded footer
         let keys = derive_vault_keys(pw, kf_hash.as_deref(), &header.salt, header.argon2)?;
-
-        // Read 20-byte trailer
-        file.seek(SeekFrom::End(-(MPK_TRAILER_LEN as i64)))?;
-        let mut trailer = [0u8; MPK_TRAILER_LEN];
-        file.read_exact(&mut trailer)?;
-        if &trailer[12..20] != MPK_TRAILER_MAGIC {
-            return Err(CoreError::CorruptedArchive(
-                "Invalid MPK1 trailer signature".to_string(),
-            ));
-        }
-
-        let footer_offset = u64::from_le_bytes(trailer[0..8].try_into().unwrap());
-        let footer_len = u32::from_le_bytes(trailer[8..12].try_into().unwrap()) as usize;
-
-        if footer_offset < MPK_HEADER_LEN as u64
-            || footer_offset + footer_len as u64 > archive_size - MPK_TRAILER_LEN as u64
-            || footer_len > 128 * 1024 * 1024
-        {
-            return Err(CoreError::CorruptedArchive(
-                "Corrupted MPK1 footer bounds".to_string(),
-            ));
-        }
 
         file.seek(SeekFrom::Start(footer_offset))?;
         let mut footer_cipher = vec![0u8; footer_len];
@@ -206,65 +261,133 @@ impl MpkDriver {
 
         let footer_aad = make_index_aad(&header.raw_bytes);
         let idx_nonce = index_nonce(&header.base_nonce);
-        let footer_compressed = decrypt_aead(&keys.index_key, &idx_nonce, &footer_aad, &footer_cipher)?;
+        let footer_compressed =
+            decrypt_aead(&keys.index_key, &idx_nonce, &footer_aad, &footer_cipher)?;
 
-        let footer_json = zstd::stream::decode_all(&footer_compressed[..])
-            .map_err(|e| CoreError::CorruptedArchive(format!("Index zstd decode error: {e}")))?;
+        let footer_json = decode_zstd_bounded(&footer_compressed, MAX_MPK_FOOTER_PLAIN)?;
         let index: MpkIndex = serde_json::from_slice(&footer_json)
             .map_err(|e| CoreError::CorruptedArchive(format!("Index JSON parse error: {e}")))?;
 
         let method_str = if header.is_zstd() {
-            "Zstd + AES-256-GCM"
+            "Zstd + AES-256-GCM (v2)"
         } else {
-            "Stored + AES-256-GCM"
+            "Stored + AES-256-GCM (v2)"
         };
 
+        let mut total_chunks = 0u64;
         let entries: Vec<RawEntry> = index
             .entries
             .iter()
             .enumerate()
-            .map(|(i, e)| RawEntry {
-                id: i as u32,
-                raw_path_bytes: e.path.as_bytes().to_vec(),
-                is_utf8_flagged: true,
-                is_dir: e.is_dir,
-                is_symlink: false,
-                uncompressed_size: e.size,
-                compressed_size: e.compressed_size,
-                modified_ts: e.modified_ts,
-                crc32: None,
-                encrypted: true,
-                compression_method: method_str.to_string(),
+            .map(|(i, e)| {
+                total_chunks = total_chunks.saturating_add(e.chunks.len() as u64);
+                RawEntry {
+                    id: i as u32,
+                    raw_path_bytes: e.path.as_bytes().to_vec(),
+                    is_utf8_flagged: true,
+                    is_dir: e.is_dir,
+                    is_symlink: false,
+                    uncompressed_size: e.size,
+                    compressed_size: e.compressed_size,
+                    modified_ts: e.modified_ts,
+                    crc32: None,
+                    encrypted: true,
+                    compression_method: method_str.to_string(),
+                }
             })
             .collect();
 
         Ok(Self {
-            path: path.to_path_buf(),
+            source,
             archive_size,
+            footer_offset,
             header,
             index,
             entries,
+            total_chunks,
             keys,
         })
     }
 
-    /// Reads and decrypts a single authenticated chunk directly from the archive file.
-    fn decrypt_chunk(&self, file: &mut File, cref: &MpkChunkRef) -> CoreResult<Vec<u8>> {
+    /// Reads and decrypts a single authenticated chunk with strict length & Zstd bomb bounds.
+    fn decrypt_chunk(&self, file: &mut SourceStream, cref: &MpkChunkRef) -> CoreResult<Vec<u8>> {
+        let clen = cref.cipher_len as usize;
+        if clen == 0 || clen > MAX_MPK_CHUNK_CIPHER {
+            return Err(CoreError::CorruptedArchive(format!(
+                "Chunk {} exceeds maximum ciphertext size ({clen} bytes)",
+                cref.chunk_id
+            )));
+        }
+        let end = cref.offset.checked_add(clen as u64).ok_or_else(|| {
+            CoreError::CorruptedArchive("Chunk offset integer overflow".to_string())
+        })?;
+        if cref.offset < MPK_HEADER_LEN as u64 || end > self.footer_offset {
+            return Err(CoreError::CorruptedArchive(format!(
+                "Chunk {} out of data section bounds",
+                cref.chunk_id
+            )));
+        }
+        if cref.plain_len as usize > MPK_CHUNK_SIZE {
+            return Err(CoreError::CorruptedArchive(format!(
+                "Chunk {} declares invalid plaintext size {}",
+                cref.chunk_id, cref.plain_len
+            )));
+        }
+
         file.seek(SeekFrom::Start(cref.offset))?;
-        let mut cipher = vec![0u8; cref.cipher_len as usize];
+        let mut cipher = vec![0u8; clen];
         file.read_exact(&mut cipher)?;
 
         let nonce = chunk_nonce(&self.header.base_nonce, cref.chunk_id);
         let aad = make_chunk_aad(&self.header.raw_bytes, cref.chunk_id, cref.is_final);
-        let plain_or_zstd = decrypt_aead(&self.keys.data_key, &nonce, &aad, &cipher)?;
+        let plain_or_zstd = decrypt_aead_chunk(&self.keys.data_key, &nonce, &aad, &cipher)?;
 
-        if self.header.is_zstd() {
-            let decoded = zstd::stream::decode_all(&plain_or_zstd[..])
-                .map_err(|e| CoreError::CorruptedArchive(format!("Zstd chunk error: {e}")))?;
-            Ok(decoded)
+        let decoded = if self.header.is_zstd() {
+            decode_zstd_bounded(&plain_or_zstd, MPK_CHUNK_SIZE)?
         } else {
-            Ok(plain_or_zstd)
+            plain_or_zstd
+        };
+
+        if decoded.len() != cref.plain_len as usize {
+            return Err(CoreError::CorruptedArchive(format!(
+                "Chunk {} plaintext length mismatch (expected {}, got {})",
+                cref.chunk_id,
+                cref.plain_len,
+                decoded.len()
+            )));
         }
+        Ok(decoded)
+    }
+
+    fn validate_entry_chunks(entry: &MpkFileEntry) -> CoreResult<()> {
+        if entry.is_dir {
+            return Ok(());
+        }
+        if entry.chunks.is_empty() {
+            return Err(CoreError::CorruptedArchive(format!(
+                "Vault entry {} has no authenticated chunks",
+                entry.path
+            )));
+        }
+        let last_idx = entry.chunks.len() - 1;
+        let mut declared_total = 0u64;
+        for (i, c) in entry.chunks.iter().enumerate() {
+            let expected_final = i == last_idx;
+            if c.is_final != expected_final {
+                return Err(CoreError::CorruptedArchive(format!(
+                    "Vault entry {} has invalid is_final flag on chunk {}",
+                    entry.path, c.chunk_id
+                )));
+            }
+            declared_total = declared_total.saturating_add(c.plain_len as u64);
+        }
+        if declared_total != entry.size {
+            return Err(CoreError::CorruptedArchive(format!(
+                "Vault entry {} size mismatch (declared {}, chunks sum {})",
+                entry.path, entry.size, declared_total
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -274,11 +397,15 @@ impl ArchiveDriver for MpkDriver {
     }
 
     fn archive_path(&self) -> &Path {
-        &self.path
+        self.source.display_path()
     }
 
     fn entries(&self) -> &[RawEntry] {
         &self.entries
+    }
+
+    fn total_aead_chunks(&self) -> u64 {
+        self.total_chunks
     }
 
     fn encryption_summary(&self) -> Option<String> {
@@ -289,7 +416,7 @@ impl ArchiveDriver for MpkDriver {
             ""
         };
         Some(format!(
-            "AES-256-GCM + Argon2id ({mib} MiB, t={}, p={}){kf}",
+            "MPK v2 • AES-256-GCM + Argon2id ({mib} MiB, t={}, p={}){kf}",
             self.header.argon2.t_cost, self.header.argon2.p_cost
         ))
     }
@@ -305,6 +432,8 @@ impl ArchiveDriver for MpkDriver {
             .entries
             .get(entry_id as usize)
             .ok_or(CoreError::EntryNotFound(entry_id))?;
+        Self::validate_entry_chunks(entry)?;
+
         if entry.size > max_bytes as u64 {
             return Err(CoreError::PreviewTooLarge {
                 size: entry.size,
@@ -312,8 +441,7 @@ impl ArchiveDriver for MpkDriver {
             });
         }
 
-        // O(1) Random-Access: decrypt ONLY this file's authenticated chunks!
-        let mut file = File::open(to_windows_long_path(&self.path))?;
+        let mut file = self.source.open_stream()?;
         let mut out = Vec::with_capacity((entry.size as usize).min(max_bytes));
         let mut hasher = blake3::Hasher::new();
 
@@ -329,13 +457,20 @@ impl ArchiveDriver for MpkDriver {
             out.extend_from_slice(&chunk_bytes);
         }
 
-        if let Some(ref expected_hex) = entry.blake3_hex {
-            if hasher.finalize().to_hex().as_str() != expected_hex.as_str() {
-                return Err(CoreError::CorruptedArchive(format!(
-                    "BLAKE3 integrity mismatch for {}",
-                    entry.path
-                )));
-            }
+        if out.len() as u64 != entry.size {
+            return Err(CoreError::CorruptedArchive(format!(
+                "Truncated payload for {}",
+                entry.path
+            )));
+        }
+
+        if let Some(ref expected_hex) = entry.blake3_hex
+            && hasher.finalize().to_hex().as_str() != expected_hex.as_str()
+        {
+            return Err(CoreError::CorruptedArchive(format!(
+                "BLAKE3 integrity mismatch for {}",
+                entry.path
+            )));
         }
         Ok(out)
     }
@@ -357,7 +492,7 @@ impl ArchiveDriver for MpkDriver {
             .collect();
         let plan = plan_smart_extract(
             dest_dir,
-            &self.path,
+            self.source.display_path(),
             &selected_paths,
             opts.mode,
             opts.strip_os_junk,
@@ -369,6 +504,9 @@ impl ArchiveDriver for MpkDriver {
         let mut bytes_total = 0u64;
 
         for &eid in entry_ids {
+            if cancel.is_cancelled() {
+                return Err(CoreError::Cancelled);
+            }
             let Some(entry) = self.index.entries.get(eid as usize) else {
                 continue;
             };
@@ -379,11 +517,13 @@ impl ArchiveDriver for MpkDriver {
                 continue;
             }
             if entry.is_dir {
-                let target = safe_join(&plan.effective_dest, dec_path)?;
-                fs::create_dir_all(&target)?;
-                dirs_created += 1;
+                if !opts.flat_extract {
+                    let target = safe_join(&plan.effective_dest, dec_path)?;
+                    fs::create_dir_all(&target)?;
+                    dirs_created += 1;
+                }
             } else {
-                let target = safe_join(&plan.effective_dest, dec_path)?;
+                let target = safe_join_file(&plan.effective_dest, dec_path, opts.flat_extract)?;
                 if let Some(parent) = target.parent() {
                     fs::create_dir_all(parent)?;
                 }
@@ -404,14 +544,15 @@ impl ArchiveDriver for MpkDriver {
             .build()
             .map_err(|e| CoreError::Other(e.to_string()))?;
 
-        let long_path = to_windows_long_path(&self.path);
+        let source = self.source.clone();
         let effective_dest = plan.effective_dest.clone();
         let overwrite = opts.overwrite;
+        let flat = opts.flat_extract;
+        let restore_mtime = opts.restore_mtime;
 
-        // Multi-core AES-256-GCM + Zstd parallel file extraction!
         pool.install(|| -> CoreResult<()> {
             file_jobs.par_iter().try_for_each_init(
-                || File::open(&long_path),
+                || source.open_stream(),
                 |file_res, &(eid, dec_path)| -> CoreResult<()> {
                     if cancel.is_cancelled() {
                         return Err(CoreError::Cancelled);
@@ -421,38 +562,66 @@ impl ArchiveDriver for MpkDriver {
                         Err(e) => return Err(CoreError::Other(e.to_string())),
                     };
                     let entry = &self.index.entries[eid as usize];
-                    let target = safe_join(&effective_dest, dec_path)?;
-                    let Some(final_path) = resolve_overwrite_path(&target, overwrite)? else {
+                    Self::validate_entry_chunks(entry)?;
+
+                    let target = safe_join_file(&effective_dest, dec_path, flat)?;
+                    let Some((out_file, final_path)) = open_output_file_atomic(&target, overwrite)?
+                    else {
                         skipped.fetch_add(1, Ordering::Relaxed);
-                        files_done.fetch_add(1, Ordering::Relaxed);
+                        let df = files_done.fetch_add(1, Ordering::Relaxed) + 1;
+                        let db = bytes_done.fetch_add(entry.size, Ordering::Relaxed) + entry.size;
+                        emit_progress(
+                            progress,
+                            task_id,
+                            "extracting",
+                            dec_path,
+                            df,
+                            files_total,
+                            db,
+                            bytes_total,
+                            started,
+                        );
                         return Ok(());
                     };
 
-                    let mut out = BufWriter::with_capacity(256 * 1024, File::create(&final_path)?);
+                    let mut guard = PartialFileGuard::new(final_path);
+                    let mut out = BufWriter::with_capacity(256 * 1024, out_file);
                     let mut hasher = blake3::Hasher::new();
+                    let mut written = 0u64;
 
                     for cref in &entry.chunks {
                         if cancel.is_cancelled() {
-                            drop(out);
-                            let _ = fs::remove_file(&final_path);
                             return Err(CoreError::Cancelled);
                         }
                         let plain = self.decrypt_chunk(src_file, cref)?;
                         bomb_guard.record(plain.len() as u64)?;
                         hasher.update(&plain);
                         out.write_all(&plain)?;
+                        written += plain.len() as u64;
                         bytes_done.fetch_add(plain.len() as u64, Ordering::Relaxed);
                     }
                     out.flush()?;
+                    let inner_file = out
+                        .into_inner()
+                        .map_err(|e| CoreError::Io(e.into_error()))?;
 
-                    if let Some(ref expected_hex) = entry.blake3_hex {
-                        if hasher.finalize().to_hex().as_str() != expected_hex.as_str() {
-                            let _ = fs::remove_file(&final_path);
-                            return Err(CoreError::CorruptedArchive(format!(
-                                "BLAKE3 mismatch for {dec_path}"
-                            )));
-                        }
+                    if written != entry.size {
+                        return Err(CoreError::CorruptedArchive(format!(
+                            "Truncated output for {dec_path}"
+                        )));
                     }
+                    if let Some(ref expected_hex) = entry.blake3_hex
+                        && hasher.finalize().to_hex().as_str() != expected_hex.as_str()
+                    {
+                        return Err(CoreError::CorruptedArchive(format!(
+                            "BLAKE3 mismatch for {dec_path}"
+                        )));
+                    }
+                    if restore_mtime {
+                        apply_mtime(&inner_file, entry.modified_ts);
+                    }
+                    drop(inner_file);
+                    guard.defuse();
 
                     let df = files_done.fetch_add(1, Ordering::Relaxed) + 1;
                     emit_progress(
@@ -474,7 +643,9 @@ impl ArchiveDriver for MpkDriver {
         let final_skipped = skipped.load(Ordering::Relaxed);
         Ok(ExtractReport {
             output_dir: plan.effective_dest.to_string_lossy().into_owned(),
-            files_extracted: files_done.load(Ordering::Relaxed).saturating_sub(final_skipped),
+            files_extracted: files_done
+                .load(Ordering::Relaxed)
+                .saturating_sub(final_skipped),
             dirs_created,
             bytes_written: bytes_done.load(Ordering::Relaxed),
             skipped_files: final_skipped,
@@ -503,61 +674,79 @@ impl ArchiveDriver for MpkDriver {
 
         let files_done = AtomicU64::new(0);
         let bytes_done = AtomicU64::new(0);
+        let chunks_verified = AtomicU64::new(0);
         let failures = parking_lot::Mutex::new(Vec::new());
-        let long_path = to_windows_long_path(&self.path);
+        let source = self.source.clone();
 
-        file_entries.par_iter().try_for_each_init(
-            || File::open(&long_path),
-            |file_res, &(_, entry)| -> CoreResult<()> {
-                if cancel.is_cancelled() {
-                    return Err(CoreError::Cancelled);
-                }
-                let src_file = match file_res {
-                    Ok(f) => f,
-                    Err(e) => return Err(CoreError::Other(e.to_string())),
-                };
-                let mut hasher = blake3::Hasher::new();
-                let mut ok = true;
-                for cref in &entry.chunks {
-                    match self.decrypt_chunk(src_file, cref) {
-                        Ok(plain) => {
-                            hasher.update(&plain);
-                            bytes_done.fetch_add(plain.len() as u64, Ordering::Relaxed);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(num_threads_default().clamp(1, 32))
+            .build()
+            .map_err(|e| CoreError::Other(e.to_string()))?;
+
+        pool.install(|| -> CoreResult<()> {
+            file_entries.par_iter().try_for_each_init(
+                || source.open_stream(),
+                |file_res, &(_, entry)| -> CoreResult<()> {
+                    if cancel.is_cancelled() {
+                        return Err(CoreError::Cancelled);
+                    }
+                    let src_file = match file_res {
+                        Ok(f) => f,
+                        Err(e) => return Err(CoreError::Other(e.to_string())),
+                    };
+
+                    if let Err(e) = Self::validate_entry_chunks(entry) {
+                        failures.lock().push(format!("{}: {e}", entry.path));
+                        files_done.fetch_add(1, Ordering::Relaxed);
+                        return Ok(());
+                    }
+
+                    let mut hasher = blake3::Hasher::new();
+                    let mut ok = true;
+                    for cref in &entry.chunks {
+                        if cancel.is_cancelled() {
+                            return Err(CoreError::Cancelled);
                         }
-                        Err(e) => {
-                            failures.lock().push(format!(
-                                "{} (chunk {}): authentication failed ({e})",
-                                entry.path, cref.chunk_id
-                            ));
-                            ok = false;
-                            break;
+                        match self.decrypt_chunk(src_file, cref) {
+                            Ok(plain) => {
+                                hasher.update(&plain);
+                                bytes_done.fetch_add(plain.len() as u64, Ordering::Relaxed);
+                                chunks_verified.fetch_add(1, Ordering::Relaxed);
+                            }
+                            Err(e) => {
+                                failures.lock().push(format!(
+                                    "{} (chunk {}): authentication failed ({e})",
+                                    entry.path, cref.chunk_id
+                                ));
+                                ok = false;
+                                break;
+                            }
                         }
                     }
-                }
-                if ok {
-                    if let Some(ref expected) = entry.blake3_hex {
-                        if hasher.finalize().to_hex().as_str() != expected.as_str() {
-                            failures
-                                .lock()
-                                .push(format!("{}: BLAKE3 digest mismatch", entry.path));
-                        }
+                    if ok
+                        && let Some(ref expected) = entry.blake3_hex
+                        && hasher.finalize().to_hex().as_str() != expected.as_str()
+                    {
+                        failures
+                            .lock()
+                            .push(format!("{}: BLAKE3 digest mismatch", entry.path));
                     }
-                }
-                let df = files_done.fetch_add(1, Ordering::Relaxed) + 1;
-                emit_progress(
-                    progress,
-                    task_id,
-                    "verifying",
-                    &entry.path,
-                    df,
-                    files_total,
-                    bytes_done.load(Ordering::Relaxed),
-                    bytes_total,
-                    started,
-                );
-                Ok(())
-            },
-        )?;
+                    let df = files_done.fetch_add(1, Ordering::Relaxed) + 1;
+                    emit_progress(
+                        progress,
+                        task_id,
+                        "verifying",
+                        &entry.path,
+                        df,
+                        files_total,
+                        bytes_done.load(Ordering::Relaxed),
+                        bytes_total,
+                        started,
+                    );
+                    Ok(())
+                },
+            )
+        })?;
 
         let fails = failures.into_inner();
         Ok(VerifyReport {
@@ -566,12 +755,15 @@ impl ArchiveDriver for MpkDriver {
             bytes_checked: bytes_done.load(Ordering::Relaxed),
             failures: fails,
             elapsed_ms: started.elapsed().as_millis() as u64,
+            chunks_verified: chunks_verified.load(Ordering::Relaxed),
+            chunks_total: self.total_chunks,
         })
     }
 }
 
-/// Creates a MinPack Vault (`.mpk`) archive using Argon2id KDF + HKDF-SHA256 +
-/// parallel multi-core Zstd & 1 MiB chunked AES-256-GCM AEAD + fully encrypted metadata footer.
+/// Creates a MinPack Vault v2 (`.mpk`) archive using Argon2id KDF + HKDF-SHA256 +
+/// parallel multi-core Zstd & 1 MiB chunked AES-256-GCM AEAD + authenticated metadata footer.
+/// Supports cross-file parallelism for small files and exact `is_final` markers for all sizes.
 pub fn create_mpk_vault(
     inputs: &[PathBuf],
     output_path: &Path,
@@ -582,22 +774,22 @@ pub fn create_mpk_vault(
 ) -> CoreResult<CompressReport> {
     let started = Instant::now();
 
-    let pw = opts
-        .password
-        .as_ref()
-        .filter(|p| !p.is_empty())
-        .ok_or(CoreError::PasswordRequired {
-            headers_encrypted: true,
-        })?;
+    let pw =
+        opts.password
+            .as_ref()
+            .filter(|p| !p.is_empty())
+            .ok_or(CoreError::PasswordRequired {
+                headers_encrypted: true,
+            })?;
 
     let items = collect_input_files(inputs, opts.skip_os_junk)?;
     let files_total = items.iter().filter(|i| !i.is_dir).count() as u64;
     let input_bytes: u64 = items.iter().map(|i| i.size).sum();
 
-    if let Some(parent) = output_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(to_windows_long_path(parent))?;
-        }
+    if let Some(parent) = output_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(to_windows_long_path(parent))?;
     }
 
     let (m_cost_kib, t_cost, p_cost) = opts.argon2_preset.params();
@@ -625,23 +817,14 @@ pub fn create_mpk_vault(
     let header = MpkHeader::encode(flags, argon2_cfg, salt, base_nonce);
     let keys = derive_vault_keys(pw.as_bytes(), kf_hash.as_deref(), &salt, argon2_cfg)?;
 
-    let mut out = BufWriter::with_capacity(512 * 1024, File::create(to_windows_long_path(output_path))?);
+    let long_out = to_windows_long_path(output_path);
+    let mut partial_guard = PartialFileGuard::new(long_out.clone());
+    let mut out = BufWriter::with_capacity(512 * 1024, File::create(&long_out)?);
     out.write_all(&header.raw_bytes)?;
     let mut current_offset = MPK_HEADER_LEN as u64;
     let mut next_chunk_id = 0u64;
 
-    let zstd_level = match opts.level.clamp(1, 9) {
-        1 => 1,
-        2 => 2,
-        3 => 3,
-        4 => 5,
-        5 => 7,
-        6 => 10,
-        7 => 13,
-        8 => 16,
-        _ => 19,
-    };
-
+    let zstd_level = map_mpk_zstd_level(opts.level);
     let threads = opts.threads.clamp(1, 32);
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(threads)
@@ -652,17 +835,19 @@ pub fn create_mpk_vault(
     let mut files_done = 0u64;
     let mut bytes_done = 0u64;
 
+    // Partition directories, small files (<= 1 MiB for cross-file parallelism), and multi-chunk files
+    let mut small_files: Vec<&SourceFileItem> = Vec::new();
+    let mut large_files: Vec<&SourceFileItem> = Vec::new();
+
     for item in &items {
         if cancel.is_cancelled() {
             return Err(CoreError::Cancelled);
         }
-        let modified_ts = fs::metadata(to_windows_long_path(&item.disk_path))
-            .ok()
-            .and_then(|m| m.modified().ok())
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_secs() as i64);
-
         if item.is_dir {
+            let modified_ts = fs::metadata(to_windows_long_path(&item.disk_path))
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(system_time_to_unix_i64);
             index_entries.push(MpkFileEntry {
                 path: item.archive_rel_path.trim_end_matches('/').to_string(),
                 is_dir: true,
@@ -672,16 +857,129 @@ pub fn create_mpk_vault(
                 blake3_hex: None,
                 chunks: Vec::new(),
             });
-            continue;
+        } else if item.size <= MPK_CHUNK_SIZE as u64 {
+            small_files.push(item);
+        } else {
+            large_files.push(item);
+        }
+    }
+
+    // 1. Cross-file parallel compression + AEAD encryption for small files (capped at <= 64 MiB/batch)
+    let mut small_idx = 0usize;
+    while small_idx < small_files.len() {
+        if cancel.is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
+        let mut batch: Vec<(u64, &SourceFileItem)> = Vec::new();
+        let mut batch_bytes = 0u64;
+        let max_count = (threads * 8).max(32);
+        while small_idx < small_files.len()
+            && batch.len() < max_count
+            && (batch.is_empty() || batch_bytes + small_files[small_idx].size <= 64 * 1024 * 1024)
+        {
+            let cid = next_chunk_id;
+            next_chunk_id += 1;
+            batch_bytes += small_files[small_idx].size;
+            batch.push((cid, small_files[small_idx]));
+            small_idx += 1;
         }
 
-        let mut src = File::open(to_windows_long_path(&item.disk_path))?;
+        type SmallBatchEntry = (String, Option<i64>, u64, String, u64, u32, Vec<u8>);
+        let results: CoreResult<Vec<SmallBatchEntry>> = pool.install(|| {
+            batch
+                .into_par_iter()
+                .map(|(cid, item)| {
+                    if cancel.is_cancelled() {
+                        return Err(CoreError::Cancelled);
+                    }
+                    let disk = to_windows_long_path(&item.disk_path);
+                    let modified_ts = fs::metadata(&disk)
+                        .ok()
+                        .and_then(|m| m.modified().ok())
+                        .and_then(system_time_to_unix_i64);
+                    let mut plain = Vec::with_capacity(item.size as usize);
+                    let f = File::open(&disk)?;
+                    f.take(MPK_CHUNK_SIZE as u64 + 1).read_to_end(&mut plain)?;
+                    if plain.len() > MPK_CHUNK_SIZE {
+                        // File grew past 1 MiB since walk; cap or handle cleanly
+                        plain.truncate(MPK_CHUNK_SIZE);
+                    }
+                    let actual_len = plain.len() as u64;
+                    let digest = blake3::hash(&plain).to_hex().to_string();
+                    let payload = zstd::stream::encode_all(&plain[..], zstd_level)?;
+                    let nonce = chunk_nonce(&header.base_nonce, cid);
+                    let aad = make_chunk_aad(&header.raw_bytes, cid, true);
+                    let cipher = encrypt_aead(&keys.data_key, &nonce, &aad, &payload)?;
+                    Ok((
+                        item.archive_rel_path.clone(),
+                        modified_ts,
+                        actual_len,
+                        digest,
+                        cid,
+                        plain.len() as u32,
+                        cipher,
+                    ))
+                })
+                .collect()
+        });
+
+        for (rel_path, modified_ts, actual_len, digest, cid, plain_len, cipher) in results? {
+            let clen = cipher.len() as u32;
+            out.write_all(&cipher)?;
+            let cref = MpkChunkRef {
+                chunk_id: cid,
+                offset: current_offset,
+                cipher_len: clen,
+                plain_len,
+                is_final: true,
+            };
+            current_offset += clen as u64;
+            bytes_done += actual_len;
+            files_done += 1;
+
+            index_entries.push(MpkFileEntry {
+                path: rel_path.clone(),
+                is_dir: false,
+                size: actual_len,
+                compressed_size: clen as u64,
+                modified_ts,
+                blake3_hex: Some(digest),
+                chunks: vec![cref],
+            });
+            emit_progress(
+                progress,
+                task_id,
+                "encrypting",
+                &rel_path,
+                files_done,
+                files_total,
+                bytes_done,
+                input_bytes,
+                started,
+            );
+        }
+    }
+
+    // 2. Multi-chunk parallel processing for files > 1 MiB with exact 1-byte carry lookahead
+    //    so files whose size is an exact multiple of 1 MiB always mark the final chunk `is_final = true`.
+    for item in large_files {
+        if cancel.is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
+        let disk = to_windows_long_path(&item.disk_path);
+        let modified_ts = fs::metadata(&disk)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(system_time_to_unix_i64);
+
+        let mut src = File::open(&disk)?;
         let mut file_hasher = blake3::Hasher::new();
         let mut file_chunks_meta: Vec<MpkChunkRef> = Vec::new();
         let mut file_compressed_total = 0u64;
-        let batch_cap = (threads * 2).max(4);
+        let mut actual_file_size = 0u64;
+        let batch_cap = (threads * 2).clamp(4, 32);
 
-        // Read bounded batches of 1 MiB plaintext chunks, compress + encrypt in parallel via Rayon!
+        let mut carry: Option<u8> = None;
         let mut eof = false;
         while !eof {
             if cancel.is_cancelled() {
@@ -689,9 +987,13 @@ pub fn create_mpk_vault(
             }
             let mut raw_batch: Vec<(u64, Vec<u8>, bool)> = Vec::with_capacity(batch_cap);
             for _ in 0..batch_cap {
-                let mut buf = vec![0u8; MPK_CHUNK_SIZE];
-                let mut filled = 0;
-                while filled < MPK_CHUNK_SIZE {
+                let mut buf = vec![0u8; MPK_CHUNK_SIZE + 1];
+                let mut filled = 0usize;
+                if let Some(b) = carry.take() {
+                    buf[0] = b;
+                    filled = 1;
+                }
+                while filled < MPK_CHUNK_SIZE + 1 {
                     let n = src.read(&mut buf[filled..])?;
                     if n == 0 {
                         eof = true;
@@ -699,15 +1001,22 @@ pub fn create_mpk_vault(
                     }
                     filled += n;
                 }
-                buf.truncate(filled);
-                if filled == 0 && (!raw_batch.is_empty() || !file_chunks_meta.is_empty()) {
-                    break;
-                }
+                let is_final = if filled > MPK_CHUNK_SIZE {
+                    carry = Some(buf[MPK_CHUNK_SIZE]);
+                    buf.truncate(MPK_CHUNK_SIZE);
+                    false
+                } else {
+                    buf.truncate(filled);
+                    eof = true;
+                    true
+                };
+
                 file_hasher.update(&buf);
+                actual_file_size += buf.len() as u64;
                 let cid = next_chunk_id;
                 next_chunk_id += 1;
-                raw_batch.push((cid, buf, eof));
-                if eof {
+                raw_batch.push((cid, buf, is_final));
+                if is_final {
                     break;
                 }
             }
@@ -716,7 +1025,8 @@ pub fn create_mpk_vault(
                 break;
             }
 
-            let encrypted_batch: CoreResult<Vec<(u64, u32, bool, Vec<u8>)>> = pool.install(|| {
+            type EncryptedChunk = (u64, u32, bool, Vec<u8>);
+            let encrypted_batch: CoreResult<Vec<EncryptedChunk>> = pool.install(|| {
                 raw_batch
                     .into_par_iter()
                     .map(|(cid, plain, is_final)| {
@@ -749,7 +1059,7 @@ pub fn create_mpk_vault(
         index_entries.push(MpkFileEntry {
             path: item.archive_rel_path.clone(),
             is_dir: false,
-            size: item.size,
+            size: actual_file_size,
             compressed_size: file_compressed_total,
             modified_ts,
             blake3_hex: Some(file_hasher.finalize().to_hex().to_string()),
@@ -781,7 +1091,8 @@ pub fn create_mpk_vault(
     let footer_cipher = encrypt_aead(&keys.index_key, &footer_nonce, &footer_aad, &index_zstd)?;
 
     let footer_offset = current_offset;
-    let footer_len = footer_cipher.len() as u32;
+    let footer_len = u32::try_from(footer_cipher.len())
+        .map_err(|_| CoreError::Other("MPK2 footer exceeds 4 GiB limit".to_string()))?;
     out.write_all(&footer_cipher)?;
 
     // Write 20-byte trailer
@@ -791,10 +1102,10 @@ pub fn create_mpk_vault(
     trailer[12..20].copy_from_slice(MPK_TRAILER_MAGIC);
     out.write_all(&trailer)?;
     out.flush()?;
+    drop(out);
+    partial_guard.defuse();
 
-    let output_bytes = fs::metadata(to_windows_long_path(output_path))
-        .map(|m| m.len())
-        .unwrap_or(0);
+    let output_bytes = fs::metadata(&long_out).map(|m| m.len()).unwrap_or(0);
     let ratio_percent = if input_bytes > 0 {
         (1.0 - (output_bytes as f64 / input_bytes as f64)) as f32 * 100.0
     } else {
@@ -811,7 +1122,41 @@ pub fn create_mpk_vault(
     })
 }
 
-fn make_chunk_aad(header_raw: &[u8; MPK_HEADER_LEN], chunk_id: u64, is_final: bool) -> [u8; 73] {
+pub(crate) fn decode_zstd_bounded(compressed: &[u8], max_plain: usize) -> CoreResult<Vec<u8>> {
+    let decoder = zstd::stream::read::Decoder::new(compressed)
+        .map_err(|e| CoreError::CorruptedArchive(format!("Zstd init error: {e}")))?;
+    let mut out = Vec::new();
+    let mut limited = decoder.take(max_plain as u64 + 1);
+    limited
+        .read_to_end(&mut out)
+        .map_err(|e| CoreError::CorruptedArchive(format!("Zstd decode error: {e}")))?;
+    if out.len() > max_plain {
+        return Err(CoreError::CorruptedArchive(format!(
+            "Decompressed Zstd payload exceeded safety cap ({max_plain} bytes)"
+        )));
+    }
+    Ok(out)
+}
+
+pub(crate) fn map_mpk_zstd_level(level: i32) -> i32 {
+    match level.clamp(1, 9) {
+        1 => 1,
+        2 => 2,
+        3 => 3,
+        4 => 5,
+        5 => 7,
+        6 => 10,
+        7 => 13,
+        8 => 16,
+        _ => 19,
+    }
+}
+
+pub(crate) fn make_chunk_aad(
+    header_raw: &[u8; MPK_HEADER_LEN],
+    chunk_id: u64,
+    is_final: bool,
+) -> [u8; 73] {
     let mut aad = [0u8; 73];
     aad[0..64].copy_from_slice(header_raw);
     aad[64..72].copy_from_slice(&chunk_id.to_le_bytes());
@@ -819,9 +1164,9 @@ fn make_chunk_aad(header_raw: &[u8; MPK_HEADER_LEN], chunk_id: u64, is_final: bo
     aad
 }
 
-fn make_index_aad(header_raw: &[u8; MPK_HEADER_LEN]) -> [u8; 69] {
-    let mut aad = [0u8; 69];
+pub(crate) fn make_index_aad(header_raw: &[u8; MPK_HEADER_LEN]) -> [u8; 70] {
+    let mut aad = [0u8; 70];
     aad[0..64].copy_from_slice(header_raw);
-    aad[64..69].copy_from_slice(b"INDEX");
+    aad[64..70].copy_from_slice(b"INDEX2");
     aad
 }

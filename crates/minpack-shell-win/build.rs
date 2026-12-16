@@ -1,8 +1,8 @@
 fn main() {
-    #[cfg(target_env = "msvc")]
-    {
+    println!("cargo:rerun-if-changed=exports.def");
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
-        println!("cargo:rustc-cdylib-link-arg=/DEF:{manifest_dir}\\exports.def");
-        println!("cargo:rerun-if-changed=exports.def");
+        let def_path = format!("{manifest_dir}\\exports.def");
+        println!("cargo:rustc-cdylib-link-arg=/DEF:{def_path}");
     }
 }

@@ -1,34 +1,48 @@
 use crate::error::{CoreError, CoreResult};
+use crate::format::rar_fmt::{BoundedVecWriter, GuardedWriter};
+use crate::format::split::BackingSource;
 use crate::format::zip_fmt::emit_progress;
-use crate::format::{ArchiveDriver, ArchiveFormat, RawEntry};
+use crate::format::{ArchiveDriver, ArchiveFormat, PartialFileGuard, RawEntry};
 use crate::progress::{CancelToken, ExtractOptions, ExtractReport, ProgressSink, VerifyReport};
 use crate::security::{
-    is_os_junk_entry, plan_smart_extract, resolve_overwrite_path, safe_join, to_windows_long_path,
+    ZipBombGuard, is_os_junk_entry, open_output_file_atomic, plan_smart_extract, safe_join,
+    safe_join_file, to_windows_long_path,
 };
 use isomage::{TreeNode, cat_node, detect_and_parse_filesystem};
 use rayon::prelude::*;
-use std::fs::{self, File};
+use std::fs;
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
+const MAX_ISO_DIR_DEPTH: usize = 128;
+
 #[derive(Debug, Clone)]
 struct IsoEntryLoc {
-    node: TreeNode,
+    /// Only file entries hold a shallow `TreeNode` (with `children: Vec::new()`);
+    /// directories store `None` to avoid O(depth * N) subtree deep-cloning.
+    node: Option<TreeNode>,
+    name: String,
 }
 
 pub struct IsoDriver {
-    path: PathBuf,
+    source: BackingSource,
+    archive_size: u64,
     entries: Vec<RawEntry>,
     locs: Vec<IsoEntryLoc>,
 }
 
 impl IsoDriver {
     pub fn open(path: &Path) -> CoreResult<Self> {
-        let long_path = to_windows_long_path(path);
-        let mut file = File::open(&long_path)?;
-        let fname = path
+        Self::open_source(BackingSource::from_path(path)?)
+    }
+
+    pub fn open_source(source: BackingSource) -> CoreResult<Self> {
+        let mut file = source.open_stream()?;
+        let archive_size = source.total_len();
+        let fname = source
+            .display_path()
             .file_name()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| "disc.iso".to_string());
@@ -38,10 +52,11 @@ impl IsoDriver {
 
         let mut entries = Vec::new();
         let mut locs = Vec::new();
-        flatten_iso_tree(&root, "", &mut entries, &mut locs);
+        flatten_iso_tree(&root, "", 0, &mut entries, &mut locs)?;
 
         Ok(Self {
-            path: path.to_path_buf(),
+            source,
+            archive_size,
             entries,
             locs,
         })
@@ -51,9 +66,15 @@ impl IsoDriver {
 fn flatten_iso_tree(
     node: &TreeNode,
     parent_prefix: &str,
+    depth: usize,
     entries: &mut Vec<RawEntry>,
     locs: &mut Vec<IsoEntryLoc>,
-) {
+) -> CoreResult<()> {
+    if depth > MAX_ISO_DIR_DEPTH {
+        return Err(CoreError::CorruptedArchive(
+            "ISO directory nesting exceeds safety depth limit".to_string(),
+        ));
+    }
     for child in &node.children {
         let clean_name = child.name.trim_matches('/');
         if clean_name.is_empty() {
@@ -71,20 +92,29 @@ fn flatten_iso_tree(
             is_utf8_flagged: true,
             is_dir: child.is_directory,
             is_symlink: false,
-            uncompressed_size: child.size,
-            compressed_size: child.size,
+            uncompressed_size: if child.is_directory { 0 } else { child.size },
+            compressed_size: if child.is_directory { 0 } else { child.size },
             modified_ts: None,
             crc32: None,
             encrypted: false,
             compression_method: "ISO 9660 / UDF".to_string(),
         });
+        let stored_node = if child.is_directory {
+            None
+        } else {
+            let mut shallow = child.clone();
+            shallow.children.clear();
+            Some(shallow)
+        };
         locs.push(IsoEntryLoc {
-            node: child.clone(),
+            node: stored_node,
+            name: clean_name.to_string(),
         });
         if child.is_directory {
-            flatten_iso_tree(child, &full_path, entries, locs);
+            flatten_iso_tree(child, &full_path, depth + 1, entries, locs)?;
         }
     }
+    Ok(())
 }
 
 impl ArchiveDriver for IsoDriver {
@@ -93,7 +123,7 @@ impl ArchiveDriver for IsoDriver {
     }
 
     fn archive_path(&self) -> &Path {
-        &self.path
+        self.source.display_path()
     }
 
     fn entries(&self) -> &[RawEntry] {
@@ -120,12 +150,26 @@ impl ArchiveDriver for IsoDriver {
             .locs
             .get(entry_id as usize)
             .ok_or(CoreError::EntryNotFound(entry_id))?;
+        let node = loc
+            .node
+            .as_ref()
+            .ok_or(CoreError::EntryNotFound(entry_id))?;
 
-        let mut file = File::open(to_windows_long_path(&self.path))?;
-        let mut out = Vec::with_capacity((meta.uncompressed_size as usize).min(max_bytes));
-        cat_node(&mut file, &loc.node, &mut out)
-            .map_err(|e| CoreError::CorruptedArchive(e.to_string()))?;
-        Ok(out)
+        let mut file = self.source.open_stream()?;
+        let mut sink = BoundedVecWriter {
+            buf: Vec::with_capacity((meta.uncompressed_size as usize).min(max_bytes)),
+            max_bytes,
+            overflowed: false,
+        };
+        let res = cat_node(&mut file, node, &mut sink);
+        if sink.overflowed {
+            return Err(CoreError::PreviewTooLarge {
+                size: meta.uncompressed_size,
+                limit: max_bytes,
+            });
+        }
+        res.map_err(|e| CoreError::CorruptedArchive(e.to_string()))?;
+        Ok(sink.buf)
     }
 
     fn extract_entries(
@@ -145,7 +189,7 @@ impl ArchiveDriver for IsoDriver {
             .collect();
         let plan = plan_smart_extract(
             dest_dir,
-            &self.path,
+            self.source.display_path(),
             &selected_paths,
             opts.mode,
             opts.strip_os_junk,
@@ -157,6 +201,9 @@ impl ArchiveDriver for IsoDriver {
         let mut bytes_total = 0u64;
 
         for &eid in entry_ids {
+            if cancel.is_cancelled() {
+                return Err(CoreError::Cancelled);
+            }
             let Some(raw) = self.entries.get(eid as usize) else {
                 continue;
             };
@@ -167,16 +214,18 @@ impl ArchiveDriver for IsoDriver {
                 continue;
             }
             if raw.is_dir {
-                let target = safe_join(&plan.effective_dest, dec_path)?;
-                fs::create_dir_all(&target)?;
-                dirs_created += 1;
+                if !opts.flat_extract {
+                    let target = safe_join(&plan.effective_dest, dec_path)?;
+                    fs::create_dir_all(&target)?;
+                    dirs_created += 1;
+                }
             } else {
-                let target = safe_join(&plan.effective_dest, dec_path)?;
+                let target = safe_join_file(&plan.effective_dest, dec_path, opts.flat_extract)?;
                 if let Some(parent) = target.parent() {
                     fs::create_dir_all(parent)?;
                 }
                 bytes_total = bytes_total.saturating_add(raw.uncompressed_size);
-                file_jobs.push((eid, dec_path.as_str()));
+                file_jobs.push((eid, dec_path.as_str(), raw.uncompressed_size));
             }
         }
 
@@ -184,6 +233,7 @@ impl ArchiveDriver for IsoDriver {
         let files_done = AtomicU64::new(0);
         let bytes_done = AtomicU64::new(0);
         let skipped = AtomicU64::new(0);
+        let bomb_guard = ZipBombGuard::new(self.archive_size, opts.allow_high_ratio);
 
         let threads = opts.threads.clamp(1, 16);
         let pool = rayon::ThreadPoolBuilder::new()
@@ -191,15 +241,15 @@ impl ArchiveDriver for IsoDriver {
             .build()
             .map_err(|e| CoreError::Other(e.to_string()))?;
 
-        let long_iso_path = to_windows_long_path(&self.path);
+        let source = self.source.clone();
         let effective_dest = plan.effective_dest.clone();
         let overwrite = opts.overwrite;
+        let flat = opts.flat_extract;
 
-        // Multi-core sector extraction: each Rayon thread owns its own ISO File handle!
         pool.install(|| -> CoreResult<()> {
             file_jobs.par_iter().try_for_each_init(
-                || File::open(&long_iso_path),
-                |file_res, &(eid, dec_path)| -> CoreResult<()> {
+                || source.open_stream(),
+                |file_res, &(eid, dec_path, raw_sz)| -> CoreResult<()> {
                     if cancel.is_cancelled() {
                         return Err(CoreError::Cancelled);
                     }
@@ -208,38 +258,64 @@ impl ArchiveDriver for IsoDriver {
                         Err(e) => return Err(CoreError::Other(e.to_string())),
                     };
                     let loc = &self.locs[eid as usize];
-                    let target = safe_join(&effective_dest, dec_path)?;
-                    let Some(final_path) = resolve_overwrite_path(&target, overwrite)? else {
+                    let Some(node) = loc.node.as_ref() else {
+                        return Ok(());
+                    };
+                    let target = safe_join_file(&effective_dest, dec_path, flat)?;
+                    let Some((out_file, final_path)) = open_output_file_atomic(&target, overwrite)?
+                    else {
                         skipped.fetch_add(1, Ordering::Relaxed);
-                        files_done.fetch_add(1, Ordering::Relaxed);
+                        let df = files_done.fetch_add(1, Ordering::Relaxed) + 1;
+                        let db = bytes_done.fetch_add(raw_sz, Ordering::Relaxed) + raw_sz;
+                        emit_progress(
+                            progress,
+                            task_id,
+                            "extracting",
+                            dec_path,
+                            df,
+                            files_total,
+                            db,
+                            bytes_total,
+                            started,
+                        );
                         return Ok(());
                     };
 
-                    let mut out = BufWriter::with_capacity(256 * 1024, File::create(&final_path)?);
-                    if let (Some(offset), Some(length)) =
-                        (loc.node.file_location, loc.node.file_length)
-                    {
+                    let mut guard = PartialFileGuard::new(final_path);
+                    let mut out = BufWriter::with_capacity(256 * 1024, out_file);
+                    if let (Some(offset), Some(length)) = (node.file_location, node.file_length) {
                         iso_file.seek(SeekFrom::Start(offset))?;
                         let mut remaining = length;
                         let mut buf = [0u8; 64 * 1024];
                         while remaining > 0 {
                             if cancel.is_cancelled() {
-                                drop(out);
-                                let _ = fs::remove_file(&final_path);
                                 return Err(CoreError::Cancelled);
                             }
                             let chunk = (remaining as usize).min(buf.len());
                             iso_file.read_exact(&mut buf[..chunk])?;
+                            bomb_guard.record(chunk as u64)?;
                             out.write_all(&buf[..chunk])?;
                             remaining -= chunk as u64;
                             bytes_done.fetch_add(chunk as u64, Ordering::Relaxed);
                         }
                     } else {
-                        cat_node(iso_file, &loc.node, &mut out)
-                            .map_err(|e| CoreError::CorruptedArchive(e.to_string()))?;
-                        bytes_done.fetch_add(loc.node.size, Ordering::Relaxed);
+                        let mut guarded = GuardedWriter {
+                            inner: &mut out,
+                            guard: &bomb_guard,
+                            cancel,
+                            written: 0,
+                            err: None,
+                        };
+                        let res = cat_node(iso_file, node, &mut guarded);
+                        if let Some(err) = guarded.err.take() {
+                            return Err(err);
+                        }
+                        res.map_err(|e| CoreError::CorruptedArchive(e.to_string()))?;
+                        bytes_done.fetch_add(guarded.written, Ordering::Relaxed);
                     }
                     out.flush()?;
+                    drop(out);
+                    guard.defuse();
 
                     let df = files_done.fetch_add(1, Ordering::Relaxed) + 1;
                     emit_progress(
@@ -261,7 +337,9 @@ impl ArchiveDriver for IsoDriver {
         let final_skipped = skipped.load(Ordering::Relaxed);
         Ok(ExtractReport {
             output_dir: plan.effective_dest.to_string_lossy().into_owned(),
-            files_extracted: files_done.load(Ordering::Relaxed).saturating_sub(final_skipped),
+            files_extracted: files_done
+                .load(Ordering::Relaxed)
+                .saturating_sub(final_skipped),
             dirs_created,
             bytes_written: bytes_done.load(Ordering::Relaxed),
             skipped_files: final_skipped,
@@ -278,15 +356,21 @@ impl ArchiveDriver for IsoDriver {
         cancel: &CancelToken,
     ) -> CoreResult<VerifyReport> {
         let started = Instant::now();
-        let file_len = fs::metadata(to_windows_long_path(&self.path))
-            .map(|m| m.len())
-            .unwrap_or(0);
+        let mut iso_file = self.source.open_stream()?;
+        let file_len = self.archive_size;
+
         let mut files_checked = 0u64;
         let mut bytes_checked = 0u64;
         let mut failures = Vec::new();
         let files_total = self.entries.iter().filter(|e| !e.is_dir).count() as u64;
-        let bytes_total: u64 = self.entries.iter().map(|e| e.uncompressed_size).sum();
+        let bytes_total: u64 = self
+            .entries
+            .iter()
+            .filter(|e| !e.is_dir)
+            .map(|e| e.uncompressed_size)
+            .sum();
 
+        let mut buf = [0u8; 64 * 1024];
         for (idx, entry) in self.entries.iter().enumerate() {
             if cancel.is_cancelled() {
                 return Err(CoreError::Cancelled);
@@ -295,22 +379,61 @@ impl ArchiveDriver for IsoDriver {
                 continue;
             }
             let loc = &self.locs[idx];
-            if let (Some(offset), Some(length)) = (loc.node.file_location, loc.node.file_length) {
-                if offset.saturating_add(length) > file_len {
-                    failures.push(format!(
-                        "{}: extent out of bounds ({offset}+{length} > {file_len})",
-                        loc.node.name
-                    ));
+            if let Some(node) = loc.node.as_ref() {
+                if let (Some(offset), Some(length)) = (node.file_location, node.file_length) {
+                    if offset.checked_add(length).is_none_or(|end| end > file_len) {
+                        failures.push(format!(
+                            "{}: extent out of bounds ({offset}+{length} > {file_len})",
+                            loc.name
+                        ));
+                    } else if let Err(e) = iso_file.seek(SeekFrom::Start(offset)) {
+                        failures.push(format!("{}: seek error ({e})", loc.name));
+                    } else {
+                        let mut remaining = length;
+                        let mut ok = true;
+                        while remaining > 0 {
+                            if cancel.is_cancelled() {
+                                return Err(CoreError::Cancelled);
+                            }
+                            let chunk = (remaining as usize).min(buf.len());
+                            match iso_file.read_exact(&mut buf[..chunk]) {
+                                Ok(()) => {
+                                    remaining -= chunk as u64;
+                                    bytes_checked += chunk as u64;
+                                }
+                                Err(e) => {
+                                    failures.push(format!("{}: read error ({e})", loc.name));
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        let _ = ok;
+                    }
                 } else {
-                    bytes_checked += length;
+                    let mut sink = IsoVerifySink {
+                        cancel,
+                        written: 0,
+                        cancelled: false,
+                    };
+                    match cat_node(&mut iso_file, node, &mut sink) {
+                        Ok(()) => bytes_checked += sink.written,
+                        Err(e) => {
+                            if sink.cancelled || cancel.is_cancelled() {
+                                return Err(CoreError::Cancelled);
+                            }
+                            failures.push(format!("{}: stream read error ({e})", loc.name));
+                        }
+                    }
                 }
             }
+
             files_checked += 1;
             emit_progress(
                 progress,
                 task_id,
                 "verifying",
-                &loc.node.name,
+                &loc.name,
                 files_checked,
                 files_total,
                 bytes_checked,
@@ -325,6 +448,31 @@ impl ArchiveDriver for IsoDriver {
             bytes_checked,
             failures,
             elapsed_ms: started.elapsed().as_millis() as u64,
+            chunks_verified: 0,
+            chunks_total: 0,
         })
+    }
+}
+
+struct IsoVerifySink<'a> {
+    cancel: &'a CancelToken,
+    written: u64,
+    cancelled: bool,
+}
+
+impl Write for IsoVerifySink<'_> {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if self.cancel.is_cancelled() {
+            self.cancelled = true;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "cancelled",
+            ));
+        }
+        self.written += data.len() as u64;
+        Ok(data.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
     }
 }

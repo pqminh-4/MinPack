@@ -17,7 +17,7 @@ fn test_mpk_vault_argon2id_aes256gcm_full_security_suite() {
     fs::write(src_dir.join("Hợp đồng mật.txt"), &doc_bytes).unwrap();
 
     // File 2: Multi-chunk (> 2.5 MiB -> spans 3 authenticated 1 MiB chunks!)
-    let big_bytes: Vec<u8> = (0..(2_600_000u32))
+    let big_bytes: Vec<u8> = (0..2_600_000u32)
         .map(|i| ((i.wrapping_mul(1103515245).wrapping_add(12345)) >> 16) as u8)
         .collect();
     fs::write(src_dir.join("TOP_SECRET_DATA.bin"), &big_bytes).unwrap();
@@ -36,7 +36,7 @@ fn test_mpk_vault_argon2id_aes256gcm_full_security_suite() {
     };
 
     let report = create_archive(
-        &[src_dir.clone()],
+        std::slice::from_ref(&src_dir),
         &mpk_path,
         &opts,
         "vault-create",
@@ -48,7 +48,7 @@ fn test_mpk_vault_argon2id_aes256gcm_full_security_suite() {
 
     // 1. Metadata confidentiality: raw .mpk file MUST NOT leak any filename or plaintext!
     let raw_vault = fs::read(&mpk_path).unwrap();
-    assert!(raw_vault.starts_with(b"MPK1"));
+    assert!(raw_vault.starts_with(b"MPK2"));
     assert!(
         !raw_vault.windows(15).any(|w| w == b"TOP_SECRET_DATA"),
         "Vault leaked filename in cleartext!"
@@ -70,7 +70,12 @@ fn test_mpk_vault_argon2id_aes256gcm_full_security_suite() {
 
     // 3. Opening with wrong password -> WrongPassword
     assert!(matches!(
-        OpenedArchive::open(&mpk_path, Some(b"WrongPassword!"), None, EncodingChoice::Auto),
+        OpenedArchive::open(
+            &mpk_path,
+            Some(b"WrongPassword!"),
+            None,
+            EncodingChoice::Auto
+        ),
         Err(CoreError::WrongPassword)
     ));
 
@@ -141,7 +146,10 @@ fn test_mpk_vault_argon2id_aes256gcm_full_security_suite() {
     let v_tampered = opened_tampered
         .verify(None, "vt", &NoopProgress, &CancelToken::new())
         .unwrap();
-    assert!(!v_tampered.ok, "Tampered ciphertext chunk was not rejected!");
+    assert!(
+        !v_tampered.ok,
+        "Tampered ciphertext chunk was not rejected!"
+    );
 
     // 6. Bit-flip tamper test on public header flags (AAD binding check!) -> MUST reject even opening index!
     let mut tampered_hdr = raw_vault.clone();
@@ -188,10 +196,10 @@ fn test_mpk_vault_with_2fa_keyfile_and_password_strength() {
     )
     .unwrap();
 
-    // Opening without keyfile MUST fail even with right password
+    // Opening without keyfile MUST fail with KeyfileRequired even with right password
     assert!(matches!(
         OpenedArchive::open(&mpk_path, Some(b"Pass1234!"), None, EncodingChoice::Auto),
-        Err(CoreError::WrongPassword)
+        Err(CoreError::KeyfileRequired)
     ));
 
     // Opening with right password + right keyfile MUST succeed

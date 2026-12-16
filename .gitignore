@@ -1,4 +1,8 @@
 /target
 *.log
+*.key
+*.pem
+*.pfx
+.minpack-signing/
 .DS_Store
 Thumbs.db

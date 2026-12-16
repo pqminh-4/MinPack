@@ -55,8 +55,10 @@ impl ProgressSink for NoopProgress {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(Default)]
 pub enum SmartExtractMode {
     /// Extract directly if archive has 1 root folder; wrap in `<stem>/` if multiple loose files.
+    #[default]
     Smart,
     /// Extract directly into destination folder without creating wrapper folder.
     Direct,
@@ -64,24 +66,14 @@ pub enum SmartExtractMode {
     IntoSubfolder,
 }
 
-impl Default for SmartExtractMode {
-    fn default() -> Self {
-        Self::Smart
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(Default)]
 pub enum OverwritePolicy {
+    #[default]
     Overwrite,
     Skip,
     Rename,
-}
-
-impl Default for OverwritePolicy {
-    fn default() -> Self {
-        Self::Overwrite
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -94,6 +86,8 @@ pub struct ExtractOptions {
     pub allow_high_ratio: bool,
     pub threads: usize,
     pub encoding_override: Option<crate::encoding::EncodingChoice>,
+    pub restore_mtime: bool,
+    pub flat_extract: bool,
 }
 
 impl Default for ExtractOptions {
@@ -107,6 +101,8 @@ impl Default for ExtractOptions {
             allow_high_ratio: false,
             threads: num_threads_default(),
             encoding_override: None,
+            restore_mtime: true,
+            flat_extract: false,
         }
     }
 }
@@ -125,19 +121,15 @@ pub enum CreateFormat {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(Default)]
 pub enum Argon2Preset {
     /// 64 MiB RAM, 3 iterations, 4 lanes — fast interactive (~150-300ms)
+    #[default]
     Balanced,
     /// 256 MiB RAM, 4 iterations, 4 lanes — high security (~800ms-1.5s)
     Paranoid,
     /// 16 MiB RAM, 2 iterations, 2 lanes — fast testing / constrained systems
     Fast,
-}
-
-impl Default for Argon2Preset {
-    fn default() -> Self {
-        Self::Balanced
-    }
 }
 
 impl Argon2Preset {
@@ -161,6 +153,8 @@ pub struct CompressOptions {
     pub encrypt_headers: bool,
     pub argon2_preset: Argon2Preset,
     pub skip_os_junk: bool,
+    pub solid: bool,
+    pub split_size_bytes: Option<u64>,
 }
 
 impl Default for CompressOptions {
@@ -174,6 +168,8 @@ impl Default for CompressOptions {
             encrypt_headers: true,
             argon2_preset: Argon2Preset::Balanced,
             skip_os_junk: true,
+            solid: true,
+            split_size_bytes: None,
         }
     }
 }
@@ -209,6 +205,10 @@ pub struct VerifyReport {
     pub bytes_checked: u64,
     pub failures: Vec<String>,
     pub elapsed_ms: u64,
+    #[serde(default)]
+    pub chunks_verified: u64,
+    #[serde(default)]
+    pub chunks_total: u64,
 }
 
 pub fn num_threads_default() -> usize {

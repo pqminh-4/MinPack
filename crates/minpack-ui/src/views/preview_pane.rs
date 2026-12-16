@@ -1,9 +1,14 @@
-//! Zero-Extract RAM Preview Inspector Panel (Images 4K/SVG, Pure-Rust PDF via hayro,
-//! Syntax-Highlighted Code via iced_highlighter, Native Markdown, Hex Dump & Mojibake Diff).
+//! Zero-Extract RAM Preview Inspector Panel:
+//! - Images 4K/WebP/PNG/SVG (`original_width × original_height`)
+//! - Pure-Rust PDF (`hayro`) with pagination + Zoom controls
+//! - Syntax-Highlighted Code with complete `syntect` extension mapping + truncation notice
+//! - Native Markdown with safe HTTPS links (`ShellExecuteW`)
+//! - Hex Dump with truncation notice
+//! - Nested Archives with 1-click Pure-RAM Inspection (`OpenedArchive::open_from_bytes`)
 
-use crate::app::{MinPackApp, PreviewState};
 use crate::i18n::tr;
 use crate::message::Message;
+use crate::state::{MinPackApp, PreviewState};
 use crate::theme::{
     format_bytes, ghost_button, primary_button, slim_scrollable, surface_style, with_alpha,
 };
@@ -13,20 +18,48 @@ use iced::widget::{
 };
 use iced::{Alignment, ContentFit, Element, Font, Length};
 
+fn map_language_to_syntect_ext(language: &str) -> &str {
+    match language.to_ascii_lowercase().as_str() {
+        "rust" => "rs",
+        "typescript" | "tsx" => "ts",
+        "javascript" | "jsx" => "js",
+        "python" => "py",
+        "markdown" => "md",
+        "shell" | "bash" | "sh" => "sh",
+        "powershell" => "ps1",
+        "batch" | "cmd" => "bat",
+        "yaml" | "yml" => "yaml",
+        "toml" => "toml",
+        "json" | "jsonc" => "json",
+        "html" | "htm" => "html",
+        "css" | "scss" => "css",
+        "xml" | "svg" => "xml",
+        "c" | "h" => "c",
+        "cpp" | "cxx" | "cc" | "hpp" => "cpp",
+        "csharp" | "cs" => "cs",
+        "java" => "java",
+        "kotlin" | "kt" => "kt",
+        "go" => "go",
+        "sql" => "sql",
+        "php" => "php",
+        "ruby" | "rb" => "rb",
+        "lua" => "lua",
+        "ini" | "cfg" => "ini",
+        "dockerfile" => "Dockerfile",
+        _ => "txt",
+    }
+}
+
 pub fn view_preview_body<'a>(app: &'a MinPackApp, compact: bool) -> Element<'a, Message> {
-    let p = app.theme.palette();
+    let p = app.palette();
     let t = tr(app.lang);
 
-    let Some(_tab) = app.active_tab() else {
-        return container(
-            text(t.ram_zero_junk)
-                .size(12)
-                .color(p.text_muted),
-        )
-        .padding(16)
-        .width(Length::Fill)
-        .into();
-    };
+    if app.active_tab().is_none() {
+        return container(text(t.ram_zero_junk).size(12).color(p.text_muted))
+            .padding(16)
+            .width(Length::Fill)
+            .into();
+    }
 
     match &app.preview {
         PreviewState::Empty => container(
@@ -52,7 +85,7 @@ pub fn view_preview_body<'a>(app: &'a MinPackApp, compact: bool) -> Element<'a, 
 
         PreviewState::Loading { entry_name } => container(
             column![
-                text(format!("{}...", entry_name))
+                text(format!("{entry_name}…"))
                     .size(12)
                     .color(p.text_primary),
                 text(t.ram_zero_junk).size(11).color(p.accent),
@@ -75,14 +108,18 @@ pub fn view_preview_body<'a>(app: &'a MinPackApp, compact: bool) -> Element<'a, 
         )
         .padding(12)
         .width(Length::Fill)
-        .style(surface_style(p.danger_soft, with_alpha(p.danger, 0.35), 10.0))
+        .style(surface_style(
+            p.danger_soft,
+            with_alpha(p.danger, 0.35),
+            10.0,
+        ))
         .into(),
 
         PreviewState::Image {
             entry_name,
             handle,
-            width,
-            height,
+            original_width,
+            original_height,
             mime,
             raw_size,
             decode_ms,
@@ -99,15 +136,18 @@ pub fn view_preview_body<'a>(app: &'a MinPackApp, compact: bool) -> Element<'a, 
             .style(surface_style(p.input_bg, p.border, 10.0));
 
             let meta_row = row![
-                text(format!("{width} × {height} px"))
+                text(format!("{original_width} × {original_height} px"))
                     .size(11)
                     .font(Font::MONOSPACE)
                     .color(p.text_primary),
                 space::horizontal(),
-                text(format!("{mime} • {} • {decode_ms} ms", format_bytes(*raw_size)))
-                    .size(10.5)
-                    .font(Font::MONOSPACE)
-                    .color(p.success),
+                text(format!(
+                    "{mime} • {} • {decode_ms} ms",
+                    format_bytes(*raw_size)
+                ))
+                .size(10.5)
+                .font(Font::MONOSPACE)
+                .color(p.success),
             ]
             .align_y(Alignment::Center);
 
@@ -139,6 +179,7 @@ pub fn view_preview_body<'a>(app: &'a MinPackApp, compact: bool) -> Element<'a, 
             handle,
             page_index,
             total_pages,
+            zoom,
             raw_size,
             decode_ms,
         } => {
@@ -153,27 +194,47 @@ pub fn view_preview_body<'a>(app: &'a MinPackApp, compact: bool) -> Element<'a, 
             .width(Length::Fill)
             .style(surface_style(p.input_bg, p.border, 10.0));
 
+            let page_display = if *total_pages == 0 {
+                "0 / 0".to_string()
+            } else {
+                format!("{} / {}", page_index + 1, total_pages)
+            };
+
             let controls = row![
-                button(text(t.page_prev).size(11))
-                    .padding([4, 9])
+                button(text(t.page_prev).size(10.5))
+                    .padding([4, 8])
                     .style(ghost_button(p, 7.0))
                     .on_press_maybe((*page_index > 0).then_some(Message::PdfPrevPage)),
                 space::horizontal(),
                 text(format!(
-                    "{} / {} • {} ({decode_ms} ms)",
-                    page_index + 1,
-                    total_pages,
+                    "{page_display} • {} ({decode_ms} ms)",
                     format_bytes(*raw_size)
                 ))
-                .size(11)
+                .size(10.5)
                 .font(Font::MONOSPACE)
                 .color(p.text_secondary),
                 space::horizontal(),
-                button(text(t.page_next).size(11))
-                    .padding([4, 9])
+                button(text("−").size(11))
+                    .padding([3, 7])
+                    .style(ghost_button(p, 6.0))
+                    .on_press(Message::PdfZoomOut),
+                text(format!("{:.0}%", zoom * 100.0))
+                    .size(10)
+                    .font(Font::MONOSPACE)
+                    .color(p.accent),
+                button(text("+").size(11))
+                    .padding([3, 7])
+                    .style(ghost_button(p, 6.0))
+                    .on_press(Message::PdfZoomIn),
+                button(text(t.page_next).size(10.5))
+                    .padding([4, 8])
                     .style(ghost_button(p, 7.0))
-                    .on_press_maybe((*page_index + 1 < *total_pages).then_some(Message::PdfNextPage)),
+                    .on_press_maybe(
+                        (*total_pages > 0 && *page_index + 1 < *total_pages)
+                            .then_some(Message::PdfNextPage)
+                    ),
             ]
+            .spacing(4)
             .align_y(Alignment::Center);
 
             column![
@@ -206,16 +267,10 @@ pub fn view_preview_body<'a>(app: &'a MinPackApp, compact: bool) -> Element<'a, 
             encoding,
             raw_size,
             blake3_short,
+            truncated,
         } => {
-            let ed_h = if compact { 195.0 } else { 390.0 };
-            let syntax_ext = match language.as_str() {
-                "rust" => "rs",
-                "typescript" => "ts",
-                "javascript" => "js",
-                "python" => "py",
-                "markdown" => "md",
-                other => other,
-            };
+            let ed_h = if compact { 195.0 } else { 370.0 };
+            let syntax_ext = map_language_to_syntect_ext(language);
 
             let editor = text_editor(content)
                 .height(Length::Fixed(ed_h))
@@ -225,7 +280,7 @@ pub fn view_preview_body<'a>(app: &'a MinPackApp, compact: bool) -> Element<'a, 
                 .style(crate::theme::code_editor_style(p))
                 .on_action(Message::CodeEditorAction);
 
-            column![
+            let mut col = column![
                 row![
                     text(entry_name)
                         .size(12)
@@ -250,20 +305,29 @@ pub fn view_preview_body<'a>(app: &'a MinPackApp, compact: bool) -> Element<'a, 
                 ]
                 .align_y(Alignment::Center),
                 editor,
-                row![
-                    text(format!("{encoding} • {}", format_bytes(*raw_size)))
-                        .size(10.5)
-                        .font(Font::MONOSPACE)
-                        .color(p.text_muted),
-                    space::horizontal(),
-                    text(format!("BLAKE3: {blake3_short} ✓"))
-                        .size(10.5)
-                        .font(Font::MONOSPACE)
-                        .color(p.success),
-                ],
             ]
-            .spacing(7)
-            .into()
+            .spacing(7);
+
+            if *truncated {
+                col = col.push(
+                    text(format!("⚠ {}", t.preview_truncated_note))
+                        .size(10.5)
+                        .color(p.warning),
+                );
+            }
+
+            col = col.push(row![
+                text(format!("{encoding} • {}", format_bytes(*raw_size)))
+                    .size(10.5)
+                    .font(Font::MONOSPACE)
+                    .color(p.text_muted),
+                space::horizontal(),
+                text(format!("BLAKE3: {blake3_short} ✓"))
+                    .size(10.5)
+                    .font(Font::MONOSPACE)
+                    .color(p.success),
+            ]);
+            col.into()
         }
 
         PreviewState::Markdown {
@@ -271,8 +335,9 @@ pub fn view_preview_body<'a>(app: &'a MinPackApp, compact: bool) -> Element<'a, 
             content,
             encoding,
             raw_size,
+            truncated,
         } => {
-            let max_h = if compact { 195.0 } else { 360.0 };
+            let max_h = if compact { 195.0 } else { 350.0 };
             let md_view = scrollable(
                 container(
                     markdown::view(
@@ -286,7 +351,7 @@ pub fn view_preview_body<'a>(app: &'a MinPackApp, compact: bool) -> Element<'a, 
             .height(Length::Fixed(max_h))
             .style(slim_scrollable(p));
 
-            column![
+            let mut col = column![
                 row![
                     text(entry_name)
                         .size(12)
@@ -296,17 +361,30 @@ pub fn view_preview_body<'a>(app: &'a MinPackApp, compact: bool) -> Element<'a, 
                         })
                         .color(p.text_primary),
                     space::horizontal(),
-                    text(format!("MARKDOWN • {encoding} • {}", format_bytes(*raw_size)))
-                        .size(10)
-                        .font(Font::MONOSPACE)
-                        .color(p.accent),
+                    text(format!(
+                        "MARKDOWN • {encoding} • {}",
+                        format_bytes(*raw_size)
+                    ))
+                    .size(10)
+                    .font(Font::MONOSPACE)
+                    .color(p.accent),
                 ],
-                container(md_view)
-                    .width(Length::Fill)
-                    .style(surface_style(p.input_bg, p.border_subtle, 10.0)),
+                container(md_view).width(Length::Fill).style(surface_style(
+                    p.input_bg,
+                    p.border_subtle,
+                    10.0
+                )),
             ]
-            .spacing(7)
-            .into()
+            .spacing(7);
+
+            if *truncated {
+                col = col.push(
+                    text(format!("⚠ {}", t.preview_truncated_note))
+                        .size(10.5)
+                        .color(p.warning),
+                );
+            }
+            col.into()
         }
 
         PreviewState::Hex {
@@ -314,8 +392,9 @@ pub fn view_preview_body<'a>(app: &'a MinPackApp, compact: bool) -> Element<'a, 
             dump,
             raw_size,
             blake3_short,
+            truncated,
         } => {
-            let max_h = if compact { 175.0 } else { 320.0 };
+            let max_h = if compact { 175.0 } else { 310.0 };
             let hex_view = scrollable(
                 container(
                     text(dump)
@@ -328,7 +407,7 @@ pub fn view_preview_body<'a>(app: &'a MinPackApp, compact: bool) -> Element<'a, 
             .height(Length::Fixed(max_h))
             .style(slim_scrollable(p));
 
-            column![
+            let mut col = column![
                 row![
                     text(entry_name)
                         .size(12)
@@ -338,18 +417,70 @@ pub fn view_preview_body<'a>(app: &'a MinPackApp, compact: bool) -> Element<'a, 
                         })
                         .color(p.text_primary),
                     space::horizontal(),
-                    text(format!("HEX • {} • {blake3_short}", format_bytes(*raw_size)))
-                        .size(10)
-                        .font(Font::MONOSPACE)
-                        .color(p.warning),
+                    text(format!(
+                        "HEX • {} • {blake3_short}",
+                        format_bytes(*raw_size)
+                    ))
+                    .size(10)
+                    .font(Font::MONOSPACE)
+                    .color(p.warning),
                 ],
-                container(hex_view)
-                    .width(Length::Fill)
-                    .style(surface_style(p.input_bg, p.border_subtle, 10.0)),
+                container(hex_view).width(Length::Fill).style(surface_style(
+                    p.input_bg,
+                    p.border_subtle,
+                    10.0
+                )),
             ]
-            .spacing(7)
-            .into()
+            .spacing(7);
+
+            if *truncated {
+                col = col.push(
+                    text(format!("⚠ {}", t.preview_truncated_note))
+                        .size(10.5)
+                        .color(p.warning),
+                );
+            }
+            col.into()
         }
+
+        PreviewState::NestedArchive {
+            entry_id,
+            entry_name,
+            raw_size,
+        } => container(
+            column![
+                icons::file_icon_for_category(
+                    minpack_core::FileCategory::ArchivesAndIso,
+                    28.0,
+                    p.accent
+                ),
+                text(entry_name)
+                    .size(13)
+                    .font(Font {
+                        weight: iced::font::Weight::Bold,
+                        ..Font::DEFAULT
+                    })
+                    .color(p.text_primary),
+                text(format_bytes(*raw_size))
+                    .size(11)
+                    .font(Font::MONOSPACE)
+                    .color(p.text_muted),
+                button(text(t.nested_open_ram).size(11.5))
+                    .padding([8, 14])
+                    .style(primary_button(p, 9.0))
+                    .on_press(Message::OpenNestedArchiveRam {
+                        entry_id: *entry_id,
+                        virtual_name: entry_name.clone(),
+                    }),
+            ]
+            .spacing(8)
+            .align_x(Alignment::Center),
+        )
+        .padding(18)
+        .width(Length::Fill)
+        .align_x(Alignment::Center)
+        .style(surface_style(p.input_bg, p.accent_border, 11.0))
+        .into(),
 
         PreviewState::Info {
             entry_name,
@@ -376,9 +507,8 @@ pub fn view_preview_body<'a>(app: &'a MinPackApp, compact: bool) -> Element<'a, 
     }
 }
 
-/// Mojibake Vietnamese / CJK Auto-Repair Diff Card + Action buttons (shared across Demo 01 & Demo 03)
 pub fn view_mojibake_card<'a>(app: &'a MinPackApp) -> Element<'a, Message> {
-    let p = app.theme.palette();
+    let p = app.palette();
     let t = tr(app.lang);
 
     let Some(tab) = app.active_tab() else {
@@ -409,9 +539,12 @@ pub fn view_mojibake_card<'a>(app: &'a MinPackApp) -> Element<'a, Message> {
 
     if report.sample_fixes.is_empty() {
         body = body.push(
-            text(format!("{} ({})", t.mojibake_clean, report.detected_encoding))
-                .size(11)
-                .color(p.text_secondary),
+            text(format!(
+                "{} ({})",
+                t.mojibake_clean, report.detected_encoding
+            ))
+            .size(11)
+            .color(p.text_secondary),
         );
     } else {
         for fix in report.sample_fixes.iter().take(2) {
@@ -447,16 +580,19 @@ pub fn view_mojibake_card<'a>(app: &'a MinPackApp) -> Element<'a, Message> {
 }
 
 pub fn view_inspector_actions<'a>(app: &'a MinPackApp) -> Element<'a, Message> {
-    let p = app.theme.palette();
+    let p = app.palette();
     let t = tr(app.lang);
-    let can_rewrite = app
-        .active_tab()
-        .map(|tab| tab.archive.driver.format().supports_rewrite_utf8())
-        .unwrap_or(false);
-    let has_sel = app
-        .active_tab()
-        .and_then(|tab| tab.selected_entry.as_ref())
-        .is_some();
+    let busy = app.is_busy();
+    let can_rewrite = !busy
+        && app
+            .active_tab()
+            .map(|tab| !tab.is_in_memory && tab.archive.driver.format().supports_rewrite_utf8())
+            .unwrap_or(false);
+    let has_sel = !busy
+        && app
+            .active_tab()
+            .map(|tab| tab.selection.count() > 0)
+            .unwrap_or(false);
 
     row![
         button(
@@ -469,14 +605,10 @@ pub fn view_inspector_actions<'a>(app: &'a MinPackApp) -> Element<'a, Message> {
         .style(ghost_button(p, 999.0))
         .on_press_maybe(can_rewrite.then_some(Message::RewriteUtf8Zip)),
         button(
-            container(
-                text(t.extract_selected)
-                    .size(11.5)
-                    .font(Font {
-                        weight: iced::font::Weight::Semibold,
-                        ..Font::DEFAULT
-                    })
-            )
+            container(text(t.extract_selected).size(11.5).font(Font {
+                weight: iced::font::Weight::Semibold,
+                ..Font::DEFAULT
+            }))
             .width(Length::Fill)
             .align_x(Alignment::Center)
         )

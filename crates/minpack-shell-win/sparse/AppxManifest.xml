@@ -1,4 +1,4 @@
-<?xml Version="0.2.1.0" encoding="utf-8"?>
+<?xml version="1.0" encoding="utf-8"?>
 <Package
   xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
   xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
@@ -12,7 +12,7 @@
   <Identity
     Name="MinPack.ShellExtension"
     Publisher="CN=MinPack"
-    Version="0.2.1.0"
+    Version="0.3.0.0"
     ProcessorArchitecture="x64" />
 
   <Properties>
@@ -23,7 +23,7 @@
   </Properties>
 
   <Dependencies>
-    <TargetDeviceFamily Name="Windows.Desktop" MinVersion="0.2.1.0" MaxVersionTested="10.0.26100.0" />
+    <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.22000.0" MaxVersionTested="10.0.26100.0" />
   </Dependencies>
 
   <Capabilities>
@@ -37,6 +37,7 @@
         DisplayName="MinPack"
         Description="Next-Gen Multi-Core Rust Archiver"
         BackgroundColor="transparent"
+        AppListEntry="none"
         Square150x150Logo="icons\128x128.png"
         Square44x44Logo="icons\32x32.png" />
 
@@ -48,6 +49,9 @@
             </desktop5:ItemType>
             <desktop5:ItemType Type="Directory">
               <desktop5:Verb Id="MinPackRootDir" Clsid="8F4B9E21-7D3A-4C6B-A2E1-95D4C8F10226" />
+            </desktop5:ItemType>
+            <desktop5:ItemType Type="Directory\Background">
+              <desktop5:Verb Id="MinPackRootBg" Clsid="8F4B9E21-7D3A-4C6B-A2E1-95D4C8F10226" />
             </desktop5:ItemType>
           </desktop4:FileExplorerContextMenus>
         </desktop4:Extension>

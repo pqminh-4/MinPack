@@ -89,6 +89,36 @@ impl Lang {
         }
     }
 
+    pub fn opt_file_assoc(self) -> &'static str {
+        match self {
+            Self::Vi => "Gán định dạng kho nén (.mpk, Open With .zip/.7z/.rar)",
+            Self::En => "Register archive associations (.mpk, Open With .zip/.7z/.rar)",
+        }
+    }
+
+    pub fn downgrade_now(self, to_ver: &str) -> String {
+        match self {
+            Self::Vi => format!("Hạ phiên bản về v{to_ver}"),
+            Self::En => format!("Downgrade to v{to_ver}"),
+        }
+    }
+
+    pub fn downgrade_banner(self, from: &str, to: &str) -> String {
+        match self {
+            Self::Vi => format!("Cảnh báo: Máy đang cài bản mới hơn v{from} → Hạ về v{to}"),
+            Self::En => {
+                format!("Warning: Newer version v{from} is installed → Downgrading to v{to}")
+            }
+        }
+    }
+
+    pub fn insufficient_space_err(self, req: &str, free: &str) -> String {
+        match self {
+            Self::Vi => format!("Không đủ dung lượng ổ đĩa (cần {req}, chỉ còn trống {free})."),
+            Self::En => format!("Insufficient disk space (requires {req}, only {free} available)."),
+        }
+    }
+
     pub fn install_now(self) -> &'static str {
         match self {
             Self::Vi => "Cài đặt ngay",
@@ -112,7 +142,9 @@ impl Lang {
 
     pub fn upgrade_banner(self, from: &str, to: &str) -> String {
         match self {
-            Self::Vi => format!("Phát hiện MinPack v{from} → Nâng cấp giữ nguyên cấu hình lên v{to}"),
+            Self::Vi => {
+                format!("Phát hiện MinPack v{from} → Nâng cấp giữ nguyên cấu hình lên v{to}")
+            }
             Self::En => format!("Detected MinPack v{from} → In-place upgrade to v{to}"),
         }
     }
@@ -231,7 +263,9 @@ impl Lang {
     pub fn done_uninstall_sub(self) -> &'static str {
         match self {
             Self::Vi => "Toàn bộ tệp ứng dụng, phím tắt và khóa Registry đã được dọn sạch.",
-            Self::En => "All application files, shortcuts, and Registry entries have been cleaned up.",
+            Self::En => {
+                "All application files, shortcuts, and Registry entries have been cleaned up."
+            }
         }
     }
 
@@ -246,6 +280,13 @@ impl Lang {
         match self {
             Self::Vi => "✓ Phím tắt Start Menu",
             Self::En => "✓ Start Menu Shortcut",
+        }
+    }
+
+    pub fn pill_desktop_only(self) -> &'static str {
+        match self {
+            Self::Vi => "✓ Phím tắt Desktop",
+            Self::En => "✓ Desktop Shortcut",
         }
     }
 

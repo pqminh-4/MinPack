@@ -5,7 +5,8 @@ use minpack_core::{
 
 #[test]
 fn svg_ram_rasterizer_produces_valid_rgba() {
-    let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="120" height="80" viewBox="0 0 120 80">
+    let svg =
+        br##"<svg xmlns="http://www.w3.org/2000/svg" width="120" height="80" viewBox="0 0 120 80">
         <rect x="0" y="0" width="120" height="80" rx="12" fill="#2563EB"/>
         <circle cx="60" cy="40" r="22" fill="#56D4E0"/>
     </svg>"##;

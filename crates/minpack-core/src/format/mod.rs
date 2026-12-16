@@ -1,9 +1,15 @@
 pub mod iso_fmt;
+pub mod modify;
 pub mod mpk_fmt;
 pub mod rar_fmt;
 pub mod sevenz_fmt;
+pub mod single_fmt;
+pub mod split;
 pub mod tar_fmt;
 pub mod zip_fmt;
+
+pub use modify::{ArchiveMutation, ModifyOptions, ModifyReport, modify_archive};
+pub use split::{BackingSource, SourceStream, detect_split_volumes, split_archive_file};
 
 use crate::encoding::{EncodingChoice, EncodingReport, decode_archive_paths};
 use crate::error::{CoreError, CoreResult};
@@ -16,7 +22,6 @@ use crate::vfs::VfsTree;
 use lru::LruCache;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
@@ -34,6 +39,10 @@ pub enum ArchiveFormat {
     TarGz,
     TarXz,
     TarBz2,
+    Gzip,
+    Zstd,
+    Xz,
+    Bzip2,
     Iso,
     MpkVault,
 }
@@ -49,6 +58,10 @@ impl ArchiveFormat {
             Self::TarGz => "TAR + Gzip (.tar.gz)",
             Self::TarXz => "TAR + XZ (.tar.xz)",
             Self::TarBz2 => "TAR + BZip2 (.tar.bz2)",
+            Self::Gzip => "Gzip (.gz)",
+            Self::Zstd => "Zstandard (.zst)",
+            Self::Xz => "XZ (.xz)",
+            Self::Bzip2 => "BZip2 (.bz2)",
             Self::Iso => "ISO / UDF Disc Image",
             Self::MpkVault => "MinPack Vault (.mpk)",
         }
@@ -56,6 +69,10 @@ impl ArchiveFormat {
 
     pub fn supports_rewrite_utf8(self) -> bool {
         matches!(self, Self::Zip)
+    }
+
+    pub fn supports_modify(self) -> bool {
+        matches!(self, Self::Zip | Self::MpkVault | Self::SevenZ)
     }
 }
 
@@ -83,6 +100,10 @@ pub trait ArchiveDriver: Send + Sync {
     }
     fn encryption_summary(&self) -> Option<String> {
         None
+    }
+    /// Total number of authenticated 1 MiB AEAD chunks (non-zero for MinPack Vault `.mpk`).
+    fn total_aead_chunks(&self) -> u64 {
+        0
     }
 
     fn read_entry_bytes(
@@ -113,15 +134,21 @@ pub trait ArchiveDriver: Send + Sync {
     ) -> CoreResult<VerifyReport>;
 }
 
-/// Detects archive format primarily by magic bytes, falling back to file extension.
+/// Detects archive format primarily by magic bytes (probing compressed streams to distinguish
+/// tarballs from single-file `.gz`/`.zst`/`.xz`/`.bz2`), falling back to file extension.
 pub fn detect_format(path: &Path) -> CoreResult<ArchiveFormat> {
-    let mut file = File::open(to_windows_long_path(path))?;
+    let source = BackingSource::from_path(path)?;
+    detect_format_from_source(&source)
+}
+
+pub fn detect_format_from_source(source: &BackingSource) -> CoreResult<ArchiveFormat> {
+    let mut stream = source.open_stream()?;
     let mut header = [0u8; 512];
-    let n = file.read(&mut header)?;
+    let n = stream.read(&mut header)?;
     let head = &header[..n];
 
-    // MinPack Vault: "MPK1"
-    if head.starts_with(b"MPK1") {
+    // MinPack Vault: "MPK2" (v2) or legacy "MPK1" (handled cleanly with UnsupportedVaultVersion)
+    if head.starts_with(b"MPK2") || head.starts_with(b"MPK1") {
         return Ok(ArchiveFormat::MpkVault);
     }
     // 7-Zip: 37 7A BC AF 27 1C
@@ -139,45 +166,75 @@ pub fn detect_format(path: &Path) -> CoreResult<ArchiveFormat> {
     {
         return Ok(ArchiveFormat::Zip);
     }
-    // Zstandard frame magic: 28 B5 2F FD
+
+    // Compressed stream magic bytes: probe inner 512-byte header to separate TAR from single-file!
     if head.starts_with(&[0x28, 0xB5, 0x2F, 0xFD]) {
-        return Ok(ArchiveFormat::TarZst);
+        let is_tar = single_fmt::probe_is_tar_payload(source.open_stream()?, ArchiveFormat::Zstd);
+        return Ok(if is_tar {
+            ArchiveFormat::TarZst
+        } else {
+            ArchiveFormat::Zstd
+        });
     }
-    // Gzip magic: 1F 8B
     if head.starts_with(&[0x1F, 0x8B]) {
-        return Ok(ArchiveFormat::TarGz);
+        let is_tar = single_fmt::probe_is_tar_payload(source.open_stream()?, ArchiveFormat::Gzip);
+        return Ok(if is_tar {
+            ArchiveFormat::TarGz
+        } else {
+            ArchiveFormat::Gzip
+        });
     }
-    // XZ magic: FD 37 7A 58 5A 00
     if head.starts_with(&[0xFD, 0x37, 0x7A, 0x58, 0x5A, 0x00]) {
-        return Ok(ArchiveFormat::TarXz);
+        let is_tar = single_fmt::probe_is_tar_payload(source.open_stream()?, ArchiveFormat::Xz);
+        return Ok(if is_tar {
+            ArchiveFormat::TarXz
+        } else {
+            ArchiveFormat::Xz
+        });
     }
-    // BZip2 magic: BZh
     if head.starts_with(b"BZh") {
-        return Ok(ArchiveFormat::TarBz2);
+        let is_tar = single_fmt::probe_is_tar_payload(source.open_stream()?, ArchiveFormat::Bzip2);
+        return Ok(if is_tar {
+            ArchiveFormat::TarBz2
+        } else {
+            ArchiveFormat::Bzip2
+        });
     }
     // Plain TAR ustar magic at offset 257
     if head.len() >= 263 && &head[257..262] == b"ustar" {
         return Ok(ArchiveFormat::Tar);
     }
 
-    // Check ISO 9660 / UDF signatures at sector 16 (offset 32768 + 1 = 32769)
-    if file.seek(SeekFrom::Start(0x8001)).is_ok() {
-        let mut iso_sig = [0u8; 5];
-        if file.read_exact(&mut iso_sig).is_ok()
-            && (&iso_sig == b"CD001"
-                || &iso_sig == b"BEA01"
-                || &iso_sig == b"NSR02"
-                || &iso_sig == b"NSR03")
-        {
-            return Ok(ArchiveFormat::Iso);
+    // Check ISO 9660 / UDF signatures at sector 16 (offset 0x8001) or sector 17 (0x8801)
+    for iso_off in [0x8001u64, 0x8801u64] {
+        if stream.seek(SeekFrom::Start(iso_off)).is_ok() {
+            let mut iso_sig = [0u8; 5];
+            if stream.read_exact(&mut iso_sig).is_ok()
+                && (&iso_sig == b"CD001"
+                    || &iso_sig == b"BEA01"
+                    || &iso_sig == b"NSR02"
+                    || &iso_sig == b"NSR03")
+            {
+                return Ok(ArchiveFormat::Iso);
+            }
         }
     }
 
-    // Extension fallback
-    let lower = path
+    // Extension fallback (strip trailing `.001` split suffix if present)
+    let display = source.display_path();
+    let raw_lower = display
         .file_name()
         .map(|s| s.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
+    let lower = if let Some((base, ext)) = raw_lower.rsplit_once('.') {
+        if ext.len() == 3 && ext.bytes().all(|b| b.is_ascii_digit()) {
+            base
+        } else {
+            raw_lower.as_str()
+        }
+    } else {
+        raw_lower.as_str()
+    };
 
     if lower.ends_with(".mpk") {
         Ok(ArchiveFormat::MpkVault)
@@ -186,6 +243,7 @@ pub fn detect_format(path: &Path) -> CoreResult<ArchiveFormat> {
         || lower.ends_with(".apk")
         || lower.ends_with(".docx")
         || lower.ends_with(".xlsx")
+        || lower.ends_with(".pptx")
         || lower.ends_with(".cbz")
     {
         Ok(ArchiveFormat::Zip)
@@ -193,7 +251,7 @@ pub fn detect_format(path: &Path) -> CoreResult<ArchiveFormat> {
         Ok(ArchiveFormat::SevenZ)
     } else if lower.ends_with(".rar") || lower.ends_with(".cbr") {
         Ok(ArchiveFormat::Rar)
-    } else if lower.ends_with(".tar.zst") || lower.ends_with(".tzst") || lower.ends_with(".zst") {
+    } else if lower.ends_with(".tar.zst") || lower.ends_with(".tzst") {
         Ok(ArchiveFormat::TarZst)
     } else if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
         Ok(ArchiveFormat::TarGz)
@@ -201,18 +259,29 @@ pub fn detect_format(path: &Path) -> CoreResult<ArchiveFormat> {
         Ok(ArchiveFormat::TarXz)
     } else if lower.ends_with(".tar.bz2") || lower.ends_with(".tbz2") {
         Ok(ArchiveFormat::TarBz2)
+    } else if lower.ends_with(".zst") {
+        Ok(ArchiveFormat::Zstd)
+    } else if lower.ends_with(".gz") {
+        Ok(ArchiveFormat::Gzip)
+    } else if lower.ends_with(".xz") {
+        Ok(ArchiveFormat::Xz)
+    } else if lower.ends_with(".bz2") {
+        Ok(ArchiveFormat::Bzip2)
     } else if lower.ends_with(".tar") {
         Ok(ArchiveFormat::Tar)
     } else if lower.ends_with(".iso") || lower.ends_with(".udf") {
         Ok(ArchiveFormat::Iso)
     } else {
-        Err(CoreError::UnsupportedFormat(path.display().to_string()))
+        Err(CoreError::UnsupportedFormat(display.display().to_string()))
     }
 }
 
 /// Bounded in-memory LRU cache (64 MiB default) so zero-extract previews never write temp files.
+/// Keys include an authentication fingerprint so encrypted entries are never served without valid auth.
+type PreviewCacheKey = (u32, Option<[u8; 16]>);
+
 struct BoundedPreviewCache {
-    lru: LruCache<u32, Arc<Vec<u8>>>,
+    lru: LruCache<PreviewCacheKey, Arc<Vec<u8>>>,
     total_bytes: usize,
     max_bytes: usize,
 }
@@ -226,15 +295,27 @@ impl BoundedPreviewCache {
         }
     }
 
-    fn get(&mut self, entry_id: u32) -> Option<Arc<Vec<u8>>> {
-        self.lru.get(&entry_id).cloned()
+    fn key(entry_id: u32, password: Option<&[u8]>) -> (u32, Option<[u8; 16]>) {
+        let fp = password.filter(|p| !p.is_empty()).map(|pw| {
+            let h = blake3::hash(pw);
+            let mut out = [0u8; 16];
+            out.copy_from_slice(&h.as_bytes()[..16]);
+            out
+        });
+        (entry_id, fp)
     }
 
-    fn insert(&mut self, entry_id: u32, data: Arc<Vec<u8>>) {
+    fn get(&mut self, entry_id: u32, password: Option<&[u8]>) -> Option<Arc<Vec<u8>>> {
+        let k = Self::key(entry_id, password);
+        self.lru.get(&k).cloned()
+    }
+
+    fn insert(&mut self, entry_id: u32, password: Option<&[u8]>, data: Arc<Vec<u8>>) {
         let sz = data.len();
         if sz > self.max_bytes {
             return;
         }
+        let k = Self::key(entry_id, password);
         while self.total_bytes + sz > self.max_bytes {
             if let Some((_, evicted)) = self.lru.pop_lru() {
                 self.total_bytes = self.total_bytes.saturating_sub(evicted.len());
@@ -242,8 +323,9 @@ impl BoundedPreviewCache {
                 break;
             }
         }
-        if let Some(prev) = self.lru.put(entry_id, data) {
-            self.total_bytes = self.total_bytes.saturating_sub(prev.len());
+        // Use `push` instead of `put` so capacity-evicted entries (beyond 256) also decrement `total_bytes`!
+        if let Some((_, evicted)) = self.lru.push(k, data) {
+            self.total_bytes = self.total_bytes.saturating_sub(evicted.len());
         }
         self.total_bytes += sz;
     }
@@ -267,24 +349,55 @@ impl OpenedArchive {
         keyfile_path: Option<&Path>,
         encoding: EncodingChoice,
     ) -> CoreResult<Self> {
-        let format = detect_format(path)?;
-        let archive_size = std::fs::metadata(to_windows_long_path(path))
-            .map(|m| m.len())
-            .unwrap_or(0);
+        let source = BackingSource::from_path(path)?;
+        Self::open_source(source, password, keyfile_path, encoding)
+    }
+
+    /// Opens an archive strictly from RAM bytes (0 temp files written to disk) — ideal for
+    /// browsing nested archives directly from MinPack's RAM preview cache.
+    pub fn open_from_bytes(
+        virtual_name: &str,
+        bytes: Arc<Vec<u8>>,
+        password: Option<&[u8]>,
+        keyfile_path: Option<&Path>,
+        encoding: EncodingChoice,
+    ) -> CoreResult<Self> {
+        let source = BackingSource::from_memory(virtual_name, bytes);
+        Self::open_source(source, password, keyfile_path, encoding)
+    }
+
+    pub fn open_source(
+        source: BackingSource,
+        password: Option<&[u8]>,
+        keyfile_path: Option<&Path>,
+        encoding: EncodingChoice,
+    ) -> CoreResult<Self> {
+        let format = detect_format_from_source(&source)?;
+        let archive_size = source.total_len();
 
         let driver: Box<dyn ArchiveDriver> = match format {
-            ArchiveFormat::Zip => Box::new(zip_fmt::ZipDriver::open(path)?),
-            ArchiveFormat::SevenZ => Box::new(sevenz_fmt::SevenZDriver::open(path, password)?),
-            ArchiveFormat::Rar => Box::new(rar_fmt::RarDriver::open(path, password)?),
-            ArchiveFormat::Iso => Box::new(iso_fmt::IsoDriver::open(path)?),
+            ArchiveFormat::Zip => Box::new(zip_fmt::ZipDriver::open_source(source)?),
+            ArchiveFormat::SevenZ => {
+                Box::new(sevenz_fmt::SevenZDriver::open_source(source, password)?)
+            }
+            ArchiveFormat::Rar => Box::new(rar_fmt::RarDriver::open_source(source, password)?),
+            ArchiveFormat::Iso => Box::new(iso_fmt::IsoDriver::open_source(source)?),
             ArchiveFormat::Tar
             | ArchiveFormat::TarZst
             | ArchiveFormat::TarGz
             | ArchiveFormat::TarXz
-            | ArchiveFormat::TarBz2 => Box::new(tar_fmt::TarDriver::open(path, format)?),
-            ArchiveFormat::MpkVault => {
-                Box::new(mpk_fmt::MpkDriver::open(path, password, keyfile_path)?)
+            | ArchiveFormat::TarBz2 => Box::new(tar_fmt::TarDriver::open_source(source, format)?),
+            ArchiveFormat::Gzip
+            | ArchiveFormat::Zstd
+            | ArchiveFormat::Xz
+            | ArchiveFormat::Bzip2 => {
+                Box::new(single_fmt::SingleFileDriver::open_source(source, format)?)
             }
+            ArchiveFormat::MpkVault => Box::new(mpk_fmt::MpkDriver::open_source(
+                source,
+                password,
+                keyfile_path,
+            )?),
         };
 
         let (decoded_paths, encoding_report) = decode_archive_paths(driver.entries(), encoding);
@@ -312,18 +425,29 @@ impl OpenedArchive {
     }
 
     /// Reads an entry strictly into RAM (with LRU caching) for zero-disk-write previews.
+    /// Enforces both `max_bytes` and password authorization on cache hits.
     pub fn read_entry_cached(
         &self,
         entry_id: u32,
         password: Option<&[u8]>,
         max_bytes: usize,
     ) -> CoreResult<Arc<Vec<u8>>> {
-        if let Some(hit) = self.preview_cache.lock().get(entry_id) {
+        if let Some(hit) = self.preview_cache.lock().get(entry_id, password) {
+            if hit.len() > max_bytes {
+                return Err(CoreError::PreviewTooLarge {
+                    size: hit.len() as u64,
+                    limit: max_bytes,
+                });
+            }
             return Ok(hit);
         }
-        let bytes = self.driver.read_entry_bytes(entry_id, password, max_bytes)?;
+        let bytes = self
+            .driver
+            .read_entry_bytes(entry_id, password, max_bytes)?;
         let arc = Arc::new(bytes);
-        self.preview_cache.lock().insert(entry_id, arc.clone());
+        self.preview_cache
+            .lock()
+            .insert(entry_id, password, arc.clone());
         Ok(arc)
     }
 
@@ -336,14 +460,27 @@ impl OpenedArchive {
         progress: &dyn ProgressSink,
         cancel: &CancelToken,
     ) -> CoreResult<ExtractReport> {
+        let override_paths = opts
+            .encoding_override
+            .filter(|&enc| enc != self.encoding_choice)
+            .map(|enc| decode_archive_paths(self.driver.entries(), enc).0);
+        let active_paths: &[String] = override_paths.as_deref().unwrap_or(&self.decoded_paths);
+
         let entry_ids: Vec<u32> = match selected_paths {
-            Some(paths) if !paths.is_empty() => self.vfs.collect_entry_ids_for_paths(paths),
+            Some(paths) if !paths.is_empty() => {
+                if let Some(ref ov) = override_paths {
+                    let temp_vfs = VfsTree::build(self.driver.entries(), ov);
+                    temp_vfs.collect_entry_ids_for_paths(paths)
+                } else {
+                    self.vfs.collect_entry_ids_for_paths(paths)
+                }
+            }
             _ => self.driver.entries().iter().map(|e| e.id).collect(),
         };
 
         self.driver.extract_entries(
             &entry_ids,
-            &self.decoded_paths,
+            active_paths,
             dest_dir,
             opts,
             task_id,
@@ -373,45 +510,85 @@ pub struct SourceFileItem {
 }
 
 /// Walks one or more input paths (files or directories) into clean UTF-8 NFC archive entries.
-pub fn collect_input_files(inputs: &[PathBuf], skip_os_junk: bool) -> CoreResult<Vec<SourceFileItem>> {
+/// Safely skips symlinks/junctions, supports Windows long paths, normalizes `.` / drive roots,
+/// and disambiguates duplicate archive paths across multiple roots.
+pub fn collect_input_files(
+    inputs: &[PathBuf],
+    skip_os_junk: bool,
+) -> CoreResult<Vec<SourceFileItem>> {
+    use std::collections::HashSet;
+    use std::path::Component;
     use unicode_normalization::UnicodeNormalization;
 
     let mut items = Vec::new();
+    let mut seen_rel: HashSet<String> = HashSet::new();
+
     for root in inputs {
-        let meta = std::fs::metadata(to_windows_long_path(root))?;
-        let base_parent = root.parent().unwrap_or_else(|| Path::new(""));
+        let long_root = to_windows_long_path(root);
+        let sym_meta = std::fs::symlink_metadata(&long_root)?;
+        if sym_meta.file_type().is_symlink() {
+            continue;
+        }
+        let meta = std::fs::metadata(&long_root)?;
 
         if meta.is_file() {
-            let name = root
+            let base_name = root
                 .file_name()
                 .map(|s| s.to_string_lossy().nfc().collect::<String>())
                 .unwrap_or_else(|| "file".to_string());
-            if skip_os_junk && is_os_junk_entry(&name) {
+            if skip_os_junk && is_os_junk_entry(&base_name) {
                 continue;
             }
+            let unique_name = disambiguate_rel_path(&base_name, false, &mut seen_rel);
             items.push(SourceFileItem {
                 disk_path: root.clone(),
-                archive_rel_path: name,
+                archive_rel_path: unique_name,
                 is_dir: false,
                 size: meta.len(),
             });
         } else if meta.is_dir() {
-            for entry in WalkDir::new(root).follow_links(false) {
+            let root_name_opt = root
+                .file_name()
+                .map(|s| s.to_string_lossy().nfc().collect::<String>())
+                .filter(|s| !s.is_empty() && s != "." && s != "..");
+            let root_prefix =
+                root_name_opt.map(|name| disambiguate_rel_path(&name, true, &mut seen_rel));
+
+            for entry in WalkDir::new(&long_root).follow_links(false) {
                 let entry = entry.map_err(|e| CoreError::Other(e.to_string()))?;
-                let path = entry.path();
-                let rel = path
-                    .strip_prefix(base_parent)
-                    .unwrap_or(path)
-                    .to_string_lossy()
-                    .replace('\\', "/");
-                let rel_nfc: String = rel.trim_start_matches('/').nfc().collect();
-                if rel_nfc.is_empty() {
+                if entry.file_type().is_symlink() {
                     continue;
                 }
+                let path = entry.path();
+                let rel_from_root = path.strip_prefix(&long_root).unwrap_or(path);
+                let mut parts: Vec<String> = Vec::new();
+                if let Some(ref rp) = root_prefix {
+                    parts.push(rp.trim_end_matches('/').to_string());
+                }
+                for comp in rel_from_root.components() {
+                    if let Component::Normal(seg) = comp {
+                        let s: String = seg.to_string_lossy().nfc().collect();
+                        if !s.is_empty() {
+                            parts.push(s);
+                        }
+                    }
+                }
+                if parts.is_empty() {
+                    continue;
+                }
+                let rel_nfc = parts.join("/");
                 if skip_os_junk && is_os_junk_entry(&rel_nfc) {
                     continue;
                 }
                 let is_dir = entry.file_type().is_dir();
+                let archive_rel = if is_dir {
+                    format!("{rel_nfc}/")
+                } else {
+                    rel_nfc
+                };
+                if !seen_rel.insert(archive_rel.clone()) && !is_dir {
+                    continue;
+                }
                 let size = if is_dir {
                     0
                 } else {
@@ -419,11 +596,7 @@ pub fn collect_input_files(inputs: &[PathBuf], skip_os_junk: bool) -> CoreResult
                 };
                 items.push(SourceFileItem {
                     disk_path: path.to_path_buf(),
-                    archive_rel_path: if is_dir {
-                        format!("{rel_nfc}/")
-                    } else {
-                        rel_nfc
-                    },
+                    archive_rel_path: archive_rel,
                     is_dir,
                     size,
                 });
@@ -433,7 +606,96 @@ pub fn collect_input_files(inputs: &[PathBuf], skip_os_junk: bool) -> CoreResult
     Ok(items)
 }
 
+fn disambiguate_rel_path(
+    base: &str,
+    is_dir: bool,
+    seen: &mut std::collections::HashSet<String>,
+) -> String {
+    let candidate = if is_dir {
+        format!("{base}/")
+    } else {
+        base.to_string()
+    };
+    if seen.insert(candidate.clone()) {
+        return candidate;
+    }
+    let (stem, ext) = if is_dir {
+        (base, "")
+    } else if let Some((s, e)) = base.rsplit_once('.') {
+        (s, e)
+    } else {
+        (base, "")
+    };
+    for i in 2..10_000u32 {
+        let next = if is_dir {
+            format!("{stem} ({i})/")
+        } else if ext.is_empty() {
+            format!("{stem} ({i})")
+        } else {
+            format!("{stem} ({i}).{ext}")
+        };
+        if seen.insert(next.clone()) {
+            return next;
+        }
+    }
+    candidate
+}
+
+/// RAII guard that removes a partially written output file unless `.defuse()` is called on success.
+pub(crate) struct PartialFileGuard {
+    path: Option<PathBuf>,
+}
+
+impl PartialFileGuard {
+    pub(crate) fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    pub(crate) fn defuse(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for PartialFileGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.path.take() {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+/// Converts a `SystemTime` (including pre-1970 dates) into a signed Unix timestamp.
+pub(crate) fn system_time_to_unix_i64(t: std::time::SystemTime) -> Option<i64> {
+    match t.duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => i64::try_from(d.as_secs()).ok(),
+        Err(err) => i64::try_from(err.duration().as_secs())
+            .ok()
+            .and_then(|s| s.checked_neg()),
+    }
+}
+
+/// Drains a reader into a discard sink in 64 KiB chunks while checking `CancelToken`.
+pub(crate) fn drain_with_cancel<R: Read + ?Sized>(
+    reader: &mut R,
+    cancel: &CancelToken,
+) -> CoreResult<u64> {
+    let mut buf = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        if cancel.is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n as u64);
+    }
+    Ok(total)
+}
+
 /// Creates a new archive in the requested format using multi-core acceleration.
+/// If `opts.split_size_bytes` is set, splits the resulting archive into `.001`, `.002`, ... volumes.
 pub fn create_archive(
     inputs: &[PathBuf],
     output_path: &Path,
@@ -442,18 +704,26 @@ pub fn create_archive(
     progress: &dyn ProgressSink,
     cancel: &CancelToken,
 ) -> CoreResult<CompressReport> {
-    match opts.format {
+    let mut report = match opts.format {
         CreateFormat::Zip | CreateFormat::ZipZstd => {
-            zip_fmt::create_zip_archive(inputs, output_path, opts, task_id, progress, cancel)
+            zip_fmt::create_zip_archive(inputs, output_path, opts, task_id, progress, cancel)?
         }
         CreateFormat::TarZst | CreateFormat::TarGz | CreateFormat::TarXz => {
-            tar_fmt::create_tar_archive(inputs, output_path, opts, task_id, progress, cancel)
+            tar_fmt::create_tar_archive(inputs, output_path, opts, task_id, progress, cancel)?
         }
         CreateFormat::SevenZ => {
-            sevenz_fmt::create_sevenz_archive(inputs, output_path, opts, task_id, progress, cancel)
+            sevenz_fmt::create_sevenz_archive(inputs, output_path, opts, task_id, progress, cancel)?
         }
         CreateFormat::MpkVault => {
-            mpk_fmt::create_mpk_vault(inputs, output_path, opts, task_id, progress, cancel)
+            mpk_fmt::create_mpk_vault(inputs, output_path, opts, task_id, progress, cancel)?
+        }
+    };
+
+    if let Some(vol_size) = opts.split_size_bytes {
+        let vols = split_archive_file(output_path, vol_size)?;
+        if let Some(first) = vols.first() {
+            report.output_path = first.to_string_lossy().into_owned();
         }
     }
+    Ok(report)
 }

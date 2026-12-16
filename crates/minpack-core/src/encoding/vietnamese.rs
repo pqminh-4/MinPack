@@ -3,9 +3,8 @@
 pub fn is_distinctive_vietnamese(c: char) -> bool {
     matches!(
         c,
-        '\u{1EA0}'..='\u{1EF9}'
-            | 'Ă' | 'ă' | 'Đ' | 'đ' | 'Ơ' | 'ơ' | 'Ư' | 'ư'
-            | 'Ĩ' | 'ĩ' | 'Ũ' | 'ũ'
+        '\u{1EA0}'
+            ..='\u{1EF9}' | 'Ă' | 'ă' | 'Đ' | 'đ' | 'Ơ' | 'ơ' | 'Ư' | 'ư' | 'Ĩ' | 'ĩ' | 'Ũ' | 'ũ'
     )
 }
 
@@ -14,8 +13,37 @@ pub fn is_vietnamese_letter(c: char) -> bool {
     is_distinctive_vietnamese(c)
         || matches!(
             c,
-            'À' | 'Á' | 'Â' | 'Ã' | 'È' | 'É' | 'Ê' | 'Ì' | 'Í' | 'Ò' | 'Ó' | 'Ô' | 'Õ' | 'Ù' | 'Ú' | 'Ý'
-            | 'à' | 'á' | 'â' | 'ã' | 'è' | 'é' | 'ê' | 'ì' | 'í' | 'ò' | 'ó' | 'ô' | 'õ' | 'ù' | 'ú' | 'ý'
+            'À' | 'Á'
+                | 'Â'
+                | 'Ã'
+                | 'È'
+                | 'É'
+                | 'Ê'
+                | 'Ì'
+                | 'Í'
+                | 'Ò'
+                | 'Ó'
+                | 'Ô'
+                | 'Õ'
+                | 'Ù'
+                | 'Ú'
+                | 'Ý'
+                | 'à'
+                | 'á'
+                | 'â'
+                | 'ã'
+                | 'è'
+                | 'é'
+                | 'ê'
+                | 'ì'
+                | 'í'
+                | 'ò'
+                | 'ó'
+                | 'ô'
+                | 'õ'
+                | 'ù'
+                | 'ú'
+                | 'ý'
         )
 }
 
@@ -35,7 +63,7 @@ pub fn is_cjk_char(c: char) -> bool {
 
 /// Returns true if `c` is a box-drawing or block-element character (telltale CP437 mojibake!).
 fn is_box_drawing_or_garbage(c: char) -> bool {
-    matches!(c as u32, 0x2500..=0x259F | 0x2310..=0x2321 | 0x0391..=0x03C9)
+    matches!(c as u32, 0x2500..=0x259F | 0x2310..=0x2321)
 }
 
 /// Returns true if `c` is a combining diacritical mark (left over if CP1258/NFD fails to compose!).
@@ -92,13 +120,18 @@ pub fn score_text(text: &str) -> f64 {
             continue;
         }
 
-        // Shared Latin-1 accented vowels (could be Vietnamese OR Western OR mojibake like `Ã¡`, `áº¿`)
+        // Penalize classic double-UTF8 mojibake bigrams (`Ã¡`, `Â `, `Ä‘`, `Äƒ`, `áº`, `á»`)
+        let next = chars.get(idx + 1).copied();
+        if matches!(c, 'Ã' | 'Â' | 'Ä')
+            && next.is_some_and(|n| !n.is_ascii_alphanumeric() && n != ' ')
+        {
+            score -= 9.0;
+            continue;
+        }
+
+        // Shared Latin-1 accented vowels (could be Vietnamese OR Western OR mojibake like `áº¿`)
         if is_vietnamese_letter(c) {
-            // Penalize classic double-UTF8 mojibake bigrams: `Ã` followed by non-ASCII/punct, `áº`, `á»`, `Æ°`
-            let next = chars.get(idx + 1).copied();
-            if matches!(c, 'Ã' | 'Â' | 'Ä') && next.is_some_and(|n| !n.is_ascii_alphanumeric() && n != ' ') {
-                score -= 9.0;
-            } else if c == 'á' && next.is_some_and(|n| matches!(n, 'º' | '»')) {
+            if c == 'á' && next.is_some_and(|n| matches!(n, 'º' | '»')) {
                 score -= 12.0;
             } else {
                 score += 1.6;
@@ -106,14 +139,22 @@ pub fn score_text(text: &str) -> f64 {
             continue;
         }
 
-        // Odd symbols rarely found inside real filenames (`º`, `»`, `¿`, `‡`, `¡`, `¤`, `¦`, `¬`, `§`, `ß`, `Æ`)
-        if matches!(c, 'º' | '»' | '«' | '¿' | '¡' | '‡' | '†' | '¤' | '¦' | '¬' | '±' | 'µ' | '¶' | 'ß' | 'Æ' | 'æ' | 'Ð' | 'Þ' | 'þ' | 'Ø' | 'ø' | 'ð') {
+        // Odd symbols rarely found inside real filenames (`º`, `»`, `¿`, `‡`, `¡`, `¤`, `¦`, `¬`)
+        if matches!(
+            c,
+            'º' | '»' | '«' | '¿' | '¡' | '‡' | '†' | '¤' | '¦' | '¬' | '±' | 'µ' | '¶'
+        ) {
             score -= 5.5;
             continue;
         }
 
         // Normal ASCII filename characters
-        if c.is_ascii_alphanumeric() || matches!(c, '/' | '\\' | '.' | '_' | '-' | ' ' | '(' | ')' | '[' | ']') {
+        if c.is_ascii_alphanumeric()
+            || matches!(
+                c,
+                '/' | '\\' | '.' | '_' | '-' | ' ' | '(' | ')' | '[' | ']'
+            )
+        {
             score += 0.15;
         }
     }
@@ -125,7 +166,12 @@ pub fn score_text(text: &str) -> f64 {
         }
         let vn_count = token.chars().filter(|&c| is_vietnamese_letter(c)).count();
         let len = token.chars().count();
-        if vn_count >= 1 && vn_count <= 3 && len <= 7 && token.chars().all(|c| c.is_ascii_alphabetic() || is_vietnamese_letter(c)) {
+        if (1..=3).contains(&vn_count)
+            && len <= 7
+            && token
+                .chars()
+                .all(|c| c.is_ascii_alphabetic() || is_vietnamese_letter(c))
+        {
             score += 2.5;
         }
     }

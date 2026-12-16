@@ -379,7 +379,10 @@ fn fill_soft_radial_glow(
         // Smooth cosine bell falloff with ultra-fine alpha steps (eliminates visible rings)
         let weight = (1.0 - t).powf(1.8);
         let alpha = (peak_alpha / (LAYERS as f32)) * (0.45 + 2.4 * weight);
-        frame.fill(&Path::circle(center, rad), rgba(r, g, b, alpha.clamp(0.0, 0.06)));
+        frame.fill(
+            &Path::circle(center, rad),
+            rgba(r, g, b, alpha.clamp(0.0, 0.06)),
+        );
     }
 }
 
@@ -475,4 +478,3 @@ impl<M> canvas::Program<M> for ChromeIcon {
         vec![frame.into_geometry()]
     }
 }
-

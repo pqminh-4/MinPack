@@ -1,10 +1,13 @@
-//! Update manifest schema (`latest.json`), SemVer comparison, and Windows InstallMode detection.
+//! Update manifest schema v2 (`latest.json`), SemVer comparison, typed artifact selection,
+//! and Windows InstallMode detection.
 
 use crate::error::{UpdateError, UpdateResult};
+use chrono::{DateTime, Utc};
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
+pub const MANIFEST_SCHEMA_VERSION: u32 = 2;
 pub const DEFAULT_MANIFEST_URL: &str =
     "https://github.com/pqminh-4/MinPack/releases/latest/download/latest.json";
 pub const DEFAULT_SIGNATURE_URL: &str =
@@ -18,8 +21,10 @@ pub enum InstallMode {
     InstalledSetup,
     /// Portable folder containing `MinPack.exe` alongside `mpk.exe` or `minpack_shell_win.dll`
     PortableSuite,
-    /// Standalone single `MinPack.exe` binary
+    /// Standalone single `MinPack.exe` GUI binary
     PortableSingleExe,
+    /// Standalone single `mpk.exe` CLI binary
+    PortableSingleCli,
 }
 
 impl InstallMode {
@@ -27,7 +32,8 @@ impl InstallMode {
         match self {
             Self::InstalledSetup => "Bản cài đặt Windows (Setup 0-UAC)",
             Self::PortableSuite => "Bộ Portable đầy đủ (ZIP Suite)",
-            Self::PortableSingleExe => "Bản Portable 1 tệp (.exe)",
+            Self::PortableSingleExe => "Bản Portable GUI 1 tệp (.exe)",
+            Self::PortableSingleCli => "Bản CLI độc lập (mpk.exe)",
         }
     }
 
@@ -35,7 +41,8 @@ impl InstallMode {
         match self {
             Self::InstalledSetup => "Windows Installed (0-UAC Setup)",
             Self::PortableSuite => "Portable Suite (ZIP Bundle)",
-            Self::PortableSingleExe => "Portable Single EXE",
+            Self::PortableSingleExe => "Portable Single GUI EXE",
+            Self::PortableSingleCli => "Standalone CLI (mpk.exe)",
         }
     }
 }
@@ -50,20 +57,46 @@ pub struct ArtifactInfo {
     pub size_bytes: u64,
 }
 
+/// Strictly typed artifact selection so `launch_update_apply` can NEVER mismatch formats
+/// (e.g. overwriting `MinPack.exe` with a `.zip`).
+#[derive(Debug, Clone)]
+pub enum SelectedArtifact {
+    SetupExe(ArtifactInfo),
+    PortableZip(ArtifactInfo),
+    SingleGuiExe(ArtifactInfo),
+    SingleCliExe(ArtifactInfo),
+}
+
+impl SelectedArtifact {
+    pub fn info(&self) -> &ArtifactInfo {
+        match self {
+            Self::SetupExe(a)
+            | Self::PortableZip(a)
+            | Self::SingleGuiExe(a)
+            | Self::SingleCliExe(a) => a,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ManifestArtifacts {
     pub windows_x64_setup: Option<ArtifactInfo>,
     pub windows_x64_portable_zip: Option<ArtifactInfo>,
     pub windows_x64_portable_exe: Option<ArtifactInfo>,
+    pub windows_x64_cli_exe: Option<ArtifactInfo>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateManifest {
     pub schema_version: u32,
+    #[serde(default)]
+    pub key_id: String,
     pub version: String,
     pub published_at: String,
+    /// Mandatory RFC 3339 expiration timestamp (anti-freeze protection).
+    pub expires_at: String,
     #[serde(default)]
     pub min_supported_version: Option<String>,
     pub release_url: String,
@@ -79,21 +112,35 @@ pub struct UpdateOffer {
     pub current_version: String,
     pub manifest: UpdateManifest,
     pub install_mode: InstallMode,
+    pub selected: SelectedArtifact,
     pub artifact: ArtifactInfo,
     pub signature_verified: bool,
 }
 
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
 pub enum CheckOutcome {
     UpToDate { current_version: String },
     Skipped { version: String },
     UpdateAvailable(UpdateOffer),
 }
 
-/// Auto-detects whether the running executable is in Installed mode, Portable Suite mode, or Single-EXE mode.
+/// Auto-detects whether the running executable is in Installed, Portable Suite,
+/// Standalone GUI EXE, or Standalone CLI EXE mode.
 pub fn detect_install_mode(current_exe: &Path) -> InstallMode {
+    let exe_name = current_exe
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    let is_cli_binary =
+        exe_name.eq_ignore_ascii_case("mpk.exe") || exe_name.eq_ignore_ascii_case("mpk");
+
     let Some(dir) = current_exe.parent() else {
-        return InstallMode::PortableSingleExe;
+        return if is_cli_binary {
+            InstallMode::PortableSingleCli
+        } else {
+            InstallMode::PortableSingleExe
+        };
     };
 
     if dir.join(INSTALLED_MARKER_FILE).exists() {
@@ -102,67 +149,139 @@ pub fn detect_install_mode(current_exe: &Path) -> InstallMode {
 
     if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
         let installed_root = Path::new(&local_app_data).join("Programs").join("MinPack");
-        if dir
-            .to_string_lossy()
-            .eq_ignore_ascii_case(&installed_root.to_string_lossy())
-        {
+        if paths_match_normalized(dir, &installed_root) {
             return InstallMode::InstalledSetup;
         }
     }
 
-    if dir.join("mpk.exe").exists() || dir.join("minpack_shell_win.dll").exists() {
-        return InstallMode::PortableSuite;
+    if is_cli_binary {
+        // Standalone `mpk.exe` must NOT trigger PortableSuite just because `mpk.exe` exists!
+        if dir.join("MinPack.exe").exists() || dir.join("minpack_shell_win.dll").exists() {
+            InstallMode::PortableSuite
+        } else {
+            InstallMode::PortableSingleCli
+        }
+    } else if dir.join("mpk.exe").exists() || dir.join("minpack_shell_win.dll").exists() {
+        InstallMode::PortableSuite
+    } else {
+        InstallMode::PortableSingleExe
     }
-
-    InstallMode::PortableSingleExe
 }
 
-/// Selects the optimal release artifact for the detected installation mode (with graceful fallback).
-pub fn select_artifact(manifest: &UpdateManifest, mode: InstallMode) -> UpdateResult<ArtifactInfo> {
+fn paths_match_normalized(a: &Path, b: &Path) -> bool {
+    let norm = |p: &Path| -> String {
+        let s = p.to_string_lossy();
+        let stripped = s.strip_prefix(r"\\?\").unwrap_or(&s);
+        stripped
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_ascii_lowercase()
+    };
+    norm(a) == norm(b)
+}
+
+/// Strictly selects the exact compatible artifact for `mode` — zero cross-format fallbacks.
+pub fn select_artifact(
+    manifest: &UpdateManifest,
+    mode: InstallMode,
+) -> UpdateResult<SelectedArtifact> {
     let picked = match mode {
         InstallMode::InstalledSetup => manifest
             .artifacts
             .windows_x64_setup
-            .as_ref()
-            .or(manifest.artifacts.windows_x64_portable_zip.as_ref())
-            .or(manifest.artifacts.windows_x64_portable_exe.as_ref()),
+            .clone()
+            .map(SelectedArtifact::SetupExe),
         InstallMode::PortableSuite => manifest
             .artifacts
             .windows_x64_portable_zip
-            .as_ref()
-            .or(manifest.artifacts.windows_x64_portable_exe.as_ref()),
+            .clone()
+            .map(SelectedArtifact::PortableZip),
         InstallMode::PortableSingleExe => manifest
             .artifacts
             .windows_x64_portable_exe
-            .as_ref()
-            .or(manifest.artifacts.windows_x64_portable_zip.as_ref()),
+            .clone()
+            .map(SelectedArtifact::SingleGuiExe),
+        InstallMode::PortableSingleCli => manifest
+            .artifacts
+            .windows_x64_cli_exe
+            .clone()
+            .map(SelectedArtifact::SingleCliExe),
     };
 
-    picked
-        .cloned()
-        .ok_or_else(|| UpdateError::NoCompatibleArtifact(format!("{mode:?}")))
+    picked.ok_or_else(|| UpdateError::NoCompatibleArtifact(format!("{mode:?}")))
 }
 
 /// Strict SemVer comparison preventing downgrade attacks (`remote > current`).
 pub fn is_newer_version(current: &str, remote: &str) -> UpdateResult<bool> {
-    let cur = Version::parse(current.trim().trim_start_matches('v'))
-        .map_err(|e| UpdateError::InvalidManifest(format!("Invalid current SemVer '{current}': {e}")))?;
-    let rem = Version::parse(remote.trim().trim_start_matches('v'))
-        .map_err(|e| UpdateError::InvalidManifest(format!("Invalid remote SemVer '{remote}': {e}")))?;
+    let cur = parse_semver(current, "current")?;
+    let rem = parse_semver(remote, "remote")?;
     Ok(rem > cur)
 }
 
+pub fn semver_equal(a: &str, b: &str) -> bool {
+    match (parse_semver(a, "a"), parse_semver(b, "b")) {
+        (Ok(va), Ok(vb)) => va == vb,
+        _ => a
+            .trim()
+            .trim_start_matches(['v', 'V'])
+            .eq_ignore_ascii_case(b.trim().trim_start_matches(['v', 'V'])),
+    }
+}
+
+pub fn check_min_supported_version(current: &str, min_supported: Option<&str>) -> UpdateResult<()> {
+    let Some(min_str) = min_supported.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(());
+    };
+    let cur = parse_semver(current, "current")?;
+    let min_v = parse_semver(min_str, "minSupportedVersion")?;
+    if cur < min_v {
+        return Err(UpdateError::VersionUnsupported {
+            current: cur.to_string(),
+            minimum: min_v.to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn parse_semver(raw: &str, label: &str) -> UpdateResult<Version> {
+    let cleaned = raw.trim().trim_start_matches(['v', 'V']);
+    Version::parse(cleaned)
+        .map_err(|e| UpdateError::InvalidManifest(format!("Invalid {label} SemVer '{raw}': {e}")))
+}
+
 pub fn parse_manifest(bytes: &[u8]) -> UpdateResult<UpdateManifest> {
-    let manifest: UpdateManifest = serde_json::from_slice(bytes)
-        .map_err(|e| UpdateError::InvalidManifest(e.to_string()))?;
-    if manifest.schema_version != 1 {
+    parse_manifest_at(bytes, Utc::now())
+}
+
+pub fn parse_manifest_at(bytes: &[u8], now: DateTime<Utc>) -> UpdateResult<UpdateManifest> {
+    let manifest: UpdateManifest =
+        serde_json::from_slice(bytes).map_err(|e| UpdateError::InvalidManifest(e.to_string()))?;
+    if manifest.schema_version != MANIFEST_SCHEMA_VERSION {
         return Err(UpdateError::InvalidManifest(format!(
-            "Unsupported schemaVersion: {}",
-            manifest.schema_version
+            "Unsupported schemaVersion: {} (v{} required)",
+            manifest.schema_version, MANIFEST_SCHEMA_VERSION
         )));
     }
-    // Validate SemVer syntax upfront
-    let _ = Version::parse(manifest.version.trim().trim_start_matches('v'))
-        .map_err(|e| UpdateError::InvalidManifest(format!("Bad version '{}': {e}", manifest.version)))?;
+    let _ = parse_semver(&manifest.version, "manifest.version")?;
+    if let Some(ref min_v) = manifest.min_supported_version
+        && !min_v.trim().is_empty()
+    {
+        let _ = parse_semver(min_v, "minSupportedVersion")?;
+    }
+
+    // Validate published_at and mandatory expires_at (anti-freeze check)
+    let _ = DateTime::parse_from_rfc3339(manifest.published_at.trim()).map_err(|e| {
+        UpdateError::InvalidManifest(format!(
+            "Invalid publishedAt '{}': {e}",
+            manifest.published_at
+        ))
+    })?;
+    let expires = DateTime::parse_from_rfc3339(manifest.expires_at.trim()).map_err(|e| {
+        UpdateError::InvalidManifest(format!("Invalid expiresAt '{}': {e}", manifest.expires_at))
+    })?;
+    if expires.with_timezone(&Utc) < now {
+        return Err(UpdateError::ManifestExpired(manifest.expires_at.clone()));
+    }
+
     Ok(manifest)
 }

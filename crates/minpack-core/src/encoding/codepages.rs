@@ -213,21 +213,29 @@ pub fn try_reverse_double_utf8(input: &str) -> Option<(String, &'static str)> {
     }
 
     // Try CP1252 reversal first (most common on Windows/Web/Zalo/Drive)
-    if let Some(bytes) = input.chars().map(char_to_cp1252_byte).collect::<Option<Vec<u8>>>() {
-        if let Ok(decoded) = String::from_utf8(bytes) {
-            if decoded != input && crate::encoding::vietnamese::score_text(&decoded) > crate::encoding::vietnamese::score_text(input) + 1.5 {
-                return Some((decoded, "UTF-8 (Double-Encoded CP1252 Fixed)"));
-            }
-        }
+    if let Some(bytes) = input
+        .chars()
+        .map(char_to_cp1252_byte)
+        .collect::<Option<Vec<u8>>>()
+        && let Ok(decoded) = String::from_utf8(bytes)
+        && decoded != input
+        && crate::encoding::vietnamese::score_text(&decoded)
+            > crate::encoding::vietnamese::score_text(input) + 1.5
+    {
+        return Some((decoded, "UTF-8 (Double-Encoded CP1252 Fixed)"));
     }
 
     // Try CP437 reversal (classic 7-Zip/DOS OEM re-encoded as UTF-8, e.g. `Hß╗ìc tß║¡p`)
-    if let Some(bytes) = input.chars().map(char_to_cp437_byte).collect::<Option<Vec<u8>>>() {
-        if let Ok(decoded) = String::from_utf8(bytes) {
-            if decoded != input && crate::encoding::vietnamese::score_text(&decoded) > crate::encoding::vietnamese::score_text(input) + 1.5 {
-                return Some((decoded, "UTF-8 (Double-Encoded CP437 Fixed)"));
-            }
-        }
+    if let Some(bytes) = input
+        .chars()
+        .map(char_to_cp437_byte)
+        .collect::<Option<Vec<u8>>>()
+        && let Ok(decoded) = String::from_utf8(bytes)
+        && decoded != input
+        && crate::encoding::vietnamese::score_text(&decoded)
+            > crate::encoding::vietnamese::score_text(input) + 1.5
+    {
+        return Some((decoded, "UTF-8 (Double-Encoded CP437 Fixed)"));
     }
 
     None

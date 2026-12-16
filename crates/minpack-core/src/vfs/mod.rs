@@ -133,13 +133,18 @@ impl VfsTree {
                           children_by_parent: &mut HashMap<String, Vec<u32>>,
                           total_dirs: &mut u64| {
             let trimmed = dir_path.trim_matches('/');
-            if trimmed.is_empty() || path_to_node.contains_key(trimmed) {
+            if trimmed.is_empty() {
+                return;
+            }
+            if let Some(&existing) = path_to_node.get(trimmed)
+                && nodes[existing as usize].is_dir
+            {
                 return;
             }
             // Build missing ancestor chain iteratively
             let mut acc = String::new();
             for part in trimmed.split('/') {
-                if part.is_empty() {
+                if part.is_empty() || part == "." {
                     continue;
                 }
                 let parent = acc.clone();
@@ -147,39 +152,51 @@ impl VfsTree {
                     acc.push('/');
                 }
                 acc.push_str(part);
-                if !path_to_node.contains_key(&acc) {
-                    let nid = nodes.len() as u32;
-                    let is_junk = is_os_junk_entry(&acc);
-                    nodes.push(VfsItem {
-                        node_id: nid,
-                        entry_id: None,
-                        name: part.to_string(),
-                        path: acc.clone(),
-                        parent_path: parent.clone(),
-                        is_dir: true,
-                        size: 0,
-                        compressed_size: 0,
-                        modified_ts: None,
-                        crc32: None,
-                        encrypted: false,
-                        method: String::new(),
-                        extension: String::new(),
-                        child_count: 0,
-                        is_junk,
-                    });
-                    path_to_node.insert(acc.clone(), nid);
-                    children_by_parent.entry(parent).or_default().push(nid);
-                    *total_dirs += 1;
+                if let Some(&existing) = path_to_node.get(&acc) {
+                    if !nodes[existing as usize].is_dir {
+                        // Promote colliding file path entry to directory container safely
+                        nodes[existing as usize].is_dir = true;
+                        nodes[existing as usize].extension.clear();
+                        *total_dirs += 1;
+                    }
+                    continue;
                 }
+                let nid = nodes.len() as u32;
+                let is_junk = is_os_junk_entry(&acc);
+                nodes.push(VfsItem {
+                    node_id: nid,
+                    entry_id: None,
+                    name: part.to_string(),
+                    path: acc.clone(),
+                    parent_path: parent.clone(),
+                    is_dir: true,
+                    size: 0,
+                    compressed_size: 0,
+                    modified_ts: None,
+                    crc32: None,
+                    encrypted: false,
+                    method: String::new(),
+                    extension: String::new(),
+                    child_count: 0,
+                    is_junk,
+                });
+                path_to_node.insert(acc.clone(), nid);
+                children_by_parent.entry(parent).or_default().push(nid);
+                *total_dirs += 1;
             }
         };
 
         for (raw, decoded) in raw_entries.iter().zip(decoded_paths.iter()) {
-            let norm = decoded.replace('\\', "/");
-            let trimmed = norm.trim_matches('/');
-            if trimmed.is_empty() {
+            // Normalize slashes, collapse consecutive `//` and strip leading/embedded `.` segments
+            let norm_segments: Vec<&str> = decoded
+                .split(['/', '\\'])
+                .filter(|s| !s.is_empty() && *s != ".")
+                .collect();
+            if norm_segments.is_empty() {
                 continue;
             }
+            let normalized = norm_segments.join("/");
+            let trimmed = normalized.as_str();
             let is_junk = is_os_junk_entry(trimmed);
             if is_junk {
                 junk_entries += 1;
@@ -207,8 +224,11 @@ impl VfsTree {
                 if let Some(&existing_id) = path_to_node.get(trimmed) {
                     let node = &mut nodes[existing_id as usize];
                     node.entry_id = Some(raw.id);
+                    node.is_dir = true;
                     node.modified_ts = raw.modified_ts;
+                    node.crc32 = raw.crc32;
                     node.encrypted = raw.encrypted;
+                    node.method = raw.compression_method.clone();
                 } else {
                     let nid = nodes.len() as u32;
                     nodes.push(VfsItem {
@@ -233,6 +253,52 @@ impl VfsTree {
                     total_dirs += 1;
                 }
             } else {
+                // Handle duplicate file path cleanly: update existing node & adjust rollups
+                if let Some(&existing_id) = path_to_node.get(trimmed) {
+                    let prev_is_dir = nodes[existing_id as usize].is_dir;
+                    if !prev_is_dir {
+                        let old_size = nodes[existing_id as usize].size;
+                        let old_comp = nodes[existing_id as usize].compressed_size;
+                        let node = &mut nodes[existing_id as usize];
+                        node.entry_id = Some(raw.id);
+                        node.size = raw.uncompressed_size;
+                        node.compressed_size = raw.compressed_size;
+                        node.modified_ts = raw.modified_ts;
+                        node.crc32 = raw.crc32;
+                        node.encrypted = raw.encrypted;
+                        node.method = raw.compression_method.clone();
+
+                        total_uncompressed = total_uncompressed
+                            .saturating_sub(old_size)
+                            .saturating_add(raw.uncompressed_size);
+                        total_compressed = total_compressed
+                            .saturating_sub(old_comp)
+                            .saturating_add(raw.compressed_size);
+
+                        let mut cur_parent = parent_path.as_str();
+                        while !cur_parent.is_empty() {
+                            if let Some(&pid) = path_to_node.get(cur_parent) {
+                                let pnode = &mut nodes[pid as usize];
+                                if pnode.is_dir {
+                                    pnode.size = pnode
+                                        .size
+                                        .saturating_sub(old_size)
+                                        .saturating_add(raw.uncompressed_size);
+                                    pnode.compressed_size = pnode
+                                        .compressed_size
+                                        .saturating_sub(old_comp)
+                                        .saturating_add(raw.compressed_size);
+                                    if raw.encrypted {
+                                        pnode.encrypted = true;
+                                    }
+                                }
+                            }
+                            cur_parent = cur_parent.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
+                        }
+                        continue;
+                    }
+                }
+
                 let ext = name
                     .rsplit_once('.')
                     .map(|(_, e)| e.to_ascii_lowercase())
@@ -256,23 +322,28 @@ impl VfsTree {
                     is_junk,
                 });
                 path_to_node.insert(trimmed.to_string(), nid);
-                children_by_parent.entry(parent_path.clone()).or_default().push(nid);
+                children_by_parent
+                    .entry(parent_path.clone())
+                    .or_default()
+                    .push(nid);
 
                 total_files += 1;
                 total_uncompressed = total_uncompressed.saturating_add(raw.uncompressed_size);
                 total_compressed = total_compressed.saturating_add(raw.compressed_size);
 
-                // Roll up size & file count into ancestor directories
+                // Roll up size & file count into ancestor directories only
                 let mut cur_parent = parent_path.as_str();
                 while !cur_parent.is_empty() {
                     if let Some(&pid) = path_to_node.get(cur_parent) {
                         let pnode = &mut nodes[pid as usize];
-                        pnode.size = pnode.size.saturating_add(raw.uncompressed_size);
-                        pnode.compressed_size =
-                            pnode.compressed_size.saturating_add(raw.compressed_size);
-                        pnode.child_count = pnode.child_count.saturating_add(1);
-                        if raw.encrypted {
-                            pnode.encrypted = true;
+                        if pnode.is_dir {
+                            pnode.size = pnode.size.saturating_add(raw.uncompressed_size);
+                            pnode.compressed_size =
+                                pnode.compressed_size.saturating_add(raw.compressed_size);
+                            pnode.child_count = pnode.child_count.saturating_add(1);
+                            if raw.encrypted {
+                                pnode.encrypted = true;
+                            }
                         }
                     }
                     cur_parent = cur_parent.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
@@ -302,6 +373,17 @@ impl VfsTree {
         }
     }
 
+    /// Returns the total visible file count respecting `hide_junk`.
+    pub fn visible_file_count(&self, hide_junk: bool) -> u64 {
+        if !hide_junk {
+            return self.summary.total_files;
+        }
+        self.nodes
+            .iter()
+            .filter(|n| !n.is_dir && !n.is_junk)
+            .count() as u64
+    }
+
     pub fn list_dir(&self, dir_path: &str, hide_junk: bool) -> Vec<VfsItem> {
         let key = dir_path.trim_matches('/');
         let mut items: Vec<VfsItem> = self
@@ -315,11 +397,11 @@ impl VfsTree {
             })
             .unwrap_or_default();
 
-        // Directories first, then natural case-insensitive sort
+        // Directories first, then true natural case-insensitive sort without per-cmp allocations
         items.sort_by(|a, b| {
             b.is_dir
                 .cmp(&a.is_dir)
-                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+                .then_with(|| natural_cmp_ci(&a.name, &b.name))
         });
         items
     }
@@ -338,7 +420,15 @@ impl VfsTree {
 
         for token in q.split_whitespace() {
             if let Some(ext) = token.strip_prefix("*.") {
-                ext_filter = Some(ext.to_string());
+                if !ext.is_empty() {
+                    ext_filter = Some(ext.to_string());
+                }
+            } else if let Some(ext) = token.strip_prefix('.') {
+                if !ext.is_empty() && ext.chars().all(|c| c.is_ascii_alphanumeric()) {
+                    ext_filter = Some(ext.to_string());
+                } else {
+                    text_terms.push(token.to_string());
+                }
             } else if let Some(sz) = token.strip_prefix('>') {
                 min_size = parse_human_size(sz);
             } else {
@@ -346,20 +436,20 @@ impl VfsTree {
             }
         }
 
-        let mut matches: Vec<VfsItem> = self
+        let mut matches: Vec<&VfsItem> = self
             .nodes
             .iter()
             .filter(|n| !hide_junk || !n.is_junk)
             .filter(|n| {
-                if let Some(ref ext) = ext_filter {
-                    if n.is_dir || &n.extension != ext {
-                        return false;
-                    }
+                if let Some(ref ext) = ext_filter
+                    && (n.is_dir || &n.extension != ext)
+                {
+                    return false;
                 }
-                if let Some(ms) = min_size {
-                    if n.size < ms {
-                        return false;
-                    }
+                if let Some(ms) = min_size
+                    && n.size < ms
+                {
+                    return false;
                 }
                 if text_terms.is_empty() {
                     return true;
@@ -367,16 +457,16 @@ impl VfsTree {
                 let hay = n.path.to_lowercase();
                 text_terms.iter().all(|t| hay.contains(t))
             })
-            .take(limit)
-            .cloned()
             .collect();
 
+        // Sort BEFORE applying limit so results are deterministic and complete
         matches.sort_by(|a, b| {
             b.is_dir
                 .cmp(&a.is_dir)
-                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+                .then_with(|| natural_cmp_ci(&a.name, &b.name))
         });
-        matches
+        matches.truncate(limit);
+        matches.into_iter().cloned().collect()
     }
 
     /// Returns a nested directory tree for the left sidebar (capped at reasonable depth).
@@ -404,7 +494,7 @@ impl VfsTree {
             })
             .unwrap_or_default();
 
-        dirs.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        dirs.sort_by(|a, b| natural_cmp_ci(&a.name, &b.name));
         dirs.into_iter()
             .map(|d| FolderTreeNode {
                 path: d.path.clone(),
@@ -416,9 +506,12 @@ impl VfsTree {
             .collect()
     }
 
-    /// Collects all entry_ids recursively underneath a directory (or the single file itself).
+    /// Collects all entry_ids recursively underneath a directory (or the single file itself)
+    /// using O(subtree) adjacency traversal instead of O(N) full-tree scans.
     pub fn collect_entry_ids_for_paths(&self, selected_paths: &[String]) -> Vec<u32> {
         let mut ids = Vec::new();
+        let mut stack: Vec<String> = Vec::new();
+
         for raw_p in selected_paths {
             let key = raw_p.trim_matches('/');
             if let Some(&nid) = self.path_to_node.get(key) {
@@ -427,17 +520,25 @@ impl VfsTree {
                     ids.push(eid);
                 }
                 if node.is_dir {
-                    let prefix = format!("{key}/");
-                    for other in &self.nodes {
-                        if other.path.starts_with(&prefix) {
-                            if let Some(eid) = other.entry_id {
-                                ids.push(eid);
-                            }
-                        }
+                    stack.push(node.path.clone());
+                }
+            }
+        }
+
+        while let Some(dir_key) = stack.pop() {
+            if let Some(children) = self.children_by_parent.get(&dir_key) {
+                for &cid in children {
+                    let child = &self.nodes[cid as usize];
+                    if let Some(eid) = child.entry_id {
+                        ids.push(eid);
+                    }
+                    if child.is_dir {
+                        stack.push(child.path.clone());
                     }
                 }
             }
         }
+
         ids.sort_unstable();
         ids.dedup();
         ids
@@ -499,15 +600,20 @@ impl VfsTree {
                 },
             })
             .collect();
-        stats.sort_by(|a, b| b.uncompressed_bytes.cmp(&a.uncompressed_bytes));
+        stats.sort_by_key(|a| std::cmp::Reverse(a.uncompressed_bytes));
         stats
     }
 
     /// Computes top proportional tiles for the interactive Space Treemap at `dir_path`.
-    pub fn treemap_nodes(&self, dir_path: &str, hide_junk: bool, max_tiles: usize) -> Vec<TreemapNode> {
+    pub fn treemap_nodes(
+        &self,
+        dir_path: &str,
+        hide_junk: bool,
+        max_tiles: usize,
+    ) -> Vec<TreemapNode> {
         let mut items = self.list_dir(dir_path, hide_junk);
         items.retain(|i| i.size > 0 || i.is_dir);
-        items.sort_by(|a, b| b.size.cmp(&a.size));
+        items.sort_by_key(|a| std::cmp::Reverse(a.size));
 
         let total: u64 = items.iter().map(|i| i.size).sum();
         let mut nodes = Vec::new();
@@ -553,21 +659,31 @@ impl VfsTree {
     }
 
     fn dominant_dir_category(&self, dir_path: &str, hide_junk: bool) -> FileCategory {
-        let prefix = format!("{dir_path}/");
         let mut sums = [0u64; 6];
-        for n in &self.nodes {
-            if n.is_dir || (hide_junk && n.is_junk) || !n.path.starts_with(&prefix) {
-                continue;
+        let mut stack = vec![dir_path.trim_matches('/').to_string()];
+
+        while let Some(cur) = stack.pop() {
+            if let Some(children) = self.children_by_parent.get(&cur) {
+                for &cid in children {
+                    let n = &self.nodes[cid as usize];
+                    if hide_junk && n.is_junk {
+                        continue;
+                    }
+                    if n.is_dir {
+                        stack.push(n.path.clone());
+                    } else {
+                        let idx = match FileCategory::classify(&n.extension, n.encrypted) {
+                            FileCategory::ArchivesAndIso => 0,
+                            FileCategory::Vault => 1,
+                            FileCategory::DocumentsAndPdf => 2,
+                            FileCategory::ImagesAndVector => 3,
+                            FileCategory::SourceCode => 4,
+                            FileCategory::Other => 5,
+                        };
+                        sums[idx] = sums[idx].saturating_add(n.size.max(1));
+                    }
+                }
             }
-            let idx = match FileCategory::classify(&n.extension, n.encrypted) {
-                FileCategory::ArchivesAndIso => 0,
-                FileCategory::Vault => 1,
-                FileCategory::DocumentsAndPdf => 2,
-                FileCategory::ImagesAndVector => 3,
-                FileCategory::SourceCode => 4,
-                FileCategory::Other => 5,
-            };
-            sums[idx] = sums[idx].saturating_add(n.size.max(1));
         }
         let best = sums
             .iter()
@@ -586,13 +702,14 @@ impl VfsTree {
     }
 
     /// Filters all files across the archive by semantic `FileCategory` (for Smart Filter pills).
+    /// Sorts by descending uncompressed size BEFORE applying `limit`.
     pub fn filter_by_category(
         &self,
         cat: Option<FileCategory>,
         hide_junk: bool,
         limit: usize,
     ) -> Vec<VfsItem> {
-        let mut matches: Vec<VfsItem> = self
+        let mut matches: Vec<&VfsItem> = self
             .nodes
             .iter()
             .filter(|n| !n.is_dir && (!hide_junk || !n.is_junk))
@@ -600,11 +717,60 @@ impl VfsTree {
                 None => true,
                 Some(c) => FileCategory::classify(&n.extension, n.encrypted) == c,
             })
-            .take(limit)
-            .cloned()
             .collect();
-        matches.sort_by(|a, b| b.size.cmp(&a.size));
-        matches
+        matches.sort_by_key(|a| std::cmp::Reverse(a.size));
+        matches.truncate(limit);
+        matches.into_iter().cloned().collect()
+    }
+}
+
+/// Natural case-insensitive comparison (`file2.txt` < `file10.txt`) without heap allocations.
+pub fn natural_cmp_ci(a: &str, b: &str) -> std::cmp::Ordering {
+    let mut ai = a.chars().peekable();
+    let mut bi = b.chars().peekable();
+
+    loop {
+        match (ai.peek().copied(), bi.peek().copied()) {
+            (None, None) => return std::cmp::Ordering::Equal,
+            (None, Some(_)) => return std::cmp::Ordering::Less,
+            (Some(_), None) => return std::cmp::Ordering::Greater,
+            (Some(ac), Some(bc)) if ac.is_ascii_digit() && bc.is_ascii_digit() => {
+                let mut a_num: u128 = 0;
+                let mut a_len: usize = 0;
+                while let Some(&d) = ai.peek() {
+                    if let Some(v) = d.to_digit(10) {
+                        a_num = a_num.saturating_mul(10).saturating_add(v as u128);
+                        a_len += 1;
+                        ai.next();
+                    } else {
+                        break;
+                    }
+                }
+                let mut b_num: u128 = 0;
+                let mut b_len: usize = 0;
+                while let Some(&d) = bi.peek() {
+                    if let Some(v) = d.to_digit(10) {
+                        b_num = b_num.saturating_mul(10).saturating_add(v as u128);
+                        b_len += 1;
+                        bi.next();
+                    } else {
+                        break;
+                    }
+                }
+                match a_num.cmp(&b_num).then_with(|| a_len.cmp(&b_len)) {
+                    std::cmp::Ordering::Equal => continue,
+                    non_eq => return non_eq,
+                }
+            }
+            (Some(_), Some(_)) => {
+                let ac = ai.next().unwrap();
+                let bc = bi.next().unwrap();
+                let ord = ac.to_lowercase().cmp(bc.to_lowercase());
+                if ord != std::cmp::Ordering::Equal {
+                    return ord;
+                }
+            }
+        }
     }
 }
 
@@ -621,5 +787,9 @@ fn parse_human_size(s: &str) -> Option<u64> {
     } else {
         (s, 1)
     };
-    num.parse::<f64>().ok().map(|f| (f * mult as f64) as u64)
+    let f = num.parse::<f64>().ok()?;
+    if !f.is_finite() || f < 0.0 {
+        return None;
+    }
+    Some((f * mult as f64).min(u64::MAX as f64) as u64)
 }

@@ -1,24 +1,19 @@
-//! Design system & 4 Native Iced 0.14 Theme Presets:
-//! 1. CosmicAurora   (Demo 01 — Default: System76 COSMIC × Iced Dark Frosted)
-//! 2. ObsidianPrism  (Demo 02 — Raycast × Linear × WGSL Refraction)
-//! 3. SwissPorcelain (Demo 03 — Braun × Apple Sequoia Crisp Light)
-//! 4. HyperionVault  (Demo 04 — Dual-Pane Commander × Argon2id Gold)
+//! Design system & 4 Native Iced 0.14 Theme Presets with true Windows 11 Mica translucency:
+//! 1. CosmicAurora   (COSMIC × Iced Dark Frosted)
+//! 2. ObsidianPrism  (Obsidian × Live WGSL Refraction)
+//! 3. SwissPorcelain (Braun × Crisp Light Editorial)
+//! 4. HyperionVault  (Dual-Pane Commander × Argon2id Gold)
 
 use iced::widget::{button, container, scrollable, text_editor, text_input};
 use iced::{Background, Border, Color, Shadow, Theme, Vector};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ThemePreset {
+    #[default]
     CosmicAurora,
     ObsidianPrism,
     SwissPorcelain,
     HyperionVault,
-}
-
-impl Default for ThemePreset {
-    fn default() -> Self {
-        Self::CosmicAurora
-    }
 }
 
 impl ThemePreset {
@@ -47,6 +42,24 @@ impl ThemePreset {
         }
     }
 
+    pub fn to_key(self) -> &'static str {
+        match self {
+            Self::CosmicAurora => "CosmicAurora",
+            Self::ObsidianPrism => "ObsidianPrism",
+            Self::SwissPorcelain => "SwissPorcelain",
+            Self::HyperionVault => "HyperionVault",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Self {
+        match key {
+            "ObsidianPrism" => Self::ObsidianPrism,
+            "SwissPorcelain" => Self::SwissPorcelain,
+            "HyperionVault" => Self::HyperionVault,
+            _ => Self::CosmicAurora,
+        }
+    }
+
     pub fn default_layout(self) -> LayoutMode {
         match self {
             Self::CosmicAurora => LayoutMode::MillerColumns,
@@ -69,7 +82,13 @@ impl ThemePreset {
     }
 
     pub fn palette(self) -> Palette {
-        match self {
+        self.palette_with_backdrop(false)
+    }
+
+    /// When `translucent` is true (Windows 11 Mica / Win10 Acrylic confirmed active),
+    /// window background layers use refined alpha so desktop Mica shows through cleanly.
+    pub fn palette_with_backdrop(self, translucent: bool) -> Palette {
+        let mut p = match self {
             Self::CosmicAurora => Palette {
                 window_bg: hex(0x0B0F18),
                 topbar_bg: hex(0x101623),
@@ -106,11 +125,11 @@ impl ThemePreset {
                 topbar_bg: hex(0x0D1019),
                 subbar_bg: hex(0x0B0D15),
                 sidebar_bg: hex(0x090B11),
-                surface: hex(0x0E111B),
+                surface: rgba(14, 17, 27, 0.84),
                 surface_elevated: hex(0x151A29),
-                card_bg: hex(0x121623),
-                input_bg: hex(0x090B12),
-                border: rgba(255, 255, 255, 0.10),
+                card_bg: rgba(18, 22, 35, 0.84),
+                input_bg: rgba(9, 11, 18, 0.86),
+                border: rgba(255, 255, 255, 0.11),
                 border_subtle: rgba(255, 255, 255, 0.06),
                 text_primary: hex(0xEEF2FA),
                 text_secondary: hex(0xB8C3D9),
@@ -194,7 +213,18 @@ impl ThemePreset {
                 statusbar_bg: hex(0x07090F),
                 is_dark: true,
             },
+        };
+
+        if translucent {
+            let win_a = if p.is_dark { 0.76 } else { 0.80 };
+            let bar_a = if p.is_dark { 0.82 } else { 0.88 };
+            p.window_bg = with_alpha(p.window_bg, win_a);
+            p.topbar_bg = with_alpha(p.topbar_bg, bar_a);
+            p.subbar_bg = with_alpha(p.subbar_bg, win_a);
+            p.sidebar_bg = with_alpha(p.sidebar_bg, win_a);
+            p.statusbar_bg = with_alpha(p.statusbar_bg, bar_a);
         }
+        p
     }
 
     pub fn iced_theme(self) -> Theme {
@@ -213,17 +243,32 @@ impl ThemePreset {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum LayoutMode {
+    #[default]
     MillerColumns,
     TreemapList,
     SwissEditorial,
     DualPane,
 }
 
-impl Default for LayoutMode {
-    fn default() -> Self {
-        Self::MillerColumns
+impl LayoutMode {
+    pub fn to_key(self) -> &'static str {
+        match self {
+            Self::MillerColumns => "MillerColumns",
+            Self::TreemapList => "TreemapList",
+            Self::SwissEditorial => "SwissEditorial",
+            Self::DualPane => "DualPane",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Self {
+        match key {
+            "TreemapList" => Self::TreemapList,
+            "SwissEditorial" => Self::SwissEditorial,
+            "DualPane" => Self::DualPane,
+            _ => Self::MillerColumns,
+        }
     }
 }
 
@@ -276,10 +321,6 @@ pub fn with_alpha(c: Color, a: f32) -> Color {
     Color { a, ..c }
 }
 
-// ============================================================================
-// Reusable High-Craft Iced 0.14 Container & Button Style Factories
-// ============================================================================
-
 pub fn bar_style(bg: Color, border_color: Color) -> impl Fn(&Theme) -> container::Style {
     move |_| container::Style {
         background: Some(Background::Color(bg)),
@@ -292,7 +333,11 @@ pub fn bar_style(bg: Color, border_color: Color) -> impl Fn(&Theme) -> container
     }
 }
 
-pub fn surface_style(bg: Color, border_color: Color, radius: f32) -> impl Fn(&Theme) -> container::Style {
+pub fn surface_style(
+    bg: Color,
+    border_color: Color,
+    radius: f32,
+) -> impl Fn(&Theme) -> container::Style {
     move |_| container::Style {
         background: Some(Background::Color(bg)),
         border: Border {
@@ -347,6 +392,7 @@ pub fn primary_button(p: Palette, radius: f32) -> impl Fn(&Theme, button::Status
         let bg = match status {
             button::Status::Hovered => with_alpha(p.accent, 0.90),
             button::Status::Pressed => with_alpha(p.accent, 0.78),
+            button::Status::Disabled => with_alpha(p.accent, 0.38),
             _ => p.accent,
         };
         button::Style {
@@ -367,16 +413,40 @@ pub fn primary_button(p: Palette, radius: f32) -> impl Fn(&Theme, button::Status
     }
 }
 
+pub fn danger_button(p: Palette, radius: f32) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| {
+        let bg = match status {
+            button::Status::Hovered => with_alpha(p.danger, 0.28),
+            button::Status::Pressed => with_alpha(p.danger, 0.38),
+            _ => p.danger_soft,
+        };
+        button::Style {
+            background: Some(Background::Color(bg)),
+            text_color: p.danger,
+            border: Border {
+                color: with_alpha(p.danger, 0.45),
+                width: 1.0,
+                radius: radius.into(),
+            },
+            ..Default::default()
+        }
+    }
+}
+
 pub fn ghost_button(p: Palette, radius: f32) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_, status| {
         let bg = match status {
             button::Status::Hovered => p.surface_elevated,
             button::Status::Pressed => p.accent_soft,
+            button::Status::Disabled => with_alpha(p.card_bg, 0.45),
             _ => p.card_bg,
         };
         button::Style {
             background: Some(Background::Color(bg)),
-            text_color: p.text_primary,
+            text_color: match status {
+                button::Status::Disabled => p.text_muted,
+                _ => p.text_primary,
+            },
             border: Border {
                 color: match status {
                     button::Status::Hovered => p.accent_border,
@@ -436,7 +506,11 @@ pub fn row_button(
             (
                 p.accent_soft,
                 p.accent_border,
-                if p.is_dark { Color::WHITE } else { p.text_primary },
+                if p.is_dark {
+                    Color::WHITE
+                } else {
+                    p.text_primary
+                },
             )
         } else if parent_active {
             (p.row_hover, p.border_subtle, p.text_primary)
@@ -461,7 +535,10 @@ pub fn row_button(
     }
 }
 
-pub fn search_input_style(p: Palette, radius: f32) -> impl Fn(&Theme, text_input::Status) -> text_input::Style {
+pub fn search_input_style(
+    p: Palette,
+    radius: f32,
+) -> impl Fn(&Theme, text_input::Status) -> text_input::Style {
     move |_, status| text_input::Style {
         background: Background::Color(p.input_bg),
         border: Border {
@@ -532,4 +609,13 @@ pub fn format_ratio(raw: u64, packed: u64) -> String {
     }
     let pct = ((1.0 - (packed as f64 / raw as f64)) * 100.0).round() as i32;
     format!("−{pct}%")
+}
+
+pub fn format_short_time(ts: Option<i64>) -> String {
+    let Some(secs) = ts else {
+        return "—".to_string();
+    };
+    chrono::DateTime::<chrono::Utc>::from_timestamp(secs, 0)
+        .map(|dt| dt.format("%Y-%m-%d %H:%M").to_string())
+        .unwrap_or_else(|| "—".to_string())
 }
