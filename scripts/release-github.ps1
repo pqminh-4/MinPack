@@ -15,6 +15,8 @@ param(
     [string]$Version,
     [string]$NotesVi = "- Cải tiến hiệu năng lõi nén đa nhân Rust, bảo mật kho .mpk v2 và nâng cấp hệ thống Tự động Cập nhật Ed25519 v2.",
     [string]$NotesEn = "- Multi-core Rust engine improvements, hardened .mpk v2 vaults, and Ed25519 v2 signed auto-updates.",
+    [string]$NotesViFile = "",
+    [string]$NotesEnFile = "",
     [string]$Repo = "pqminh-4/MinPack",
     [string]$KeyPath = (Join-Path $env:USERPROFILE ".minpack-signing\release.key"),
     [string]$KeyId = "main-2026",
@@ -27,6 +29,12 @@ param(
 
 $ErrorActionPreference = "Stop"
 $Root = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+if ($NotesViFile) {
+    $NotesVi = [System.IO.File]::ReadAllText((Resolve-Path $NotesViFile).Path, [System.Text.Encoding]::UTF8).Trim()
+}
+if ($NotesEnFile) {
+    $NotesEn = [System.IO.File]::ReadAllText((Resolve-Path $NotesEnFile).Path, [System.Text.Encoding]::UTF8).Trim()
+}
 
 function Invoke-Checked {
     param(
@@ -72,27 +80,31 @@ try {
     if (-not $wsRegex.IsMatch($cargoToml)) {
         throw "Could not locate [workspace.package] version in Cargo.toml"
     }
-    $cargoToml = $wsRegex.Replace($cargoToml, "`${1}$Version`${2}", 1)
-    [System.IO.File]::WriteAllText($cargoTomlPath, $cargoToml, (New-Object System.Text.UTF8Encoding($false)))
+    $newCargoToml = $wsRegex.Replace($cargoToml, "`${1}$Version`${2}", 1)
+    if ($newCargoToml -ne $cargoToml) {
+        [System.IO.File]::WriteAllText($cargoTomlPath, $newCargoToml, (New-Object System.Text.UTF8Encoding($false)))
+    }
 
-    # Safely update Identity/@Version via XML DOM (never raw regex!)
+    # Safely update Identity/@Version via XML DOM only when changed (never raw regex!)
     $manifestXmlPath = Join-Path $Root "crates\minpack-shell-win\sparse\AppxManifest.xml"
     [xml]$appxXml = Get-Content -LiteralPath $manifestXmlPath -Raw -Encoding UTF8
-    $appxXml.Package.Identity.Version = "$Version.0"
-    $xmlSettings = New-Object System.Xml.XmlWriterSettings
-    $xmlSettings.Encoding = New-Object System.Text.UTF8Encoding($false)
-    $xmlSettings.Indent = $true
-    $xmlSettings.IndentChars = "  "
-    $xmlWriter = [System.Xml.XmlWriter]::Create($manifestXmlPath, $xmlSettings)
-    try {
-        $appxXml.Save($xmlWriter)
-    } finally {
-        $xmlWriter.Dispose()
-    }
-    # Re-parse to confirm XML integrity
-    [xml]$verifyXml = Get-Content -LiteralPath $manifestXmlPath -Raw -Encoding UTF8
-    if ($verifyXml.Package.Identity.Version -ne "$Version.0") {
-        throw "AppxManifest.xml Identity Version verification failed."
+    if ($appxXml.Package.Identity.Version -ne "$Version.0") {
+        $appxXml.Package.Identity.Version = "$Version.0"
+        $xmlSettings = New-Object System.Xml.XmlWriterSettings
+        $xmlSettings.Encoding = New-Object System.Text.UTF8Encoding($false)
+        $xmlSettings.Indent = $true
+        $xmlSettings.IndentChars = "  "
+        $xmlWriter = [System.Xml.XmlWriter]::Create($manifestXmlPath, $xmlSettings)
+        try {
+            $appxXml.Save($xmlWriter)
+        } finally {
+            $xmlWriter.Dispose()
+        }
+        # Re-parse to confirm XML integrity
+        [xml]$verifyXml = Get-Content -LiteralPath $manifestXmlPath -Raw -Encoding UTF8
+        if ($verifyXml.Package.Identity.Version -ne "$Version.0") {
+            throw "AppxManifest.xml Identity Version verification failed."
+        }
     }
 
     # Sync Cargo.lock workspace crate versions before --locked release build
@@ -221,6 +233,8 @@ try {
     )
     [System.IO.File]::WriteAllText($sumsPath, ($sumsLines -join "`n") + "`n", [System.Text.Encoding]::ASCII)
 
+    $bt = [char]96
+    $fence = "$bt$bt$bt"
     $notesPath = Join-Path $stageRoot "RELEASE_NOTES.md"
     $releaseMd = @"
 ## MinPack $tag — Native Rust Iced 0.14 (DirectX 12)
@@ -234,15 +248,15 @@ $NotesEn
 ---
 
 ### Tệp đính kèm (Windows 10/11 64-bit)
-- **`$setupName`** *(Khuyên dùng — 0 UAC, 1 tệp thuần Rust)*: Bộ cài đặt & gỡ cài đặt an toàn có manifest bảo vệ tệp người dùng, Restart Manager, khôi phục khi lỗi, File Associations, và menu chuột phải phân tầng.
-- **`$zipName`**: Bộ Portable đầy đủ (`MinPack.exe`, `mpk.exe`, `minpack_shell_win.dll`, `AppxManifest.xml`, `register-win11-shell.ps1`).
-- **`MinPack.exe`** & **`mpk.exe`**: Tệp chạy độc lập.
-- **`latest.json`** + **`latest.json.sig`**: Manifest Ed25519 v2 (`schemaVersion: 2`, `expiresAt`, `SHA-256 + BLAKE3`) cho hệ thống Tự động Cập nhật trong ứng dụng.
+- **${bt}${setupName}${bt}** *(Khuyên dùng — 0 UAC, 1 tệp thuần Rust)*: Bộ cài đặt & gỡ cài đặt an toàn có manifest bảo vệ tệp người dùng, Restart Manager, khôi phục khi lỗi, File Associations, Windows 11 Sparse Package, và menu chuột phải phân tầng.
+- **${bt}${zipName}${bt}**: Bộ Portable đầy đủ (${bt}MinPack.exe${bt}, ${bt}mpk.exe${bt}, ${bt}minpack_shell_win.dll${bt}, ${bt}AppxManifest.xml${bt}, ${bt}register-win11-shell.ps1${bt}).
+- **${bt}MinPack.exe${bt}** & **${bt}mpk.exe${bt}**: Tệp chạy độc lập.
+- **${bt}latest.json${bt}** + **${bt}latest.json.sig${bt}**: Manifest Ed25519 v2 (${bt}schemaVersion: 2${bt}, ${bt}expiresAt${bt}, ${bt}SHA-256 + BLAKE3${bt}) cho hệ thống Tự động Cập nhật trong ứng dụng.
 
 ### SHA-256 Checksums
-``````text
+${fence}text
 $($sumsLines -join "`n")
-``````
+${fence}
 "@
     [System.IO.File]::WriteAllText($notesPath, $releaseMd, (New-Object System.Text.UTF8Encoding($false)))
 
@@ -257,8 +271,12 @@ $($sumsLines -join "`n")
     }
 
     # Create DRAFT release first so half-uploaded releases never go live
-    $existingRelease = gh release view $tag --repo $Repo 2>$null
-    if ($LASTEXITCODE -ne 0) {
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    $null = & gh release view $tag --repo $Repo 2>&1
+    $releaseViewExit = $LASTEXITCODE
+    $ErrorActionPreference = $prevEap
+    if ($releaseViewExit -ne 0) {
         Invoke-Checked -Exe "gh" -Arguments @(
             "release", "create", $tag,
             "--repo", $Repo,
@@ -271,8 +289,12 @@ $($sumsLines -join "`n")
     $assets = @($setupPath, $zipPath, $exePath, $cliPath, $manifestJsonPath, $manifestSigPath, $sumsPath)
     $uploaded = $false
     for ($attempt = 1; $attempt -le 4; $attempt++) {
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
         & gh release upload $tag @assets --repo $Repo --clobber
-        if ($LASTEXITCODE -eq 0) {
+        $uploadExit = $LASTEXITCODE
+        $ErrorActionPreference = $prevEap
+        if ($uploadExit -eq 0) {
             $uploaded = $true
             break
         }
