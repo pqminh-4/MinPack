@@ -25,7 +25,6 @@ iced = { version = "0.14", features = [
 ] }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
 rfd = "0.18"
-window-vibrancy = "0.8"
 chrono.workspace = true
 zeroize.workspace = true
 blake3.workspace = true

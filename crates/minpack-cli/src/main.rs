@@ -798,9 +798,26 @@ fn open_archive_with_optional_prompt(
 }
 
 fn normalize_abs_ci(p: &Path) -> String {
-    let resolved = std::fs::canonicalize(p)
-        .or_else(|_| std::path::absolute(p))
-        .unwrap_or_else(|_| p.to_path_buf());
+    let resolved = std::fs::canonicalize(p).unwrap_or_else(|_| {
+        // Output archives typically do not exist yet; canonicalize the deepest existing ancestor
+        // so Windows 8.3 short paths (e.g. `RUNNER~1` vs `runneradmin`) and junctions match.
+        let abs = std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
+        let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+        let mut cur = abs.as_path();
+        while let Some(parent) = cur.parent() {
+            if let Some(name) = cur.file_name() {
+                suffix.push(name.to_os_string());
+            }
+            if let Ok(mut canon) = std::fs::canonicalize(parent) {
+                for part in suffix.into_iter().rev() {
+                    canon.push(part);
+                }
+                return canon;
+            }
+            cur = parent;
+        }
+        abs
+    });
     let s = resolved.to_string_lossy().replace('/', "\\");
     let trimmed = s.strip_prefix(r"\\?\").unwrap_or(&s).trim_end_matches('\\');
     trimmed.to_ascii_lowercase()
