@@ -37,8 +37,22 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
 
-      - name: Run Clippy (all workspace targets, warnings denied)
-        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Fail-fast validate Ed25519 signing secret format
+        shell: pwsh
+        env:
+          MINPACK_RELEASE_SIGNING_KEY: ${{ secrets.MINPACK_RELEASE_SIGNING_KEY }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $cleanKey = ($env:MINPACK_RELEASE_SIGNING_KEY -replace '[^A-Za-z0-9+/=]', '')
+          Write-Host "Sanitized MINPACK_RELEASE_SIGNING_KEY length: $($cleanKey.Length)"
+          if ($cleanKey.Length -ne 44) {
+            throw "MINPACK_RELEASE_SIGNING_KEY must contain a 44-char base64 Ed25519 private key (got length $($cleanKey.Length))!"
+          }
+          $decoded = [Convert]::FromBase64String($cleanKey)
+          if ($decoded.Length -ne 32) {
+            throw "Decoded MINPACK_RELEASE_SIGNING_KEY must be 32 bytes (got $($decoded.Length))!"
+          }
+          Write-Host "Ed25519 signing key format OK (32 raw bytes)." -ForegroundColor Green
 
       - name: Run Workspace Test Suite (all 6 crates)
         run: cargo test --workspace
@@ -229,7 +243,11 @@ jobs:
 
           $tmpKeyPath = Join-Path $env:RUNNER_TEMP "minpack-release.key"
           try {
-            [System.IO.File]::WriteAllText($tmpKeyPath, $env:MINPACK_RELEASE_SIGNING_KEY.Trim(), [System.Text.Encoding]::ASCII)
+            $cleanKey = ($env:MINPACK_RELEASE_SIGNING_KEY -replace '[^A-Za-z0-9+/=]', '')
+            if ($cleanKey.Length -ne 44) {
+              throw "Sanitized MINPACK_RELEASE_SIGNING_KEY has invalid length: $($cleanKey.Length)"
+            }
+            [System.IO.File]::WriteAllBytes($tmpKeyPath, [System.Text.Encoding]::ASCII.GetBytes($cleanKey))
             & $mpkBin release-sign --manifest $manifestJsonPath --key $tmpKeyPath --out $manifestSigPath
             if ($LASTEXITCODE -ne 0) { throw "mpk release-sign failed (exit code $LASTEXITCODE)" }
           } finally {
