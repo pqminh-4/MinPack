@@ -980,7 +980,11 @@ mod win_com {
     }
 
     #[cfg(test)]
+    static COM_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[cfg(test)]
     pub(crate) fn test_active_object_refcount_and_enum_next() {
+        let _com_lock = COM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let initial_objects = ACTIVE_OBJECTS.load(Ordering::Acquire);
         let root: IExplorerCommand = MinPackRootCommand {
             _guard: ActiveObjectGuard::new(),
@@ -1035,6 +1039,7 @@ mod win_com {
 
     #[cfg(test)]
     pub(crate) fn test_enum_skip_reset_clone_and_state_filter() {
+        let _com_lock = COM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let initial_objects = ACTIVE_OBJECTS.load(Ordering::Acquire);
         let root: IExplorerCommand = MinPackRootCommand {
             _guard: ActiveObjectGuard::new(),
