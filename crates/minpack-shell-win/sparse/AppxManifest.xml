@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10" xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10" xmlns:uap10="http://schemas.microsoft.com/appx/manifest/uap/windows10/10" xmlns:desktop4="http://schemas.microsoft.com/appx/manifest/desktop/windows10/4" xmlns:desktop5="http://schemas.microsoft.com/appx/manifest/desktop/windows10/5" xmlns:com="http://schemas.microsoft.com/appx/manifest/com/windows10" xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities" IgnorableNamespaces="uap uap10 desktop4 desktop5 com rescap">
-  <Identity Name="MinPack.ShellExtension" Publisher="CN=MinPack" Version="0.3.0.0" ProcessorArchitecture="x64" />
+  <Identity Name="MinPack.ShellExtension" Publisher="CN=MinPack" Version="0.4.0.0" ProcessorArchitecture="x64" />
   <Properties>
     <DisplayName>MinPack</DisplayName>
     <PublisherDisplayName>MinPack Contributors</PublisherDisplayName>

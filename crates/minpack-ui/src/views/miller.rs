@@ -1,73 +1,30 @@
-//! Layout 01 — COSMIC Aurora (Miller Columns + Interactive Sunburst + Real Win32 CPU Telemetry).
+//! Layout 01 — Pro Workstation Miller Columns (Smart Category Filter Bar + COL 1 ROOT + COL 2 ACTIVE DIR).
+//! Paired automatically with the Right Telemetry & Crypto Inspector + Zero-Disk RAM Preview
+//! via `minstudio_ui::workstation_split_frame`.
 
 use crate::canvas::category_color;
-use crate::canvas::sunburst::SunburstChart;
-use crate::canvas::telemetry::CpuThreadsCanvas;
 use crate::i18n::tr;
 use crate::message::{Message, PaneSlot};
 use crate::state::MinPackApp;
 use crate::theme::{
-    elevated_card_style, format_bytes, row_button, seg_button, slim_scrollable, surface_style,
+    format_bytes, seg_button, slim_scrollable, surface_style, workstation_pane_style,
+    workstation_row_button, workstation_subcard_style,
 };
 use crate::views::icons;
-use crate::views::preview_pane::{view_inspector_actions, view_mojibake_card, view_preview_body};
-use iced::widget::{button, canvas, column, container, row, scrollable, space, text};
-use iced::{Alignment, Element, Font, Length};
+use iced::widget::{button, column, container, row, scrollable, space, text};
+use iced::{Alignment, Element, Length, Padding};
 use minpack_core::FileCategory;
+use minstudio_ui::fonts::{MONO_BOLD, MONO_MEDIUM, UI_MEDIUM, UI_SEMIBOLD};
 
 pub fn view_miller<'a>(app: &'a MinPackApp) -> Element<'a, Message> {
     let p = app.palette();
+    let st = app.studio_theme();
     let t = tr(app.lang);
     let Some(tab) = app.active_tab() else {
         return space::vertical().height(0).into();
     };
 
-    // Column 1: Left Telemetry & Smart Filters Sidebar
-    let avg_cpu = if app.core_loads.is_empty() {
-        0.0
-    } else {
-        (app.core_loads.iter().sum::<f32>() / app.core_loads.len() as f32) * 100.0
-    };
-    let fmt_name = tab.archive.driver.format().display_name();
-
-    let sunburst_card = container(
-        column![
-            text(t.compression_canvas_title)
-                .size(9.5)
-                .font(Font {
-                    weight: iced::font::Weight::Bold,
-                    ..Font::DEFAULT
-                })
-                .color(p.text_muted),
-            canvas(SunburstChart {
-                stats: tab.archive.vfs.category_breakdown(app.hide_junk),
-                savings_percent: tab.archive.vfs.summary.ratio_percent,
-                saved_label: t.saved_label,
-                active_filter: app.category_filter,
-                palette: p,
-            })
-            .width(Length::Fill)
-            .height(Length::Fixed(148.0)),
-            row![
-                text(format_bytes(tab.archive.vfs.summary.total_uncompressed))
-                    .size(10.5)
-                    .font(Font::MONOSPACE)
-                    .color(p.text_secondary),
-                space::horizontal(),
-                text("→").size(10.5).color(p.text_muted),
-                space::horizontal(),
-                text(format_bytes(tab.archive.archive_size))
-                    .size(10.5)
-                    .font(Font::MONOSPACE)
-                    .color(p.accent),
-            ],
-        ]
-        .spacing(6),
-    )
-    .padding(12)
-    .width(Length::Fill)
-    .style(elevated_card_style(p, 12.0));
-
+    // Compact horizontal Smart Category Filter Strip
     let filters: &[(Option<FileCategory>, &'static str)] = &[
         (None, t.filter_all),
         (Some(FileCategory::DocumentsAndPdf), t.filter_docs),
@@ -77,110 +34,66 @@ pub fn view_miller<'a>(app: &'a MinPackApp) -> Element<'a, Message> {
         (Some(FileCategory::ArchivesAndIso), t.filter_archives),
         (Some(FileCategory::Other), t.filter_other),
     ];
-    let mut filter_col = column![
+
+    let mut filter_row = row![
         text(t.smart_filters)
-            .size(9.5)
-            .font(Font {
-                weight: iced::font::Weight::Bold,
-                ..Font::DEFAULT
-            })
-            .color(p.text_muted),
+            .font(MONO_BOLD)
+            .size(9.2)
+            .color(st.text_muted),
     ]
-    .spacing(3);
+    .spacing(5)
+    .align_y(Alignment::Center);
+
     for (cat, lbl) in filters {
         let active = app.category_filter == *cat;
-        let dot_col = cat.map(|c| category_color(c, p)).unwrap_or(p.accent);
-        filter_col = filter_col.push(
+        let dot_col = cat.map(|c| category_color(c, p)).unwrap_or(st.accent_from);
+        filter_row = filter_row.push(
             button(
                 row![
                     container(space::horizontal())
-                        .width(7)
-                        .height(7)
+                        .width(6)
+                        .height(6)
                         .style(surface_style(dot_col, iced::Color::TRANSPARENT, 99.0)),
-                    text(*lbl).size(11.5),
+                    text(*lbl).font(UI_MEDIUM).size(10.5),
                 ]
-                .spacing(8)
+                .spacing(6)
                 .align_y(Alignment::Center),
             )
-            .width(Length::Fill)
-            .padding([5, 8])
-            .style(seg_button(p, active, 7.0))
+            .padding(Padding::from([4, 9]))
+            .style(seg_button(p, active, 999.0))
             .on_press(Message::SetCategoryFilter(*cat)),
         );
     }
 
-    let cpu_card = container(
-        column![
-            row![
-                text(t.cpu_threads_title)
-                    .size(9.5)
-                    .font(Font {
-                        weight: iced::font::Weight::Bold,
-                        ..Font::DEFAULT
-                    })
-                    .color(p.text_muted),
-                space::horizontal(),
-                text(format!("{avg_cpu:.0}%"))
-                    .size(10.5)
-                    .font(Font::MONOSPACE)
-                    .color(if avg_cpu > 50.0 { p.warning } else { p.success }),
-            ],
-            canvas(CpuThreadsCanvas {
-                loads: app.core_loads.clone(),
-                active: app.busy_label.is_some(),
-                palette: p,
-            })
-            .width(Length::Fill)
-            .height(Length::Fixed(52.0)),
-            row![
-                text(fmt_name)
-                    .size(10)
-                    .font(Font::MONOSPACE)
-                    .color(p.accent),
-                space::horizontal(),
-                text(format!("{}T", app.core_loads.len()))
-                    .size(10)
-                    .font(Font::MONOSPACE)
-                    .color(p.text_muted),
-            ],
-        ]
-        .spacing(5),
+    let filter_bar = container(
+        scrollable(filter_row)
+            .direction(scrollable::Direction::Horizontal(
+                scrollable::Scrollbar::new().width(2).scroller_width(2),
+            ))
+            .style(slim_scrollable(p)),
     )
-    .padding(11)
+    .padding(Padding::from([5, 10]))
     .width(Length::Fill)
-    .style(elevated_card_style(p, 12.0));
+    .style(workstation_subcard_style(st, 12.0));
 
-    let sidebar = container(
-        scrollable(
-            column![
-                sunburst_card,
-                container(filter_col)
-                    .padding(10)
-                    .width(Length::Fill)
-                    .style(surface_style(p.card_bg, p.border_subtle, 12.0)),
-                cpu_card,
-            ]
-            .spacing(10),
-        )
-        .style(slim_scrollable(p)),
-    )
-    .width(Length::Fixed(226.0))
-    .height(Length::Fill)
-    .padding(10)
-    .style(surface_style(p.sidebar_bg, p.border_subtle, 0.0));
-
-    // Column 2: Root Folders Column
+    // COL 1 · ROOT
     let root_items = tab.archive.vfs.list_dir("", app.hide_junk);
     let mut root_col = column![
-        text(t.archive_root)
-            .size(10)
-            .font(Font {
-                weight: iced::font::Weight::Bold,
-                ..Font::DEFAULT
-            })
-            .color(p.text_muted),
+        row![
+            text(format!("COL 1 · {}", t.archive_root))
+                .font(MONO_BOLD)
+                .size(9.5)
+                .color(st.text_muted),
+            space::horizontal(),
+            text(format!("{}", root_items.len()))
+                .font(MONO_MEDIUM)
+                .size(9.5)
+                .color(st.text_muted),
+        ]
+        .align_y(Alignment::Center),
     ]
-    .spacing(3);
+    .spacing(5);
+
     for item in root_items {
         let is_active_root = tab.miller_root_dir.as_deref() == Some(item.path.as_str())
             || tab.current_dir == item.path;
@@ -191,82 +104,110 @@ pub fn view_miller<'a>(app: &'a MinPackApp) -> Element<'a, Message> {
             Message::SelectEntry(PaneSlot::Primary, item.path.clone())
         };
         let icon: Element<'a, Message> = if item.is_dir {
-            icons::folder_icon(14.0, p.warning).into()
+            icons::folder_icon(14.0, st.warn).into()
         } else {
             let cat = FileCategory::classify(&item.extension, item.encrypted);
             icons::file_icon_for_category(cat, 14.0, category_color(cat, p)).into()
+        };
+        let display_name = if item.is_dir {
+            format!("{}/", item.name)
+        } else {
+            item.name.clone()
         };
         root_col = root_col.push(
             button(
                 row![
                     icon,
-                    text(item.name).size(11.5),
+                    text(display_name)
+                        .font(if is_active_root || selected {
+                            UI_SEMIBOLD
+                        } else {
+                            UI_MEDIUM
+                        })
+                        .size(11.8),
                     space::horizontal(),
                     if item.is_dir {
-                        Element::from(icons::chevron_icon(11.0, p.text_muted))
+                        Element::from(
+                            row![
+                                text(format_bytes(item.size))
+                                    .size(9.8)
+                                    .font(MONO_MEDIUM)
+                                    .color(st.text_muted),
+                                icons::chevron_icon(11.0, st.text_muted),
+                            ]
+                            .spacing(5)
+                            .align_y(Alignment::Center),
+                        )
                     } else {
                         Element::from(
                             text(format_bytes(item.size))
-                                .size(10)
-                                .font(Font::MONOSPACE)
-                                .color(p.text_muted),
+                                .size(9.8)
+                                .font(MONO_MEDIUM)
+                                .color(st.text_muted),
                         )
                     },
                 ]
-                .spacing(7)
+                .spacing(8)
                 .align_y(Alignment::Center),
             )
             .width(Length::Fill)
-            .padding([6, 8])
-            .style(row_button(p, selected, is_active_root, 7.0))
+            .padding(Padding::from([8, 10]))
+            .style(workstation_row_button(
+                st,
+                selected,
+                !item.is_dir,
+                is_active_root,
+                11.0,
+            ))
             .on_press(msg),
         );
     }
 
     let miller_left = container(scrollable(root_col).style(slim_scrollable(p)))
-        .width(Length::Fixed(220.0))
+        .width(Length::FillPortion(4))
         .height(Length::Fill)
-        .padding(10)
-        .style(surface_style(p.surface, p.border_subtle, 12.0));
+        .padding(12)
+        .style(workstation_pane_style(st, 16.0));
 
-    // Column 3: Active Folder / Filtered Contents (uses cached sorted list!)
+    // COL 2 · ACTIVE DIRECTORY / FILTERED RESULTS (uses O(1) cached sorted list!)
     let items = app.cached_items();
     let dir_title = if !app.search_query.trim().is_empty() {
-        format!("Search: \"{}\"", app.search_query.trim())
+        format!("COL 2 · \"{}\"", app.search_query.trim())
     } else if tab.current_dir.is_empty() {
-        tab.title.clone()
+        format!("COL 2 · /{}/", tab.title)
     } else {
-        tab.current_dir.clone()
+        format!("COL 2 · /{}/", tab.current_dir.to_uppercase())
     };
+
     let mut mid_col = column![
         row![
             text(dir_title)
-                .size(11)
-                .font(Font {
-                    weight: iced::font::Weight::Bold,
-                    ..Font::DEFAULT
-                })
-                .color(p.text_primary),
+                .font(MONO_BOLD)
+                .size(9.5)
+                .color(st.text_muted),
             space::horizontal(),
             text(format!("{} {}", items.len(), t.files_unit))
-                .size(10.5)
-                .font(Font::MONOSPACE)
-                .color(p.text_muted),
+                .size(9.8)
+                .font(MONO_MEDIUM)
+                .color(st.accent_text),
         ]
         .align_y(Alignment::Center),
     ]
-    .spacing(3);
+    .spacing(5);
 
     if !tab.current_dir.is_empty() && app.search_query.is_empty() && app.category_filter.is_none() {
         mid_col = mid_col.push(
             button(
-                row![icons::folder_icon(14.0, p.warning), text("..").size(12)]
-                    .spacing(7)
-                    .align_y(Alignment::Center),
+                row![
+                    icons::folder_icon(14.0, st.warn),
+                    text("..").font(MONO_MEDIUM).size(11.5),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
             )
             .width(Length::Fill)
-            .padding([5, 8])
-            .style(row_button(p, false, false, 7.0))
+            .padding(Padding::from([7, 10]))
+            .style(workstation_row_button(st, false, false, false, 11.0))
             .on_press(Message::NavigateParent(PaneSlot::Primary)),
         );
     }
@@ -279,7 +220,7 @@ pub fn view_miller<'a>(app: &'a MinPackApp) -> Element<'a, Message> {
             Message::SelectEntry(PaneSlot::Primary, item.path.clone())
         };
         let icon: Element<'a, Message> = if item.is_dir {
-            icons::folder_icon(14.0, p.warning).into()
+            icons::folder_icon(14.0, st.warn).into()
         } else {
             let cat = FileCategory::classify(&item.extension, item.encrypted);
             icons::file_icon_for_category(cat, 14.0, category_color(cat, p)).into()
@@ -288,61 +229,53 @@ pub fn view_miller<'a>(app: &'a MinPackApp) -> Element<'a, Message> {
             button(
                 row![
                     icon,
-                    text(&item.name).size(12),
+                    text(&item.name)
+                        .font(if selected { UI_SEMIBOLD } else { UI_MEDIUM })
+                        .size(11.8),
                     space::horizontal(),
                     text(if item.is_dir {
                         "DIR".to_string()
                     } else {
                         format_bytes(item.size)
                     })
-                    .size(10.5)
-                    .font(Font::MONOSPACE)
-                    .color(p.text_muted),
+                    .size(10.0)
+                    .font(MONO_MEDIUM)
+                    .color(if selected && !item.is_dir {
+                        st.warn_text
+                    } else {
+                        st.text_muted
+                    }),
                 ]
                 .spacing(8)
                 .align_y(Alignment::Center),
             )
             .width(Length::Fill)
-            .padding([6, 9])
-            .style(row_button(p, selected, false, 7.0))
+            .padding(Padding::from([8, 10]))
+            .style(workstation_row_button(
+                st,
+                selected,
+                !item.is_dir,
+                false,
+                11.0,
+            ))
             .on_press(msg),
         );
     }
 
     let miller_mid = container(scrollable(mid_col).style(slim_scrollable(p)))
-        .width(Length::FillPortion(4))
+        .width(Length::FillPortion(6))
         .height(Length::Fill)
-        .padding(10)
-        .style(surface_style(p.surface, p.border_subtle, 12.0));
+        .padding(12)
+        .style(workstation_pane_style(st, 16.0));
 
-    // Column 4: RAM Preview Inspector + Mojibake Diff + Actions
-    let inspector = container(
-        column![
-            scrollable(
-                column![view_preview_body(app, false), view_mojibake_card(app)].spacing(10),
-            )
-            .height(Length::Fill)
-            .style(slim_scrollable(p)),
-            view_inspector_actions(app),
-        ]
-        .spacing(10),
-    )
-    .width(Length::FillPortion(4))
-    .height(Length::Fill)
-    .padding(12)
-    .style(elevated_card_style(p, 12.0));
-
-    row![
-        sidebar,
-        container(
-            row![miller_left, miller_mid, inspector]
-                .spacing(10)
-                .height(Length::Fill),
-        )
-        .padding(10)
-        .width(Length::Fill)
-        .height(Length::Fill),
+    column![
+        filter_bar,
+        row![miller_left, miller_mid]
+            .spacing(12)
+            .height(Length::Fill),
     ]
+    .spacing(10)
+    .width(Length::Fill)
     .height(Length::Fill)
     .into()
 }

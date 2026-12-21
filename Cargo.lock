@@ -2493,8 +2493,6 @@ dependencies = [
 [[package]]
 name = "iced_wgpu"
 version = "0.14.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ff144a999b0ca0f8a10257934500060240825c42e950ec0ebee9c8ae30561c13"
 dependencies = [
  "bitflags 2.13.2",
  "bytemuck",
@@ -2531,8 +2529,6 @@ dependencies = [
 [[package]]
 name = "iced_winit"
 version = "0.14.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7589888c8e951899cc688247a69933bb7a0511f0b4b2e122ac3fcd5dacb37f72"
 dependencies = [
  "iced_debug",
  "iced_program",
@@ -3104,7 +3100,7 @@ dependencies = [
 
 [[package]]
 name = "minpack-cli"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "blake3",
  "chrono",
@@ -3122,7 +3118,7 @@ dependencies = [
 
 [[package]]
 name = "minpack-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -3161,7 +3157,7 @@ dependencies = [
 
 [[package]]
 name = "minpack-setup"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "blake3",
  "chrono",
@@ -3184,7 +3180,7 @@ dependencies = [
 
 [[package]]
 name = "minpack-shell-win"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "windows 0.58.0",
  "windows-core 0.58.0",
@@ -3192,7 +3188,7 @@ dependencies = [
 
 [[package]]
 name = "minpack-ui"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "blake3",
  "chrono",
@@ -3200,6 +3196,7 @@ dependencies = [
  "image",
  "minpack-core",
  "minpack-updater",
+ "minstudio-ui",
  "parking_lot",
  "rfd",
  "tempfile",
@@ -3214,7 +3211,7 @@ dependencies = [
 
 [[package]]
 name = "minpack-updater"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -3230,6 +3227,21 @@ dependencies = [
  "thiserror 2.0.21",
  "ureq",
  "zeroize",
+]
+
+[[package]]
+name = "minstudio-tokens"
+version = "0.1.0"
+
+[[package]]
+name = "minstudio-ui"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "iced",
+ "minstudio-tokens",
+ "raw-window-handle",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

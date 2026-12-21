@@ -193,6 +193,14 @@ pub struct MinPackApp {
     pub hide_junk: bool,
     pub thread_count: usize,
     pub backdrop_translucent: bool,
+    pub glass_mode: minstudio_ui::ThemeMode,
+    pub backdrop_status: minstudio_ui::BackdropStatus,
+    pub glass: minstudio_ui::GlassSettings,
+    pub layout_preset: minstudio_ui::LayoutPreset,
+    pub dock: minstudio_ui::FloatingDockState,
+    pub inspector_open: bool,
+    pub glass_panel_open: bool,
+    pub cursor_norm: [f32; 2],
     pub window_focused: bool,
     pub window_size: (u32, u32),
     pub modifiers: Modifiers,
@@ -246,8 +254,14 @@ pub struct MinPackApp {
 }
 
 impl MinPackApp {
+    pub fn studio_theme(&self) -> minstudio_ui::StudioTheme {
+        self.theme
+            .studio_theme_with_glass(self.glass_mode, self.backdrop_status, self.glass)
+    }
+
     pub fn palette(&self) -> Palette {
-        self.theme.palette_with_backdrop(self.backdrop_translucent)
+        let st = self.studio_theme();
+        self.theme.palette_from_studio(st)
     }
 
     pub fn active_tab(&self) -> Option<&ArchiveTab> {

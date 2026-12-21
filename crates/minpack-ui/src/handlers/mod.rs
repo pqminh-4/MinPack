@@ -106,6 +106,16 @@ impl MinPackApp {
             settings.window_height.unwrap_or(840.0).round() as u32,
         );
 
+        let initial_glass_mode = if theme.is_dark() {
+            minstudio_ui::ThemeMode::VisionGlass
+        } else {
+            minstudio_ui::ThemeMode::VisionGlassLight
+        };
+        let initial_glass = minstudio_ui::GlassSettings::balanced().with_menu_expanded_frost(0.92);
+        let layout_preset =
+            minstudio_ui::LayoutPreset::default_for_app(minstudio_ui::AppId::MinPack);
+        let initial_dock = layout_preset.initial_dock_state();
+
         let mut app = Self {
             theme,
             layout,
@@ -113,6 +123,14 @@ impl MinPackApp {
             hide_junk,
             thread_count: default_threads,
             backdrop_translucent: false,
+            glass_mode: initial_glass_mode,
+            backdrop_status: minstudio_ui::BackdropStatus::Disabled,
+            glass: initial_glass,
+            layout_preset,
+            dock: initial_dock,
+            inspector_open: true,
+            glass_panel_open: false,
+            cursor_norm: [-1.0, -1.0],
             window_focused: true,
             window_size: init_win_size,
             modifiers: Modifiers::empty(),
@@ -168,9 +186,10 @@ impl MinPackApp {
             progress_shared: Arc::new(Mutex::new(SharedProgress::default())),
         };
 
-        let mut tasks = vec![win_effects::apply_native_backdrop(
-            app.theme.is_dark(),
-            Message::BackdropApplied,
+        let mut tasks = vec![win_effects::apply_vision_backdrop(
+            app.glass_mode,
+            app.glass.blur_mode,
+            Message::BackdropStatusUpdated,
         )];
         if app.settings.window_maximized {
             tasks.push(window::oldest().then(|maybe_id| match maybe_id {
@@ -253,20 +272,11 @@ impl MinPackApp {
     }
 
     pub fn iced_theme(&self) -> Theme {
-        self.theme.iced_theme()
+        self.studio_theme().iced_theme()
     }
 
-    pub fn style(&self, theme: &Theme) -> iced::theme::Style {
-        let p = self.palette();
-        let bg = if self.backdrop_translucent {
-            iced::Color::TRANSPARENT
-        } else {
-            theme.palette().background
-        };
-        iced::theme::Style {
-            background_color: bg,
-            text_color: p.text_primary,
-        }
+    pub fn style(&self, _theme: &Theme) -> iced::theme::Style {
+        self.studio_theme().application_style()
     }
 
     pub fn subscription(&self) -> Subscription<Message> {
@@ -275,15 +285,21 @@ impl MinPackApp {
             window::close_requests().map(Message::WindowCloseRequested),
         ];
 
+        if self.dock.is_animating() {
+            subs.push(time::every(Duration::from_millis(16)).map(|_| Message::DockTick(0.016)));
+        }
+
         // Animate WGSL shader ONLY when window is focused and either on Welcome screen or Obsidian Prism layout
-        let shader_visible = self.tabs.is_empty()
-            || (self.layout == LayoutMode::TreemapList && self.theme == ThemePreset::ObsidianPrism);
+        let shader_visible = !self.glass_mode.is_lite()
+            && (self.tabs.is_empty()
+                || (self.layout == LayoutMode::TreemapList
+                    && self.theme == ThemePreset::ObsidianPrism));
         if self.window_focused && shader_visible {
             subs.push(time::every(Duration::from_millis(33)).map(|_| Message::AnimationTick));
         }
 
-        // Real Win32 per-core CPU telemetry every 500ms ONLY when focused & Miller CPU chart is visible
-        if self.window_focused && !self.tabs.is_empty() && self.layout == LayoutMode::MillerColumns
+        // Real Win32 per-core CPU telemetry every 500ms ONLY when focused & telemetry inspector is visible
+        if self.window_focused && (self.inspector_open || self.layout == LayoutMode::MillerColumns)
         {
             subs.push(time::every(Duration::from_millis(500)).map(|_| Message::TelemetryTick));
         }
@@ -303,10 +319,94 @@ impl MinPackApp {
 
     pub fn update(&mut self, msg: Message) -> Task<Message> {
         match msg {
-            Message::BackdropApplied(translucent) => {
-                self.backdrop_translucent = translucent;
+            Message::BackdropStatusUpdated(status) => {
+                self.backdrop_status = status;
+                self.backdrop_translucent =
+                    self.glass_mode.is_translucent() && status.is_translucent_active();
                 Task::none()
             }
+            Message::SetGlassMode(mode) => {
+                self.glass_mode = mode;
+                if mode == minstudio_ui::ThemeMode::VisionGlassLight
+                    || mode == minstudio_ui::ThemeMode::LuminousPearl
+                {
+                    self.theme = ThemePreset::SwissPorcelain;
+                } else if self.theme == ThemePreset::SwissPorcelain {
+                    self.theme = ThemePreset::ObsidianPrism;
+                }
+                win_effects::apply_vision_backdrop(
+                    self.glass_mode,
+                    self.glass.blur_mode,
+                    Message::BackdropStatusUpdated,
+                )
+            }
+            Message::ToggleGlassPanel => {
+                // Theme & Glass settings live exclusively inside Settings Modal
+                self.glass_panel_open = false;
+                self.modal = ActiveModal::Settings;
+                Task::none()
+            }
+            Message::SetGlassPreset(preset) => {
+                self.glass = preset;
+                win_effects::apply_vision_backdrop(
+                    self.glass_mode,
+                    self.glass.blur_mode,
+                    Message::BackdropStatusUpdated,
+                )
+            }
+            Message::SetBackdropFrost(val) => {
+                self.glass = self.glass.with_backdrop_frost(val);
+                Task::none()
+            }
+            Message::SetMenuExpandedFrost(val) => {
+                self.glass = self.glass.with_menu_expanded_frost(val);
+                Task::none()
+            }
+            Message::SetBlurMode(blur) => {
+                self.glass.blur_mode = blur;
+                win_effects::apply_vision_backdrop(
+                    self.glass_mode,
+                    self.glass.blur_mode,
+                    Message::BackdropStatusUpdated,
+                )
+            }
+            Message::DockHover(hovered) => {
+                self.dock.set_hovered(hovered);
+                Task::none()
+            }
+            Message::ToggleDockPin => {
+                self.dock.toggle_pin();
+                Task::none()
+            }
+            Message::DockTick(dt) => {
+                self.dock.tick(dt);
+                Task::none()
+            }
+            Message::ToggleInspector => {
+                self.inspector_open = !self.inspector_open;
+                Task::none()
+            }
+            Message::OpenQuickCompressProfile { format, level } => {
+                if self.is_busy() {
+                    self.toast = Some((tr(self.lang).busy_wait_toast.to_string(), true));
+                    return Task::none();
+                }
+                self.create_form.reset_for(format, Vec::new());
+                self.create_form.level = level.clamp(1, 9);
+                self.modal = ActiveModal::CreateArchive;
+                Task::none()
+            }
+            Message::CopyHashToClipboard(hash) => {
+                self.toast = Some((tr(self.lang).ws_hash_copied.to_string(), false));
+                iced::clipboard::write(hash)
+            }
+            Message::WindowDrag => window::oldest().and_then(window::drag),
+            Message::WindowMinimize => window::oldest().and_then(|id| window::minimize(id, true)),
+            Message::WindowToggleMaximize => window::oldest().and_then(window::toggle_maximize),
+            Message::WindowCloseClick => window::oldest().then(|maybe_id| match maybe_id {
+                Some(id) => Task::done(Message::WindowCloseRequested(id)),
+                None => iced::exit(),
+            }),
             Message::WindowCloseRequested(id) => {
                 if self.is_busy() {
                     if let Some(cancel) = self.active_cancel.take() {
@@ -369,11 +469,37 @@ impl MinPackApp {
                 self.settings.theme = preset.to_key().to_string();
                 self.settings.layout = self.layout.to_key().to_string();
                 self.save_settings_quietly();
+                if preset.is_dark()
+                    && matches!(
+                        self.glass_mode,
+                        minstudio_ui::ThemeMode::VisionGlassLight
+                            | minstudio_ui::ThemeMode::LuminousPearl
+                    )
+                {
+                    self.glass_mode = if self.glass_mode.is_translucent() {
+                        minstudio_ui::ThemeMode::VisionGlass
+                    } else {
+                        minstudio_ui::ThemeMode::ObsidianAurora
+                    };
+                } else if !preset.is_dark()
+                    && matches!(
+                        self.glass_mode,
+                        minstudio_ui::ThemeMode::VisionGlass
+                            | minstudio_ui::ThemeMode::ObsidianAurora
+                    )
+                {
+                    self.glass_mode = if self.glass_mode.is_translucent() {
+                        minstudio_ui::ThemeMode::VisionGlassLight
+                    } else {
+                        minstudio_ui::ThemeMode::LuminousPearl
+                    };
+                }
                 let thumb_task = preview::maybe_spawn_filmstrip_thumbnails(self);
                 Task::batch([
-                    win_effects::apply_native_backdrop(
-                        self.theme.is_dark(),
-                        Message::BackdropApplied,
+                    win_effects::apply_vision_backdrop(
+                        self.glass_mode,
+                        self.glass.blur_mode,
+                        Message::BackdropStatusUpdated,
                     ),
                     thumb_task,
                 ])

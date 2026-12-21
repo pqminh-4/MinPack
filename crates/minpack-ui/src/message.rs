@@ -71,8 +71,27 @@ pub enum LoadedPreviewPayload {
 #[derive(Clone)]
 pub enum Message {
     // Lifecycle, window & real telemetry
-    BackdropApplied(bool),
+    BackdropStatusUpdated(minstudio_ui::BackdropStatus),
+    SetGlassMode(minstudio_ui::ThemeMode),
+    ToggleGlassPanel,
+    SetGlassPreset(minstudio_ui::GlassSettings),
+    SetBackdropFrost(f32),
+    SetMenuExpandedFrost(f32),
+    SetBlurMode(minstudio_ui::BackdropBlurMode),
+    DockHover(bool),
+    ToggleDockPin,
+    DockTick(f32),
+    ToggleInspector,
+    OpenQuickCompressProfile {
+        format: CreateFormat,
+        level: i32,
+    },
+    CopyHashToClipboard(String),
     SystemEvent(Event),
+    WindowDrag,
+    WindowMinimize,
+    WindowToggleMaximize,
+    WindowCloseClick,
     WindowCloseRequested(window::Id),
     WindowCloseFinalize(window::Id, bool),
     AnimationTick,

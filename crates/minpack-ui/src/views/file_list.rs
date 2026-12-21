@@ -1,19 +1,20 @@
 //! Shared Sortable & Virtualized File List Widget (handles 500,000+ entries smoothly!).
 //! - Clickable column headers: Name, Size, Packed, Ratio, Modified, Status (natural sort + ↑/↓)
 //! - Virtual viewport windowing: renders ONLY visible rows + 15-row buffer with exact spacer height
-//! - Multi-select highlight + folder click-to-open
+//! - Multi-select Hyperion Amber-Gold highlight + folder click-to-open + `JetBrains Mono` tabular figures
 
 use crate::canvas::category_color;
 use crate::i18n::tr;
 use crate::message::{Message, PaneSlot};
 use crate::state::{MinPackApp, SortColumn};
 use crate::theme::{
-    format_bytes, format_ratio, format_short_time, row_button, seg_button, slim_scrollable,
-    surface_style,
+    format_bytes, format_ratio, format_short_time, seg_button, slim_scrollable, surface_style,
+    workstation_row_button,
 };
 use crate::views::icons;
 use iced::widget::{button, column, container, row, scrollable, space, text};
-use iced::{Alignment, Element, Font, Length};
+use iced::{Alignment, Element, Length, Padding};
+use minstudio_ui::fonts::{MONO_BOLD, MONO_MEDIUM, UI_MEDIUM, UI_SEMIBOLD};
 
 const ROW_STRIDE_PX: f32 = 34.0;
 const VIRTUAL_BUFFER_ROWS: usize = 15;
@@ -23,6 +24,7 @@ pub fn view_sortable_file_list<'a>(
     compact_cols: bool,
 ) -> Element<'a, Message> {
     let p = app.palette();
+    let st = app.studio_theme();
     let t = tr(app.lang);
     let Some(tab) = app.active_tab() else {
         return space::vertical().height(0).into();
@@ -35,18 +37,14 @@ pub fn view_sortable_file_list<'a>(
         } else {
             label.to_string()
         };
-        button(
-            text(text_str)
-                .size(10)
-                .font(Font {
-                    weight: iced::font::Weight::Bold,
-                    ..Font::DEFAULT
-                })
-                .color(if active { p.accent } else { p.text_muted }),
-        )
+        button(text(text_str).size(9.5).font(MONO_BOLD).color(if active {
+            st.accent_text
+        } else {
+            st.text_muted
+        }))
         .width(width)
-        .padding([4, 6])
-        .style(seg_button(p, active, 5.0))
+        .padding(Padding::from([4, 6]))
+        .style(seg_button(p, active, 6.0))
         .on_press(Message::ToggleSortColumn(col))
         .into()
     };
@@ -94,18 +92,18 @@ pub fn view_sortable_file_list<'a>(
         list_col = list_col.push(
             button(
                 row![
-                    icons::folder_icon(14.0, p.warning),
+                    icons::folder_icon(14.0, st.warn),
                     text("..")
-                        .size(12)
-                        .font(Font::MONOSPACE)
-                        .color(p.text_secondary),
+                        .size(11.5)
+                        .font(MONO_MEDIUM)
+                        .color(st.text_secondary),
                 ]
                 .spacing(8)
                 .align_y(Alignment::Center),
             )
             .width(Length::Fill)
-            .padding([6, 8])
-            .style(row_button(p, false, false, 7.0))
+            .padding(Padding::from([6, 8]))
+            .style(workstation_row_button(st, false, false, false, 9.0))
             .on_press(Message::NavigateParent(PaneSlot::Primary)),
         );
     }
@@ -117,7 +115,7 @@ pub fn view_sortable_file_list<'a>(
     for item in &items[first_vis..end_vis] {
         let selected = tab.selection.is_selected(&item.path);
         let icon: Element<'a, Message> = if item.is_dir {
-            icons::folder_icon(15.0, p.warning).into()
+            icons::folder_icon(15.0, st.warn).into()
         } else {
             let cat = minpack_core::FileCategory::classify(&item.extension, item.encrypted);
             icons::file_icon_for_category(cat, 15.0, category_color(cat, p)).into()
@@ -126,11 +124,14 @@ pub fn view_sortable_file_list<'a>(
         let mut row_content = row![
             row![
                 icon,
-                text(&item.name).size(12).color(if selected {
-                    p.text_primary
-                } else {
-                    p.text_secondary
-                }),
+                text(&item.name)
+                    .font(if selected { UI_SEMIBOLD } else { UI_MEDIUM })
+                    .size(11.8)
+                    .color(if selected {
+                        st.text_primary
+                    } else {
+                        st.text_secondary
+                    }),
             ]
             .spacing(8)
             .align_y(Alignment::Center)
@@ -140,27 +141,27 @@ pub fn view_sortable_file_list<'a>(
             } else {
                 format_bytes(item.size)
             })
-            .size(11)
-            .font(Font::MONOSPACE)
-            .color(p.text_secondary)
+            .size(10.5)
+            .font(MONO_MEDIUM)
+            .color(st.text_secondary)
             .width(Length::Fixed(80.0)),
             text(if item.is_dir {
                 "—".to_string()
             } else {
                 format_bytes(item.compressed_size)
             })
-            .size(11)
-            .font(Font::MONOSPACE)
-            .color(p.text_muted)
+            .size(10.5)
+            .font(MONO_MEDIUM)
+            .color(st.text_muted)
             .width(Length::Fixed(80.0)),
             text(if item.is_dir {
                 "—".to_string()
             } else {
                 format_ratio(item.size, item.compressed_size)
             })
-            .size(11)
-            .font(Font::MONOSPACE)
-            .color(p.success)
+            .size(10.5)
+            .font(MONO_MEDIUM)
+            .color(st.ok_text)
             .width(Length::Fixed(62.0)),
         ]
         .spacing(4)
@@ -177,19 +178,19 @@ pub fn view_sortable_file_list<'a>(
             row_content = row_content
                 .push(
                     text(format_short_time(item.modified_ts))
-                        .size(10.5)
-                        .font(Font::MONOSPACE)
-                        .color(p.text_muted)
+                        .size(10.0)
+                        .font(MONO_MEDIUM)
+                        .color(st.text_muted)
                         .width(Length::Fixed(116.0)),
                 )
                 .push(
                     text(status_txt)
-                        .size(10.5)
-                        .font(Font::MONOSPACE)
+                        .size(10.0)
+                        .font(MONO_MEDIUM)
                         .color(if item.encrypted {
-                            p.warning
+                            st.warn_text
                         } else {
-                            p.text_muted
+                            st.text_muted
                         })
                         .width(Length::Fixed(84.0)),
                 );
@@ -205,8 +206,14 @@ pub fn view_sortable_file_list<'a>(
             button(row_content)
                 .width(Length::Fill)
                 .height(Length::Fixed(ROW_STRIDE_PX - 2.0))
-                .padding([5, 8])
-                .style(row_button(p, selected, false, 7.0))
+                .padding(Padding::from([5, 8]))
+                .style(workstation_row_button(
+                    st,
+                    selected,
+                    !item.is_dir,
+                    false,
+                    9.0,
+                ))
                 .on_press(msg),
         );
     }
@@ -217,9 +224,9 @@ pub fn view_sortable_file_list<'a>(
 
     column![
         container(header)
-            .padding([5, 8])
+            .padding(Padding::from([5, 8]))
             .width(Length::Fill)
-            .style(surface_style(p.input_bg, p.border_subtle, 8.0)),
+            .style(surface_style(p.input_bg, st.border_hairline, 9.0)),
         scrollable(list_col)
             .height(Length::Fill)
             .on_scroll(Message::FileListScrolled)

@@ -8,12 +8,23 @@ use crate::state::{ActiveModal, MinPackApp, SEARCH_INPUT_ID, widget_id};
 use crate::theme::LayoutMode;
 use iced::keyboard::{self, Key};
 use iced::widget::operation;
-use iced::{Event, Task, window};
+use iced::{Event, Task, mouse, window};
 use minpack_core::CreateFormat;
 use zeroize::Zeroizing;
 
 pub fn handle_system_event(app: &mut MinPackApp, ev: Event) -> Task<Message> {
     match ev {
+        Event::Mouse(mouse::Event::CursorMoved { position }) if !app.glass_mode.is_lite() => {
+            app.cursor_norm = [
+                (position.x / (app.window_size.0.max(1) as f32)).clamp(0.0, 1.0),
+                (position.y / (app.window_size.1.max(1) as f32)).clamp(0.0, 1.0),
+            ];
+            Task::none()
+        }
+        Event::Mouse(mouse::Event::CursorLeft) => {
+            app.cursor_norm = [-1.0, -1.0];
+            Task::none()
+        }
         Event::Window(window::Event::Focused) => {
             app.window_focused = true;
             Task::none()
@@ -58,8 +69,12 @@ pub fn handle_system_event(app: &mut MinPackApp, ev: Event) -> Task<Message> {
         Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => {
             app.modifiers = modifiers;
 
-            // Escape ALWAYS closes active modal or clears search/selection
+            // Escape ALWAYS closes active modal, glass popover, or clears search/selection
             if matches!(key, Key::Named(keyboard::key::Named::Escape)) {
+                if app.glass_panel_open {
+                    app.glass_panel_open = false;
+                    return Task::none();
+                }
                 if !matches!(app.modal, ActiveModal::None) {
                     app.unlock_password = Zeroizing::new(String::new());
                     app.unlock_keyfile = None;

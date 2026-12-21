@@ -29,6 +29,8 @@ use minpack_core::{
     Argon2Preset, CreateFormat, OverwritePolicy, SmartExtractMode, VerifyReport,
     evaluate_password_strength,
 };
+use minstudio_ui::theme::glass_slider_style;
+use minstudio_ui::{BackdropBlurMode, GlassSettings, ThemeMode};
 
 pub fn view_modal_overlay<'a>(app: &'a MinPackApp) -> Option<Element<'a, Message>> {
     let p = app.palette();
@@ -714,7 +716,155 @@ fn view_extract_options_modal<'a>(app: &'a MinPackApp) -> Element<'a, Message> {
 
 fn view_settings_modal<'a>(app: &'a MinPackApp) -> Element<'a, Message> {
     let p = app.palette();
+    let st = app.studio_theme();
     let t = tr(app.lang);
+    let is_vi = app.lang == Language::Vi;
+
+    // 5 VisionOS ThemeModes
+    let mut glass_modes_row = row![].spacing(6);
+    for m in ThemeMode::ALL {
+        let lbl = match m {
+            ThemeMode::VisionGlass => "Vision",
+            ThemeMode::VisionGlassLight => "Mist",
+            ThemeMode::ObsidianAurora => "Obsidian",
+            ThemeMode::LuminousPearl => "Pearl",
+            ThemeMode::OpticalLite => "Lite",
+        };
+        glass_modes_row = glass_modes_row.push(
+            button(text(lbl).size(11))
+                .padding([6, 10])
+                .style(seg_button(p, app.glass_mode == m, 8.0))
+                .on_press(Message::SetGlassMode(m)),
+        );
+    }
+
+    // 3 Glass Clarity Presets & Win11 Blur Mode
+    let clear_p = GlassSettings::clear();
+    let bal_p = GlassSettings::balanced().with_menu_expanded_frost(0.92);
+    let frost_p = GlassSettings::frosted();
+    let frost_pct = (app.glass.backdrop_frost * 100.0).round() as u32;
+    let menu_pct = (app.glass.menu_expanded_frost * 100.0).round() as u32;
+
+    let glass_presets_row = row![
+        button(text(if is_vi { "Siêu trong" } else { "Ultra Clear" }).size(11))
+            .padding([5, 10])
+            .style(seg_button(
+                p,
+                (app.glass.backdrop_frost - clear_p.backdrop_frost).abs() < 0.03
+                    && app.glass.blur_mode == clear_p.blur_mode,
+                8.0,
+            ))
+            .on_press(Message::SetGlassPreset(clear_p)),
+        button(text(if is_vi { "Cân bằng" } else { "Balanced" }).size(11))
+            .padding([5, 10])
+            .style(seg_button(
+                p,
+                (app.glass.backdrop_frost - bal_p.backdrop_frost).abs() < 0.03
+                    && app.glass.blur_mode == bal_p.blur_mode,
+                8.0,
+            ))
+            .on_press(Message::SetGlassPreset(bal_p)),
+        button(text(if is_vi { "Mờ sâu" } else { "Deep Frost" }).size(11))
+            .padding([5, 10])
+            .style(seg_button(
+                p,
+                (app.glass.backdrop_frost - frost_p.backdrop_frost).abs() < 0.03
+                    && app.glass.blur_mode == frost_p.blur_mode,
+                8.0,
+            ))
+            .on_press(Message::SetGlassPreset(frost_p)),
+        space::horizontal(),
+        button(text("Win11 Acrylic").size(10.5))
+            .padding([5, 9])
+            .style(seg_button(
+                p,
+                app.glass.blur_mode == BackdropBlurMode::Win11Acrylic,
+                8.0,
+            ))
+            .on_press(Message::SetBlurMode(BackdropBlurMode::Win11Acrylic)),
+        button(text("0-Blur Clear").size(10.5))
+            .padding([5, 9])
+            .style(seg_button(
+                p,
+                app.glass.blur_mode == BackdropBlurMode::ClearGlass,
+                8.0,
+            ))
+            .on_press(Message::SetBlurMode(BackdropBlurMode::ClearGlass)),
+    ]
+    .spacing(6)
+    .align_y(Alignment::Center);
+
+    let glass_section = container(
+        column![
+            row![
+                text(if is_vi {
+                    "Chế độ Giao diện VisionOS & Hiệu ứng Kính"
+                } else {
+                    "VisionOS Theme Mode & Glass Effects"
+                })
+                .size(12)
+                .font(Font {
+                    weight: iced::font::Weight::Bold,
+                    ..Font::DEFAULT
+                })
+                .color(p.text_primary),
+                space::horizontal(),
+                text(app.backdrop_status.label())
+                    .size(10.5)
+                    .font(Font::MONOSPACE)
+                    .color(p.accent),
+            ]
+            .align_y(Alignment::Center),
+            glass_modes_row,
+            glass_presets_row,
+            row![
+                text(if is_vi {
+                    "Độ mờ nền xuyên thấu"
+                } else {
+                    "Backdrop Frost"
+                })
+                .size(11)
+                .color(p.text_secondary),
+                space::horizontal(),
+                text(format!("{frost_pct}%"))
+                    .size(11)
+                    .font(Font::MONOSPACE)
+                    .color(p.accent),
+            ],
+            slider(
+                0.0_f32..=1.0_f32,
+                app.glass.backdrop_frost,
+                Message::SetBackdropFrost
+            )
+            .step(0.01_f32)
+            .style(glass_slider_style(st)),
+            row![
+                text(if is_vi {
+                    "Độ mờ đục Dock & Inspector mở rộng"
+                } else {
+                    "Expanded Dock & Inspector Frost"
+                })
+                .size(11)
+                .color(p.text_secondary),
+                space::horizontal(),
+                text(format!("{menu_pct}%"))
+                    .size(11)
+                    .font(Font::MONOSPACE)
+                    .color(p.accent),
+            ],
+            slider(
+                0.65_f32..=0.98_f32,
+                app.glass.menu_expanded_frost,
+                Message::SetMenuExpandedFrost,
+            )
+            .step(0.01_f32)
+            .style(glass_slider_style(st)),
+        ]
+        .spacing(7),
+    )
+    .width(Length::Fill)
+    .padding(12)
+    .style(surface_style(p.input_bg, p.border, 12.0));
 
     let mut themes = row![].spacing(6);
     for th in ThemePreset::ALL {
@@ -792,6 +942,7 @@ fn view_settings_modal<'a>(app: &'a MinPackApp) -> Element<'a, Message> {
         .align_y(Alignment::Center),
         text(t.theme_label).size(11.5).color(p.text_muted),
         themes,
+        glass_section,
         text(t.layout_label).size(11.5).color(p.text_muted),
         layout_row,
         row![
@@ -1274,7 +1425,7 @@ fn view_update_modal<'a>(app: &'a MinPackApp) -> Element<'a, Message> {
             container(
                 markdown::view(
                     notes_md.items(),
-                    markdown::Settings::with_text_size(12.5, app.theme.iced_theme()),
+                    markdown::Settings::with_text_size(12.5, app.iced_theme()),
                 )
                 .map(Message::MarkdownLinkClicked),
             )
@@ -1369,29 +1520,5 @@ fn view_update_modal<'a>(app: &'a MinPackApp) -> Element<'a, Message> {
         .width(Length::Fixed(610.0))
         .padding(18)
         .style(modal_card_style(p))
-        .into()
-}
-
-pub fn theme_badge_row<'a>(app: &'a MinPackApp) -> Element<'a, Message> {
-    let p = app.palette();
-    let mut r = row![].spacing(4);
-    for preset in ThemePreset::ALL {
-        let on = app.theme == preset;
-        let short = match preset {
-            ThemePreset::CosmicAurora => "COSMIC",
-            ThemePreset::ObsidianPrism => "Prism",
-            ThemePreset::SwissPorcelain => "Porcelain",
-            ThemePreset::HyperionVault => "Vault",
-        };
-        r = r.push(
-            button(text(short).size(10.5))
-                .padding([4, 8])
-                .style(seg_button(p, on, 999.0))
-                .on_press(Message::SelectTheme(preset)),
-        );
-    }
-    container(r)
-        .padding(2)
-        .style(surface_style(p.input_bg, p.border_subtle, 999.0))
         .into()
 }

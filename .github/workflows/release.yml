@@ -1,0 +1,331 @@
+name: MinPack Release (Windows x64 + Ed25519 OTA)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.4.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo registry & target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy (all workspace targets, warnings denied)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run Workspace Test Suite (all 6 crates)
+        run: cargo test --workspace
+
+      - name: Validate Windows 11 Sparse AppxManifest.xml
+        shell: pwsh
+        run: |
+          [xml]$doc = Get-Content -LiteralPath "crates/minpack-shell-win/sparse/AppxManifest.xml" -Raw -Encoding UTF8
+          if ($doc.Package.Identity.Name -ne "MinPack.ShellExtension") {
+            throw "Unexpected AppxManifest Identity Name: $($doc.Package.Identity.Name)"
+          }
+          if ($doc.Package.Dependencies.TargetDeviceFamily.MinVersion -ne "10.0.22000.0") {
+            throw "Corrupted AppxManifest MinVersion: $($doc.Package.Dependencies.TargetDeviceFamily.MinVersion)"
+          }
+          Write-Host "AppxManifest.xml OK (Version=$($doc.Package.Identity.Version))"
+
+  release-windows-x64:
+    needs: verify
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry & target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Resolve and validate release version parity
+        id: ver
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $rawTag = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ inputs.tag }}" } else { "${{ github.ref_name }}" }
+          $version = $rawTag.TrimStart("v")
+          if ($version -notmatch '^\d+\.\d+\.\d+$') {
+            throw "Version must be strict SemVer X.Y.Z (got '$version')"
+          }
+          $cargoToml = Get-Content -Raw "Cargo.toml"
+          if ($cargoToml -notmatch ('(?ms)\[workspace\.package\][^\[]*?^version\s*=\s*"' + [regex]::Escape($version) + '"')) {
+            throw "Cargo.toml [workspace.package] version does not match tag $rawTag!"
+          }
+          [xml]$appx = Get-Content -Raw "crates/minpack-shell-win/sparse/AppxManifest.xml"
+          if ($appx.Package.Identity.Version -ne "$version.0") {
+            throw "AppxManifest.xml Version ($($appx.Package.Identity.Version)) does not match $version.0!"
+          }
+          "tag=$rawTag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Verified MinPack release parity: $rawTag ($version)" -ForegroundColor Green
+
+      - name: Build Release binaries, Portable ZIP & 1-File Pure-Rust Setup
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ver = "${{ steps.ver.outputs.version }}"
+
+          cargo build --release --locked -p minpack-ui -p minpack-cli -p minpack-shell-win
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $exe = Resolve-Path "target/release/MinPack.exe"
+          Add-Type -AssemblyName System.Drawing
+          $icon = [System.Drawing.Icon]::ExtractAssociatedIcon($exe.Path)
+          if ($null -eq $icon -or $icon.Width -lt 16) {
+            throw "MinPack.exe is missing an embedded PE icon resource!"
+          }
+
+          $stageRoot = Join-Path (Get-Location) "dist-release"
+          $bundleDir = Join-Path $stageRoot "bundle"
+          if (Test-Path $stageRoot) { Remove-Item -Recurse -Force $stageRoot }
+          New-Item -ItemType Directory -Force -Path (Join-Path $bundleDir "icons") | Out-Null
+
+          $relDir = Join-Path (Get-Location) "target/release"
+          Copy-Item (Join-Path $relDir "MinPack.exe") $bundleDir
+          Copy-Item (Join-Path $relDir "mpk.exe") $bundleDir
+          Copy-Item (Join-Path $relDir "minpack_shell_win.dll") $bundleDir
+          Copy-Item "crates/minpack-shell-win/sparse/AppxManifest.xml" $bundleDir
+          Copy-Item "crates/minpack-shell-win/sparse/icons/*" (Join-Path $bundleDir "icons")
+          Copy-Item "scripts/register-win11-shell.ps1" $bundleDir
+          Copy-Item "README.md" $bundleDir
+
+          $zipName = "MinPack-v$ver-windows-x64-portable.zip"
+          $zipPath = Join-Path $stageRoot $zipName
+          Compress-Archive -Path "$bundleDir\*" -DestinationPath $zipPath -CompressionLevel Optimal -Force
+
+          $env:MINPACK_SETUP_PAYLOAD_DIR = $bundleDir
+          cargo build --release --locked -p minpack-setup
+          $setupExit = $LASTEXITCODE
+          Remove-Item Env:MINPACK_SETUP_PAYLOAD_DIR -ErrorAction SilentlyContinue
+          if ($setupExit -ne 0) { exit $setupExit }
+
+          $setupBin = Get-Item (Join-Path $relDir "minpack-setup.exe")
+          if ($setupBin.Length -lt 5MB) {
+            throw "minpack-setup.exe is too small ($($setupBin.Length) bytes) — embedded Zstd payload missing!"
+          }
+
+          $setupName = "MinPack_${ver}_x64-setup.exe"
+          Copy-Item $setupBin.FullName (Join-Path $stageRoot $setupName)
+          Copy-Item (Join-Path $relDir "MinPack.exe") (Join-Path $stageRoot "MinPack.exe")
+          Copy-Item (Join-Path $relDir "mpk.exe") (Join-Path $stageRoot "mpk.exe")
+
+      - name: Generate Ed25519 v2 latest.json, latest.json.sig & SHA256SUMS.txt
+        shell: pwsh
+        env:
+          MINPACK_RELEASE_SIGNING_KEY: ${{ secrets.MINPACK_RELEASE_SIGNING_KEY }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          if ([string]::IsNullOrWhiteSpace($env:MINPACK_RELEASE_SIGNING_KEY)) {
+            throw "Missing required repository secret MINPACK_RELEASE_SIGNING_KEY!"
+          }
+          $ver = "${{ steps.ver.outputs.version }}"
+          $tag = "${{ steps.ver.outputs.tag }}"
+          $repo = "${{ github.repository }}"
+          $stageRoot = Join-Path (Get-Location) "dist-release"
+          $mpkBin = Join-Path (Get-Location) "target/release/mpk.exe"
+
+          $setupName = "MinPack_${ver}_x64-setup.exe"
+          $zipName   = "MinPack-v$ver-windows-x64-portable.zip"
+          $setupPath = Join-Path $stageRoot $setupName
+          $zipPath   = Join-Path $stageRoot $zipName
+          $exePath   = Join-Path $stageRoot "MinPack.exe"
+          $cliPath   = Join-Path $stageRoot "mpk.exe"
+
+          function Get-ReleaseHash([string]$FilePath) {
+            $raw = & $mpkBin release-hash $FilePath
+            if ($LASTEXITCODE -ne 0) { throw "mpk release-hash failed for $FilePath" }
+            return ($raw | ConvertFrom-Json)
+          }
+
+          $hSetup = Get-ReleaseHash $setupPath
+          $hZip   = Get-ReleaseHash $zipPath
+          $hExe   = Get-ReleaseHash $exePath
+          $hCli   = Get-ReleaseHash $cliPath
+
+          $notesViLines = @(
+            '- Giao diện MinDesign v3.2 Pro Workstation không viền kính mờ xuyên thấu Windows 11 thật (DX12 DirectComposition + WS_EX_NOREDIRECTIONBITMAP).'
+            '- Lớp bảo vệ cửa sổ không viền WM_STYLECHANGING ngăn hoàn toàn bóng nút _ [] x mặc định của Windows khi phóng to, khôi phục hay kéo Aero Snap.'
+            '- Đưa toàn bộ 5 chế độ hiển thị, thanh trượt Độ mờ nền & Độ đục Dock vào Cài đặt để giữ không gian làm việc gọn gàng tuyệt đối.'
+            '- Bảo toàn 100% lõi nén đa nhân Rust (ZIP/7z/RAR/TAR.ZST/ISO/.mpk v2), sửa vỡ font Tiếng Việt/CJK, xem trước 0 tệp rác từ RAM và Tự động Cập nhật Ed25519 v2.'
+          )
+          $notesEnLines = @(
+            '- MinDesign v3.2 Pro Workstation borderless UI with true Windows 11 see-through frosted glass (DX12 DirectComposition + WS_EX_NOREDIRECTIONBITMAP).'
+            '- Win32 WM_STYLECHANGING frameless guard preventing ghost native caption buttons across maximize, restore, minimize, and Aero Snap.'
+            '- Moved all 5 glass modes, Backdrop Frost, and Dock Opacity controls into Settings for a clean main workspace.'
+            '- Preserves 100% multi-core Rust archiving (ZIP/7z/RAR/TAR.ZST/ISO/.mpk v2), Vietnamese/CJK encoding repair, zero-disk RAM preview, and Ed25519 v2 signed OTA updates.'
+          )
+          $notesVi = $notesViLines -join "`n"
+          $notesEn = $notesEnLines -join "`n"
+
+          $baseDl = "https://github.com/$repo/releases/download/$tag"
+          $nowUtc = [DateTime]::UtcNow
+          $publishedAt = $nowUtc.ToString("yyyy-MM-ddTHH:mm:ssZ")
+          $expiresAt = $nowUtc.AddDays(180).ToString("yyyy-MM-ddTHH:mm:ssZ")
+
+          $manifestObj = [ordered]@{
+            schemaVersion       = 2
+            keyId               = "main-2026"
+            version             = $ver
+            publishedAt         = $publishedAt
+            expiresAt           = $expiresAt
+            minSupportedVersion = "0.2.2"
+            releaseUrl          = "https://github.com/$repo/releases/tag/$tag"
+            notesVi             = $notesVi
+            notesEn             = $notesEn
+            artifacts           = [ordered]@{
+              windowsX64Setup       = [ordered]@{
+                url       = "$baseDl/$setupName"
+                fileName  = $setupName
+                sha256    = $hSetup.sha256
+                blake3    = $hSetup.blake3
+                sizeBytes = [int64]$hSetup.sizeBytes
+              }
+              windowsX64PortableZip = [ordered]@{
+                url       = "$baseDl/$zipName"
+                fileName  = $zipName
+                sha256    = $hZip.sha256
+                blake3    = $hZip.blake3
+                sizeBytes = [int64]$hZip.sizeBytes
+              }
+              windowsX64PortableExe = [ordered]@{
+                url       = "$baseDl/MinPack.exe"
+                fileName  = "MinPack.exe"
+                sha256    = $hExe.sha256
+                blake3    = $hExe.blake3
+                sizeBytes = [int64]$hExe.sizeBytes
+              }
+              windowsX64CliExe      = [ordered]@{
+                url       = "$baseDl/mpk.exe"
+                fileName  = "mpk.exe"
+                sha256    = $hCli.sha256
+                blake3    = $hCli.blake3
+                sizeBytes = [int64]$hCli.sizeBytes
+              }
+            }
+          }
+
+          $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+          $manifestJsonPath = Join-Path $stageRoot "latest.json"
+          $manifestSigPath  = Join-Path $stageRoot "latest.json.sig"
+          [System.IO.File]::WriteAllText($manifestJsonPath, ($manifestObj | ConvertTo-Json -Depth 6), $utf8NoBom)
+
+          $tmpKeyPath = Join-Path $env:RUNNER_TEMP "minpack-release.key"
+          try {
+            [System.IO.File]::WriteAllText($tmpKeyPath, $env:MINPACK_RELEASE_SIGNING_KEY.Trim(), [System.Text.Encoding]::ASCII)
+            & $mpkBin release-sign --manifest $manifestJsonPath --key $tmpKeyPath --out $manifestSigPath
+            if ($LASTEXITCODE -ne 0) { throw "mpk release-sign failed (exit code $LASTEXITCODE)" }
+          } finally {
+            if (Test-Path $tmpKeyPath) { Remove-Item -Force $tmpKeyPath -ErrorAction SilentlyContinue }
+          }
+
+          $sumsLines = @(
+            "$($hSetup.sha256)  $setupName",
+            "$($hZip.sha256)  $zipName",
+            "$($hExe.sha256)  MinPack.exe",
+            "$($hCli.sha256)  mpk.exe"
+          )
+          $sumsPath = Join-Path $stageRoot "SHA256SUMS.txt"
+          [System.IO.File]::WriteAllText($sumsPath, ($sumsLines -join "`n") + "`n", [System.Text.Encoding]::ASCII)
+
+          $bt = [char]96
+          $fence = "$bt$bt$bt"
+          $releaseLines = @(
+            "## MinPack $tag — VisionOS Pro Workstation (Pure Rust Iced 0.14 · DirectX 12)"
+            ''
+            '### Điểm nổi bật (Tiếng Việt)'
+            $notesVi
+            ''
+            '### Highlights (English)'
+            $notesEn
+            ''
+            '---'
+            ''
+            '### Tải xuống (Windows 10/11 64-bit)'
+            ("- **${bt}${setupName}${bt}** *(Khuyên dùng — 0 UAC, 1 tệp thuần Rust)*: Bộ cài đặt & gỡ cài đặt an toàn kèm File Associations, Windows 11 Sparse Package và hỗ trợ cập nhật tự động.")
+            ("- **${bt}${zipName}${bt}**: Bộ Portable đầy đủ (${bt}MinPack.exe${bt}, ${bt}mpk.exe${bt}, ${bt}minpack_shell_win.dll${bt}, ${bt}AppxManifest.xml${bt}, ${bt}register-win11-shell.ps1${bt}).")
+            ("- **${bt}MinPack.exe${bt}** & **${bt}mpk.exe${bt}**: Tệp chạy độc lập.")
+            ("- **${bt}latest.json${bt}** + **${bt}latest.json.sig${bt}**: Manifest Ed25519 v2 (${bt}schemaVersion: 2${bt}, ${bt}SHA-256 + BLAKE3${bt}) cho hệ thống Tự động Cập nhật trong ứng dụng.")
+            ''
+            '### SHA-256 Checksums'
+            "${fence}text"
+            ($sumsLines -join "`n")
+            "${fence}"
+          )
+          [System.IO.File]::WriteAllText((Join-Path $stageRoot "RELEASE_NOTES.md"), ($releaseLines -join "`n") + "`n", $utf8NoBom)
+
+      - name: Publish GitHub Release Atomically
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ver = "${{ steps.ver.outputs.version }}"
+          $tag = "${{ steps.ver.outputs.tag }}"
+          $stageRoot = Join-Path (Get-Location) "dist-release"
+          $title = "MinPack $tag — VisionOS Pro Workstation (Pure Rust Iced 0.14)"
+          $notesFile = Join-Path $stageRoot "RELEASE_NOTES.md"
+          $assets = @(
+            (Join-Path $stageRoot "MinPack_${ver}_x64-setup.exe"),
+            (Join-Path $stageRoot "MinPack-v${ver}-windows-x64-portable.zip"),
+            (Join-Path $stageRoot "MinPack.exe"),
+            (Join-Path $stageRoot "mpk.exe"),
+            (Join-Path $stageRoot "latest.json"),
+            (Join-Path $stageRoot "latest.json.sig"),
+            (Join-Path $stageRoot "SHA256SUMS.txt")
+          )
+
+          $ErrorActionPreference = "Continue"
+          gh release view $tag *> $null
+          $exists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = "Stop"
+
+          if (-not $exists) {
+            gh release create $tag --title $title --notes-file $notesFile --draft
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+          $uploaded = $false
+          for ($attempt = 1; $attempt -le 4; $attempt++) {
+            $ErrorActionPreference = "Continue"
+            gh release upload $tag $assets --clobber
+            $rc = $LASTEXITCODE
+            $ErrorActionPreference = "Stop"
+            if ($rc -eq 0) { $uploaded = $true; break }
+            Write-Host "Upload retry $attempt..." -ForegroundColor Yellow
+            Start-Sleep -Seconds 3
+          }
+          if (-not $uploaded) { throw "gh release upload failed after retries!" }
+
+          gh release edit $tag --title $title --notes-file $notesFile --draft=false --latest
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

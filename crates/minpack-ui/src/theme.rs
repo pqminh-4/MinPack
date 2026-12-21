@@ -1,11 +1,14 @@
-//! Design system & 4 Native Iced 0.14 Theme Presets with true Windows 11 Mica translucency:
-//! 1. CosmicAurora   (COSMIC × Iced Dark Frosted)
-//! 2. ObsidianPrism  (Obsidian × Live WGSL Refraction)
-//! 3. SwissPorcelain (Braun × Crisp Light Editorial)
-//! 4. HyperionVault  (Dual-Pane Commander × Argon2id Gold)
+//! MinDesign v3.2 Option 3 — Pro Workstation Theme & Styling Primitives for MinPack.
+//!
+//! Signature Palette: **Hyperion Gold-Violet** (`#A855F7 -> #F59E0B -> #818CF8`) atop
+//! VisionOS Frosted Glass (`VisionGlass` default) with full support for all 5 `ThemeMode`s
+//! (`VisionGlass`, `VisionGlassLight`, `ObsidianAurora`, `LuminousPearl`, `OpticalLite`)
+//! and all 4 legacy `ThemePreset` accents (`CosmicAurora`, `ObsidianPrism`, `SwissPorcelain`, `HyperionVault`).
 
+use iced::gradient::Linear;
 use iced::widget::{button, container, scrollable, text_editor, text_input};
-use iced::{Background, Border, Color, Shadow, Theme, Vector};
+use iced::{Background, Border, Color, Gradient, Radians, Shadow, Theme, Vector};
+use minstudio_ui::StudioTheme;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ThemePreset {
@@ -35,7 +38,7 @@ impl ThemePreset {
 
     pub fn name(self) -> &'static str {
         match self {
-            Self::CosmicAurora => "COSMIC Aurora",
+            Self::CosmicAurora => "Hyperion Workstation",
             Self::ObsidianPrism => "Obsidian Prism",
             Self::SwissPorcelain => "Swiss Porcelain",
             Self::HyperionVault => "Hyperion Vault",
@@ -81,165 +84,124 @@ impl ThemePreset {
         }
     }
 
-    pub fn palette(self) -> Palette {
-        self.palette_with_backdrop(false)
+    /// Resolves the unified MinDesign v3.2 [`StudioTheme`] for MinPack.
+    /// Default & Prism presets showcase MinPack's signature **Hyperion Gold-Violet**
+    /// (`#A855F7 -> #F59E0B -> #818CF8`), while `HyperionVault` accentuates Obsidian Gold.
+    pub fn studio_theme_with_glass(
+        self,
+        mode: minstudio_ui::ThemeMode,
+        backdrop: minstudio_ui::BackdropStatus,
+        glass: minstudio_ui::GlassSettings,
+    ) -> StudioTheme {
+        let mood = match self {
+            Self::CosmicAurora => None, // Signature Hyperion Gold-Violet (#A855F7 -> #F59E0B -> #818CF8)
+            Self::ObsidianPrism => None, // Signature Hyperion Gold-Violet
+            Self::SwissPorcelain => None,
+            Self::HyperionVault => Some(minstudio_ui::MoodId::ObsidianGold),
+        };
+        StudioTheme::with_glass(minstudio_ui::AppId::MinPack, mode, mood, backdrop, glass)
     }
 
-    /// When `translucent` is true (Windows 11 Mica / Win10 Acrylic confirmed active),
-    /// window background layers use refined alpha so desktop Mica shows through cleanly.
-    pub fn palette_with_backdrop(self, translucent: bool) -> Palette {
-        let mut p = match self {
-            Self::CosmicAurora => Palette {
-                window_bg: hex(0x0B0F18),
-                topbar_bg: hex(0x101623),
-                subbar_bg: hex(0x0D121D),
-                sidebar_bg: hex(0x0D131F),
-                surface: hex(0x121826),
-                surface_elevated: hex(0x172031),
-                card_bg: hex(0x141C2B),
-                input_bg: hex(0x0B1019),
-                border: rgba(255, 255, 255, 0.10),
-                border_subtle: rgba(255, 255, 255, 0.06),
-                text_primary: hex(0xECF2FA),
-                text_secondary: hex(0xB4C2D6),
-                text_muted: hex(0x75869E),
-                accent: hex(0x56D4E0),
-                accent_alt: hex(0x2563EB),
-                accent_soft: rgba(86, 212, 224, 0.17),
-                accent_border: rgba(86, 212, 224, 0.42),
-                accent_fg: hex(0x05161B),
-                success: hex(0x3DD68C),
-                success_soft: rgba(61, 214, 140, 0.13),
-                warning: hex(0xF5B942),
-                warning_soft: rgba(245, 185, 66, 0.15),
-                danger: hex(0xFB7185),
-                danger_soft: rgba(251, 113, 133, 0.14),
-                purple: hex(0xA78BFA),
-                blue: hex(0x38BDF8),
-                row_hover: rgba(255, 255, 255, 0.055),
-                statusbar_bg: hex(0x080B12),
-                is_dark: true,
-            },
-            Self::ObsidianPrism => Palette {
-                window_bg: hex(0x080A10),
-                topbar_bg: hex(0x0D1019),
-                subbar_bg: hex(0x0B0D15),
-                sidebar_bg: hex(0x090B11),
-                surface: rgba(14, 17, 27, 0.84),
-                surface_elevated: hex(0x151A29),
-                card_bg: rgba(18, 22, 35, 0.84),
-                input_bg: rgba(9, 11, 18, 0.86),
-                border: rgba(255, 255, 255, 0.11),
-                border_subtle: rgba(255, 255, 255, 0.06),
-                text_primary: hex(0xEEF2FA),
-                text_secondary: hex(0xB8C3D9),
-                text_muted: hex(0x707D96),
-                accent: hex(0x818CF8),
-                accent_alt: hex(0x38BDF8),
-                accent_soft: rgba(129, 140, 248, 0.18),
-                accent_border: rgba(129, 140, 248, 0.44),
-                accent_fg: hex(0x060812),
-                success: hex(0x34D399),
-                success_soft: rgba(52, 211, 153, 0.14),
-                warning: hex(0xF5B942),
-                warning_soft: rgba(245, 185, 66, 0.15),
-                danger: hex(0xFB7185),
-                danger_soft: rgba(251, 113, 133, 0.14),
-                purple: hex(0xC084FC),
-                blue: hex(0x38BDF8),
-                row_hover: rgba(255, 255, 255, 0.05),
-                statusbar_bg: hex(0x06070C),
-                is_dark: true,
-            },
-            Self::SwissPorcelain => Palette {
-                window_bg: hex(0xF4F6FA),
-                topbar_bg: hex(0xFFFFFF),
-                subbar_bg: hex(0xF7F9FC),
-                sidebar_bg: hex(0xF2F5FA),
-                surface: hex(0xFFFFFF),
-                surface_elevated: hex(0xF8FAFD),
-                card_bg: hex(0xFFFFFF),
-                input_bg: hex(0xF0F3F8),
-                border: hex(0xDDE3EE),
-                border_subtle: hex(0xEAEEF5),
-                text_primary: hex(0x0F131A),
-                text_secondary: hex(0x3A4558),
-                text_muted: hex(0x6E7A90),
-                accent: hex(0xFF4A1C),
-                accent_alt: hex(0x1A6BFF),
-                accent_soft: hex(0xEDF4FF),
-                accent_border: hex(0x9BC2FF),
-                accent_fg: hex(0xFFFFFF),
-                success: hex(0x0F7A4D),
-                success_soft: hex(0xE8F8F0),
-                warning: hex(0xC77700),
-                warning_soft: hex(0xFFF4E0),
-                danger: hex(0xD9380E),
-                danger_soft: hex(0xFFF1EC),
-                purple: hex(0x7C3AED),
-                blue: hex(0x1A6BFF),
-                row_hover: hex(0xF3F6FB),
-                statusbar_bg: hex(0xFFFFFF),
-                is_dark: false,
-            },
-            Self::HyperionVault => Palette {
-                window_bg: hex(0x0A0D14),
-                topbar_bg: hex(0x10141F),
-                subbar_bg: hex(0x0D111A),
-                sidebar_bg: hex(0x0B0E16),
-                surface: hex(0x0F131E),
-                surface_elevated: hex(0x171D2C),
-                card_bg: hex(0x131824),
-                input_bg: hex(0x090C12),
-                border: rgba(255, 255, 255, 0.10),
-                border_subtle: rgba(255, 255, 255, 0.06),
-                text_primary: hex(0xEFF3FA),
-                text_secondary: hex(0xBCC6D8),
-                text_muted: hex(0x77849B),
-                accent: hex(0xF5B942),
-                accent_alt: hex(0x8B7CFF),
-                accent_soft: rgba(245, 185, 66, 0.16),
-                accent_border: rgba(245, 185, 66, 0.44),
-                accent_fg: hex(0x160F02),
-                success: hex(0x34D399),
-                success_soft: rgba(52, 211, 153, 0.14),
-                warning: hex(0xF5B942),
-                warning_soft: rgba(245, 185, 66, 0.16),
-                danger: hex(0xFB7185),
-                danger_soft: rgba(251, 113, 133, 0.15),
-                purple: hex(0x8B7CFF),
-                blue: hex(0x38BDF8),
-                row_hover: rgba(255, 255, 255, 0.055),
-                statusbar_bg: hex(0x07090F),
-                is_dark: true,
-            },
+    /// Derives a cohesive Option 3 Pro Workstation [`Palette`] directly from [`StudioTheme`]
+    /// so every canvas chart, virtual table, and modal respects all 5 `ThemeMode`s and live `GlassSettings`.
+    pub fn palette_from_studio(self, st: StudioTheme) -> Palette {
+        let is_dark = st.is_dark;
+        let is_lite = st.is_lite;
+        let frost = st.glass.backdrop_frost.clamp(0.0, 1.0);
+        let dense_frost = st.glass.menu_expanded_frost.clamp(0.72, 0.96);
+
+        let (accent, accent_alt, purple, blue) = if is_dark {
+            match self {
+                Self::CosmicAurora => (
+                    st.accent_from,
+                    st.accent_lobe3,
+                    hex(0xA855F7),
+                    hex(0x38BDF8),
+                ),
+                Self::ObsidianPrism => (hex(0x818CF8), hex(0xA855F7), hex(0xC084FC), hex(0x38BDF8)),
+                Self::HyperionVault => (hex(0xF59E0B), hex(0xA855F7), hex(0x818CF8), hex(0x38BDF8)),
+                Self::SwissPorcelain => (
+                    st.accent_from,
+                    st.accent_lobe3,
+                    hex(0xA855F7),
+                    hex(0x38BDF8),
+                ),
+            }
+        } else {
+            match self {
+                Self::SwissPorcelain => {
+                    (hex(0x7E22CE), hex(0x4F46E5), hex(0x7C3AED), hex(0x0284C7))
+                }
+                Self::HyperionVault => (hex(0xB45309), hex(0x7E22CE), hex(0x6D28D9), hex(0x0284C7)),
+                _ => (
+                    st.accent_text,
+                    st.accent_lobe3,
+                    hex(0x7C3AED),
+                    hex(0x0284C7),
+                ),
+            }
         };
 
-        if translucent {
-            let win_a = if p.is_dark { 0.76 } else { 0.80 };
-            let bar_a = if p.is_dark { 0.82 } else { 0.88 };
-            p.window_bg = with_alpha(p.window_bg, win_a);
-            p.topbar_bg = with_alpha(p.topbar_bg, bar_a);
-            p.subbar_bg = with_alpha(p.subbar_bg, win_a);
-            p.sidebar_bg = with_alpha(p.sidebar_bg, win_a);
-            p.statusbar_bg = with_alpha(p.statusbar_bg, bar_a);
-        }
-        p
-    }
+        let pane_alpha = if is_lite {
+            1.0
+        } else if st.is_translucent && st.backdrop_active {
+            if is_dark {
+                (0.56 + frost * 0.28).clamp(0.50, 0.88)
+            } else {
+                (0.72 + frost * 0.20).clamp(0.68, 0.94)
+            }
+        } else if is_dark {
+            0.84
+        } else {
+            0.88
+        };
 
-    pub fn iced_theme(self) -> Theme {
-        let p = self.palette();
-        Theme::custom(
-            self.name().to_string(),
-            iced::theme::Palette {
-                background: p.window_bg,
-                text: p.text_primary,
-                primary: p.accent,
-                success: p.success,
-                warning: p.warning,
-                danger: p.danger,
+        let card_surface = if is_dark {
+            Color::from_rgba(0.063, 0.086, 0.157, (pane_alpha + 0.06).min(0.95))
+        } else {
+            Color::from_rgba(1.0, 1.0, 1.0, (pane_alpha + 0.06).min(0.97))
+        };
+
+        let elevated_surface = if is_dark {
+            Color::from_rgba(0.067, 0.094, 0.173, dense_frost)
+        } else {
+            Color::from_rgba(0.988, 0.994, 1.0, dense_frost)
+        };
+
+        let input_surface = if is_dark {
+            Color::from_rgba(0.031, 0.047, 0.094, if is_lite { 1.0 } else { 0.72 })
+        } else {
+            Color::from_rgba(0.918, 0.945, 0.988, if is_lite { 1.0 } else { 0.78 })
+        };
+
+        Palette {
+            window_bg: if st.is_translucent && st.backdrop_active {
+                Color::TRANSPARENT
+            } else {
+                st.canvas
             },
-        )
+            surface_elevated: elevated_surface,
+            card_bg: card_surface,
+            input_bg: input_surface,
+            border: st.border_strong,
+            border_subtle: st.border_hairline,
+            text_primary: st.text_primary,
+            text_secondary: st.text_secondary,
+            text_muted: st.text_muted,
+            accent,
+            accent_alt,
+            accent_soft: with_alpha(accent, if is_dark { 0.20 } else { 0.13 }),
+            accent_border: with_alpha(accent, if is_dark { 0.56 } else { 0.42 }),
+            success: st.ok,
+            success_soft: st.ok_bg,
+            warning: st.warn,
+            danger: st.danger,
+            danger_soft: st.danger_bg,
+            purple,
+            blue,
+            row_hover: st.surface_subtle,
+            is_dark,
+        }
     }
 }
 
@@ -275,10 +237,6 @@ impl LayoutMode {
 #[derive(Debug, Clone, Copy)]
 pub struct Palette {
     pub window_bg: Color,
-    pub topbar_bg: Color,
-    pub subbar_bg: Color,
-    pub sidebar_bg: Color,
-    pub surface: Color,
     pub surface_elevated: Color,
     pub card_bg: Color,
     pub input_bg: Color,
@@ -291,17 +249,14 @@ pub struct Palette {
     pub accent_alt: Color,
     pub accent_soft: Color,
     pub accent_border: Color,
-    pub accent_fg: Color,
     pub success: Color,
     pub success_soft: Color,
     pub warning: Color,
-    pub warning_soft: Color,
     pub danger: Color,
     pub danger_soft: Color,
     pub purple: Color,
     pub blue: Color,
     pub row_hover: Color,
-    pub statusbar_bg: Color,
     pub is_dark: bool,
 }
 
@@ -321,17 +276,249 @@ pub fn with_alpha(c: Color, a: f32) -> Color {
     Color { a, ..c }
 }
 
-pub fn bar_style(bg: Color, border_color: Color) -> impl Fn(&Theme) -> container::Style {
-    move |_| container::Style {
-        background: Some(Background::Color(bg)),
-        border: Border {
-            color: border_color,
-            width: 1.0,
-            radius: 0.0.into(),
-        },
-        ..Default::default()
+// ============================================================================
+// MinDesign v3.2 Option 3 — Pro Workstation Surface & Control Styles
+// ============================================================================
+
+/// High-contrast frosted glass multi-pane frame for the Center Stage (Miller columns, Treemap, Editorial, Dual-Pane).
+pub fn workstation_pane_style(st: StudioTheme, radius: f32) -> impl Fn(&Theme) -> container::Style {
+    move |_| {
+        let frost = st.glass.backdrop_frost.clamp(0.0, 1.0);
+        let bg = if st.is_lite {
+            Background::Color(st.surface_card)
+        } else if st.is_dark {
+            let top_a = (0.52 + frost * 0.24).clamp(0.46, 0.84);
+            let mid_a = (0.64 + frost * 0.22).clamp(0.58, 0.90);
+            let bot_a = (0.74 + frost * 0.18).clamp(0.68, 0.94);
+            Background::Gradient(Gradient::Linear(
+                Linear::new(Radians(2.60))
+                    .add_stop(0.0, Color::from_rgba(0.082, 0.110, 0.204, top_a))
+                    .add_stop(0.42, Color::from_rgba(0.047, 0.067, 0.129, mid_a))
+                    .add_stop(1.0, Color::from_rgba(0.031, 0.047, 0.094, bot_a)),
+            ))
+        } else {
+            let top_a = (0.80 + frost * 0.14).clamp(0.76, 0.96);
+            let bot_a = (0.68 + frost * 0.20).clamp(0.64, 0.92);
+            Background::Gradient(Gradient::Linear(
+                Linear::new(Radians(2.60))
+                    .add_stop(0.0, Color::from_rgba(1.0, 1.0, 1.0, top_a))
+                    .add_stop(1.0, Color::from_rgba(0.945, 0.968, 1.0, bot_a)),
+            ))
+        };
+
+        container::Style {
+            text_color: Some(st.text_primary),
+            background: Some(bg),
+            border: Border {
+                color: if st.is_lite {
+                    st.border_strong
+                } else if st.is_dark {
+                    Color::from_rgba(0.72, 0.64, 1.0, 0.22)
+                } else {
+                    st.border_strong
+                },
+                width: 1.0,
+                radius: radius.into(),
+            },
+            shadow: if st.is_lite {
+                Shadow::default()
+            } else {
+                Shadow {
+                    color: Color::from_rgba(0.0, 0.0, 0.0, if st.is_dark { 0.44 } else { 0.10 }),
+                    offset: Vector::new(0.0, 12.0),
+                    blur_radius: 28.0,
+                }
+            },
+            snap: true,
+        }
     }
 }
+
+/// Dense inner card inside the Right Telemetry Inspector or Left Workstation Dock.
+pub fn workstation_subcard_style(
+    st: StudioTheme,
+    radius: f32,
+) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        text_color: Some(st.text_primary),
+        background: Some(Background::Color(if st.is_lite {
+            st.surface_inset
+        } else if st.is_dark {
+            Color::from_rgba(0.031, 0.047, 0.098, 0.68)
+        } else {
+            Color::from_rgba(0.925, 0.952, 0.992, 0.72)
+        })),
+        border: Border {
+            color: st.border_hairline,
+            width: 1.0,
+            radius: radius.into(),
+        },
+        shadow: Shadow::default(),
+        snap: true,
+    }
+}
+
+/// Hyperion Gold-Violet (`#A855F7 -> #F59E0B`) luminous gradient pill CTA button.
+pub fn workstation_cta_button(
+    st: StudioTheme,
+    radius: f32,
+) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| {
+        let disabled = matches!(status, button::Status::Disabled);
+        let hovered = matches!(status, button::Status::Hovered);
+        let pressed = matches!(status, button::Status::Pressed);
+
+        let bg = if disabled {
+            Background::Color(with_alpha(st.accent_from, 0.30))
+        } else if hovered {
+            let grad = Linear::new(Radians(1.57))
+                .add_stop(0.0, Color::from_rgb(0.71, 0.42, 0.99))
+                .add_stop(1.0, Color::from_rgb(0.99, 0.70, 0.16));
+            Background::Gradient(Gradient::Linear(grad))
+        } else if pressed {
+            Background::Color(st.accent_from)
+        } else {
+            let grad = Linear::new(Radians(1.57))
+                .add_stop(0.0, st.accent_from)
+                .add_stop(1.0, st.accent_to);
+            Background::Gradient(Gradient::Linear(grad))
+        };
+
+        button::Style {
+            background: Some(bg),
+            text_color: if disabled {
+                st.text_muted
+            } else {
+                Color::from_rgb(0.985, 0.988, 1.0)
+            },
+            border: Border {
+                color: if disabled {
+                    st.border_hairline
+                } else {
+                    Color::from_rgba(1.0, 1.0, 1.0, if st.is_dark { 0.42 } else { 0.55 })
+                },
+                width: 1.0,
+                radius: radius.into(),
+            },
+            shadow: if disabled || pressed || st.is_lite {
+                Shadow::default()
+            } else {
+                Shadow {
+                    color: with_alpha(st.accent_from, if hovered { 0.55 } else { 0.36 }),
+                    offset: Vector::new(0.0, 6.0),
+                    blur_radius: if hovered { 22.0 } else { 16.0 },
+                }
+            },
+            snap: true,
+        }
+    }
+}
+
+/// Pro Workstation row button:
+/// - Active directory (`parent_active` or selected dir) -> luminous Hyperion Violet border/fill
+/// - Selected file (`selected && amber_file_highlight`) -> luminous Hyperion Amber-Gold border/fill
+pub fn workstation_row_button(
+    st: StudioTheme,
+    selected: bool,
+    amber_file_highlight: bool,
+    parent_active: bool,
+    radius: f32,
+) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| {
+        let hovered = matches!(status, button::Status::Hovered);
+        let pressed = matches!(status, button::Status::Pressed);
+
+        let (bg, border_col, fg, bw) = if selected && amber_file_highlight {
+            (
+                with_alpha(st.accent_to, if st.is_dark { 0.18 } else { 0.16 }),
+                with_alpha(st.accent_to, if st.is_dark { 0.78 } else { 0.65 }),
+                st.text_primary,
+                1.2,
+            )
+        } else if selected || parent_active {
+            (
+                with_alpha(st.accent_from, if st.is_dark { 0.22 } else { 0.14 }),
+                with_alpha(st.accent_from, if st.is_dark { 0.75 } else { 0.55 }),
+                st.text_primary,
+                1.2,
+            )
+        } else if pressed {
+            (st.accent_soft, st.accent_border, st.text_primary, 1.0)
+        } else if hovered {
+            (st.surface_subtle, st.border_hairline, st.text_primary, 1.0)
+        } else {
+            (
+                if st.is_dark {
+                    Color::from_rgba(1.0, 1.0, 1.0, 0.022)
+                } else {
+                    Color::from_rgba(0.05, 0.10, 0.22, 0.025)
+                },
+                Color::from_rgba(
+                    if st.is_dark { 1.0 } else { 0.05 },
+                    if st.is_dark { 1.0 } else { 0.10 },
+                    if st.is_dark { 1.0 } else { 0.25 },
+                    if st.is_dark { 0.06 } else { 0.07 },
+                ),
+                st.text_secondary,
+                1.0,
+            )
+        };
+
+        button::Style {
+            background: Some(Background::Color(bg)),
+            text_color: fg,
+            border: Border {
+                color: border_col,
+                width: bw,
+                radius: radius.into(),
+            },
+            shadow: Shadow::default(),
+            snap: true,
+        }
+    }
+}
+
+/// Active icon orb inside Pinned Left Dock (Hyperion Violet -> Amber gradient when active).
+pub fn dock_icon_orb_style(
+    st: StudioTheme,
+    accent: Color,
+    active: bool,
+) -> impl Fn(&Theme) -> container::Style {
+    move |_| {
+        let bg = if active {
+            st.signature_gradient()
+        } else {
+            Background::Color(with_alpha(accent, if st.is_dark { 0.16 } else { 0.13 }))
+        };
+        container::Style {
+            text_color: Some(if active { Color::WHITE } else { accent }),
+            background: Some(bg),
+            border: Border {
+                color: if active {
+                    Color::from_rgba(1.0, 1.0, 1.0, 0.45)
+                } else {
+                    with_alpha(accent, 0.34)
+                },
+                width: 1.0,
+                radius: 10.0.into(),
+            },
+            shadow: if active && !st.is_lite {
+                Shadow {
+                    color: with_alpha(st.accent_from, 0.40),
+                    offset: Vector::new(0.0, 4.0),
+                    blur_radius: 12.0,
+                }
+            } else {
+                Shadow::default()
+            },
+            snap: true,
+        }
+    }
+}
+
+// ============================================================================
+// Standard Shared Widget Styles (Palette-Compatible Across All 5 ThemeModes)
+// ============================================================================
 
 pub fn surface_style(
     bg: Color,
@@ -349,66 +536,64 @@ pub fn surface_style(
     }
 }
 
-pub fn elevated_card_style(p: Palette, radius: f32) -> impl Fn(&Theme) -> container::Style {
-    move |_| container::Style {
-        background: Some(Background::Color(p.card_bg)),
-        border: Border {
-            color: p.border,
-            width: 1.0,
-            radius: radius.into(),
-        },
-        shadow: Shadow {
-            color: if p.is_dark {
-                rgba(0, 0, 0, 0.34)
-            } else {
-                rgba(15, 23, 42, 0.07)
-            },
-            offset: Vector::new(0.0, 4.0),
-            blur_radius: 14.0,
-        },
-        ..Default::default()
-    }
-}
-
 pub fn modal_card_style(p: Palette) -> impl Fn(&Theme) -> container::Style {
     move |_| container::Style {
+        text_color: Some(p.text_primary),
         background: Some(Background::Color(p.surface_elevated)),
         border: Border {
             color: p.accent_border,
-            width: 1.2,
-            radius: 15.0.into(),
+            width: 1.25,
+            radius: 20.0.into(),
         },
         shadow: Shadow {
-            color: rgba(0, 0, 0, 0.65),
-            offset: Vector::new(0.0, 18.0),
-            blur_radius: 44.0,
+            color: rgba(0, 0, 0, if p.is_dark { 0.68 } else { 0.24 }),
+            offset: Vector::new(0.0, 20.0),
+            blur_radius: 48.0,
         },
-        ..Default::default()
+        snap: true,
     }
 }
 
 pub fn primary_button(p: Palette, radius: f32) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_, status| {
-        let bg = match status {
-            button::Status::Hovered => with_alpha(p.accent, 0.90),
-            button::Status::Pressed => with_alpha(p.accent, 0.78),
-            button::Status::Disabled => with_alpha(p.accent, 0.38),
-            _ => p.accent,
+        let disabled = matches!(status, button::Status::Disabled);
+        let bg = if disabled {
+            Background::Color(with_alpha(p.accent, 0.34))
+        } else if matches!(status, button::Status::Hovered) {
+            let grad = Linear::new(Radians(1.57))
+                .add_stop(0.0, p.accent)
+                .add_stop(1.0, p.warning);
+            Background::Gradient(Gradient::Linear(grad))
+        } else if matches!(status, button::Status::Pressed) {
+            Background::Color(with_alpha(p.accent, 0.85))
+        } else {
+            let grad = Linear::new(Radians(1.57))
+                .add_stop(0.0, p.accent)
+                .add_stop(1.0, p.warning);
+            Background::Gradient(Gradient::Linear(grad))
         };
         button::Style {
-            background: Some(Background::Color(bg)),
-            text_color: p.accent_fg,
+            background: Some(bg),
+            text_color: if disabled {
+                p.text_muted
+            } else {
+                Color::from_rgb(0.985, 0.988, 1.0)
+            },
             border: Border {
-                color: with_alpha(Color::WHITE, if p.is_dark { 0.25 } else { 0.15 }),
+                color: with_alpha(Color::WHITE, if p.is_dark { 0.36 } else { 0.40 }),
                 width: 1.0,
                 radius: radius.into(),
             },
-            shadow: Shadow {
-                color: with_alpha(p.accent, 0.28),
-                offset: Vector::new(0.0, 3.0),
-                blur_radius: 12.0,
+            shadow: if disabled {
+                Shadow::default()
+            } else {
+                Shadow {
+                    color: with_alpha(p.accent, 0.34),
+                    offset: Vector::new(0.0, 5.0),
+                    blur_radius: 16.0,
+                }
             },
-            ..Default::default()
+            snap: true,
         }
     }
 }
@@ -438,8 +623,8 @@ pub fn ghost_button(p: Palette, radius: f32) -> impl Fn(&Theme, button::Status) 
         let bg = match status {
             button::Status::Hovered => p.surface_elevated,
             button::Status::Pressed => p.accent_soft,
-            button::Status::Disabled => with_alpha(p.card_bg, 0.45),
-            _ => p.card_bg,
+            button::Status::Disabled => with_alpha(p.card_bg, 0.40),
+            _ => p.row_hover,
         };
         button::Style {
             background: Some(Background::Color(bg)),
@@ -450,7 +635,7 @@ pub fn ghost_button(p: Palette, radius: f32) -> impl Fn(&Theme, button::Status) 
             border: Border {
                 color: match status {
                     button::Status::Hovered => p.accent_border,
-                    _ => p.border,
+                    _ => p.border_subtle,
                 },
                 width: 1.0,
                 radius: radius.into(),
@@ -468,9 +653,9 @@ pub fn seg_button(
     move |_, status| {
         let (bg, fg, border_col) = if active {
             (
-                if p.is_dark { p.accent_soft } else { p.surface },
-                if p.is_dark { p.accent } else { p.text_primary },
-                if p.is_dark { p.accent_border } else { p.border },
+                p.accent_soft,
+                if p.is_dark { p.text_primary } else { p.accent },
+                p.accent_border,
             )
         } else {
             (
@@ -504,20 +689,16 @@ pub fn row_button(
     move |_, status| {
         let (bg, border_col, fg) = if selected {
             (
-                p.accent_soft,
-                p.accent_border,
-                if p.is_dark {
-                    Color::WHITE
-                } else {
-                    p.text_primary
-                },
+                with_alpha(p.warning, if p.is_dark { 0.17 } else { 0.14 }),
+                with_alpha(p.warning, if p.is_dark { 0.68 } else { 0.55 }),
+                p.text_primary,
             )
         } else if parent_active {
-            (p.row_hover, p.border_subtle, p.text_primary)
+            (p.accent_soft, p.accent_border, p.text_primary)
         } else {
             let hover_bg = match status {
                 button::Status::Hovered => p.row_hover,
-                button::Status::Pressed => with_alpha(p.accent, 0.10),
+                button::Status::Pressed => p.accent_soft,
                 _ => Color::TRANSPARENT,
             };
             (hover_bg, Color::TRANSPARENT, p.text_secondary)
@@ -527,7 +708,7 @@ pub fn row_button(
             text_color: fg,
             border: Border {
                 color: border_col,
-                width: if selected || parent_active { 1.0 } else { 0.0 },
+                width: if selected || parent_active { 1.1 } else { 0.0 },
                 radius: radius.into(),
             },
             ..Default::default()
@@ -545,7 +726,7 @@ pub fn search_input_style(
             color: match status {
                 text_input::Status::Focused { .. } => p.accent,
                 text_input::Status::Hovered => p.accent_border,
-                _ => p.border,
+                _ => p.border_subtle,
             },
             width: 1.0,
             radius: radius.into(),
@@ -576,13 +757,13 @@ pub fn slim_scrollable(p: Palette) -> impl Fn(&Theme, scrollable::Status) -> scr
         let mut s = scrollable::default(theme, status);
         s.vertical_rail.background = Some(Background::Color(Color::TRANSPARENT));
         s.vertical_rail.border = Border::default();
-        s.vertical_rail.scroller.background = Background::Color(with_alpha(p.text_muted, 0.28));
+        s.vertical_rail.scroller.background = Background::Color(with_alpha(p.text_muted, 0.30));
         s.vertical_rail.scroller.border = Border {
             radius: 4.0.into(),
             ..Default::default()
         };
         s.horizontal_rail.background = Some(Background::Color(Color::TRANSPARENT));
-        s.horizontal_rail.scroller.background = Background::Color(with_alpha(p.text_muted, 0.28));
+        s.horizontal_rail.scroller.background = Background::Color(with_alpha(p.text_muted, 0.30));
         s
     }
 }

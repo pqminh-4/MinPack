@@ -348,10 +348,24 @@ impl<M> canvas::Program<M> for AeadChunkStrip {
         for i in 0..blocks {
             let x = i as f32 * (bw + gap);
             let col = match self.state {
-                AeadVerifyVisual::Unverified => with_alpha(self.palette.text_muted, 0.28),
+                AeadVerifyVisual::Unverified => {
+                    if i % 3 == 0 {
+                        with_alpha(self.palette.warning, 0.42)
+                    } else if i % 3 == 1 {
+                        with_alpha(self.palette.accent, 0.45)
+                    } else {
+                        with_alpha(self.palette.accent_alt, 0.42)
+                    }
+                }
                 AeadVerifyVisual::Verified => {
                     if i < filled_blocks {
-                        with_alpha(self.palette.success, 0.90)
+                        if i % 4 == 0 {
+                            with_alpha(self.palette.warning, 0.92)
+                        } else if i % 2 == 0 {
+                            with_alpha(self.palette.accent, 0.92)
+                        } else {
+                            with_alpha(self.palette.success, 0.92)
+                        }
                     } else {
                         with_alpha(self.palette.text_muted, 0.22)
                     }
@@ -364,7 +378,8 @@ impl<M> canvas::Program<M> for AeadChunkStrip {
                     }
                 }
             };
-            frame.fill_rectangle(Point::new(x, 1.0), Size::new(bw, h), col);
+            let pill = Path::rounded_rectangle(Point::new(x, 1.0), Size::new(bw, h), 3.0.into());
+            frame.fill(&pill, col);
         }
 
         vec![frame.into_geometry()]

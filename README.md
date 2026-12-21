@@ -30,7 +30,7 @@
   - Tự nhận diện chế độ **Bản cài đặt 1 tệp thuần Rust (`MinPack_X.Y.Z_x64-setup.exe`, 0 UAC)** hoặc **Portable Swap** (tự sao lưu `.bak`, xử lý khóa DLL Explorer qua `.old` và tự rollback nếu lỗi).
   - Lưu bền vững cấu hình người dùng (Theme, Layout, VI/EN, `autoCheckUpdates`, bản bỏ qua) tại `%APPDATA%\MinPack\settings.json`.
 - **Tích hợp Windows 11**:
-  - Hiệu ứng nền **Windows 11 Mica** (`window-vibrancy`), kéo-thả kho nén trực tiếp vào cửa sổ, CLI đa nhân `mpk.exe`, bộ cài đặt thuần Rust 1-file (`minpack-setup`), và Windows 11 Explorer Context Menu COM DLL (`minpack_shell_win.dll` thực thi `IExplorerCommand`).
+  - Giao diện không viền **MinDesign v3.2 Pro Workstation** với kính mờ xuyên thấu **Windows 11 Acrylic / ClearGlass 0-Blur** (`DX12 DirectComposition` + `WS_EX_NOREDIRECTIONBITMAP`), kéo-thả kho nén trực tiếp vào cửa sổ, CLI đa nhân `mpk.exe`, bộ cài đặt thuần Rust 1-file (`minpack-setup`), phát hành tự động qua **GitHub Actions** kèm chữ ký **Ed25519 v2**, và Windows 11 Explorer Context Menu COM DLL (`minpack_shell_win.dll` thực thi `IExplorerCommand`).
 
 ## Lệnh phát triển & Đóng gói (100% Pure Rust)
 

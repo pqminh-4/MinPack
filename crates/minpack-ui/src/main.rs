@@ -155,7 +155,18 @@ fn main() -> iced::Result {
     let init_w = saved.window_width.unwrap_or(1380.0).clamp(1040.0, 3840.0);
     let init_h = saved.window_height.unwrap_or(840.0).clamp(680.0, 2160.0);
 
-    iced::application(
+    #[cfg(target_os = "windows")]
+    let platform_specific = window::settings::PlatformSpecific {
+        drag_and_drop: true,
+        skip_taskbar: false,
+        undecorated_shadow: true,
+        corner_preference: window::settings::platform::CornerPreference::Round,
+    };
+
+    #[cfg(not(target_os = "windows"))]
+    let platform_specific = window::settings::PlatformSpecific::default();
+
+    let mut app_builder = iced::application(
         move || MinPackApp::boot(startup.clone(), updated_from.clone()),
         MinPackApp::update,
         MinPackApp::view,
@@ -164,16 +175,25 @@ fn main() -> iced::Result {
     .theme(MinPackApp::iced_theme)
     .style(MinPackApp::style)
     .subscription(MinPackApp::subscription)
+    .default_font(minstudio_ui::fonts::UI_REGULAR)
     .window(window::Settings {
         size: Size::new(init_w, init_h),
         min_size: Some(Size::new(1040.0, 680.0)),
+        decorations: false,
+        resizable: true,
         transparent: true,
         exit_on_close_request: false,
         position: window::Position::Centered,
         icon: load_app_icon(),
+        platform_specific,
         ..Default::default()
-    })
-    .run()
+    });
+
+    for font_bytes in minstudio_ui::fonts::ALL_FONT_BYTES {
+        app_builder = app_builder.font(*font_bytes);
+    }
+
+    app_builder.run()
 }
 
 #[cfg(test)]
@@ -370,5 +390,84 @@ mod tests {
         assert!(matches!(app.modal, ActiveModal::None));
         assert!(app.unlock_password.is_empty());
         assert!(app.create_form.password.is_empty());
+    }
+
+    #[test]
+    fn pro_workstation_boot_dock_inspector_and_profiles_work() {
+        use crate::i18n::{Language, tr};
+        use crate::message::Message;
+        use crate::state::{ActiveModal, MinPackApp, StartupAction};
+        use crate::theme::LayoutMode;
+        use minpack_core::CreateFormat;
+        use minstudio_ui::{DOCK_METRICS, LayoutPreset, ThemeMode};
+
+        let (mut app, _) = MinPackApp::boot(StartupAction::OpenPaths(Vec::new()), None);
+
+        // Option 3 Pro Workstation: pinned expanded left dock + open right inspector + ~92% frost
+        assert_eq!(app.layout_preset, LayoutPreset::ProWorkstation);
+        assert!(app.dock.pinned);
+        assert_eq!(app.dock.width, DOCK_METRICS.expanded_width);
+        assert!(app.inspector_open);
+        assert!((app.glass.menu_expanded_frost - 0.92).abs() < 0.01);
+
+        // User can unpin and re-pin dock cleanly
+        let _ = app.update(Message::ToggleDockPin);
+        assert!(!app.dock.pinned);
+        let _ = app.update(Message::ToggleDockPin);
+        assert!(app.dock.pinned);
+
+        // Toggle right inspector
+        let _ = app.update(Message::ToggleInspector);
+        assert!(!app.inspector_open);
+        let _ = app.update(Message::ToggleInspector);
+        assert!(app.inspector_open);
+
+        // Quick compression profile opens Create modal with chosen format & level
+        let _ = app.update(Message::OpenQuickCompressProfile {
+            format: CreateFormat::SevenZ,
+            level: 9,
+        });
+        assert!(matches!(app.modal, ActiveModal::CreateArchive));
+        assert_eq!(app.create_form.format, CreateFormat::SevenZ);
+        assert_eq!(app.create_form.level, 9);
+
+        // All 4 hot-switch layouts + all 5 ThemeModes work without panicking
+        for layout in [
+            LayoutMode::MillerColumns,
+            LayoutMode::TreemapList,
+            LayoutMode::SwissEditorial,
+            LayoutMode::DualPane,
+        ] {
+            let _ = app.update(Message::SelectLayout(layout));
+            assert_eq!(app.layout, layout);
+        }
+        for mode in ThemeMode::ALL {
+            let _ = app.update(Message::SetGlassMode(mode));
+            assert_eq!(app.glass_mode, mode);
+            let _ = app.palette();
+            let _ = app.studio_theme();
+        }
+
+        // Bilingual parity for Option 3 Workstation labels
+        for lang in [Language::Vi, Language::En] {
+            let s = tr(lang);
+            for label in [
+                s.ws_workspace_hdr,
+                s.ws_vault_hdr,
+                s.ws_profiles_hdr,
+                s.ws_inspector_title,
+                s.ws_codec_breakdown,
+                s.ws_selected_meta,
+                s.ws_copy_hash,
+                s.ws_zip_slip_guard,
+                s.ws_stream_telemetry,
+                s.ws_workstation_specs,
+            ] {
+                assert!(
+                    !label.trim().is_empty(),
+                    "Empty workstation i18n label for {lang:?}"
+                );
+            }
+        }
     }
 }

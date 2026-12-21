@@ -16,7 +16,8 @@ use crate::views::icons;
 use iced::widget::{
     button, column, container, image, markdown, row, scrollable, space, text, text_editor,
 };
-use iced::{Alignment, ContentFit, Element, Font, Length};
+use iced::{Alignment, ContentFit, Element, Length};
+use minstudio_ui::fonts::{MONO_MEDIUM, UI_SEMIBOLD};
 
 fn map_language_to_syntect_ext(language: &str) -> &str {
     match language.to_ascii_lowercase().as_str() {
@@ -66,11 +67,8 @@ pub fn view_preview_body<'a>(app: &'a MinPackApp, compact: bool) -> Element<'a, 
             column![
                 icons::eye_icon(24.0, p.text_muted),
                 text(t.ram_preview_title)
-                    .size(12)
-                    .font(Font {
-                        weight: iced::font::Weight::Semibold,
-                        ..Font::DEFAULT
-                    })
+                    .size(11.5)
+                    .font(UI_SEMIBOLD)
                     .color(p.text_secondary),
                 text(t.ram_zero_junk).size(11).color(p.text_muted),
             ]
@@ -137,16 +135,16 @@ pub fn view_preview_body<'a>(app: &'a MinPackApp, compact: bool) -> Element<'a, 
 
             let meta_row = row![
                 text(format!("{original_width} × {original_height} px"))
-                    .size(11)
-                    .font(Font::MONOSPACE)
+                    .size(10.5)
+                    .font(MONO_MEDIUM)
                     .color(p.text_primary),
                 space::horizontal(),
                 text(format!(
                     "{mime} • {} • {decode_ms} ms",
                     format_bytes(*raw_size)
                 ))
-                .size(10.5)
-                .font(Font::MONOSPACE)
+                .size(10.0)
+                .font(MONO_MEDIUM)
                 .color(p.success),
             ]
             .align_y(Alignment::Center);
@@ -154,16 +152,13 @@ pub fn view_preview_body<'a>(app: &'a MinPackApp, compact: bool) -> Element<'a, 
             column![
                 row![
                     text(entry_name)
-                        .size(12)
-                        .font(Font {
-                            weight: iced::font::Weight::Semibold,
-                            ..Font::DEFAULT
-                        })
+                        .size(11.8)
+                        .font(UI_SEMIBOLD)
                         .color(p.text_primary),
                     space::horizontal(),
                     text("RGBA8 GPU")
-                        .size(10)
-                        .font(Font::MONOSPACE)
+                        .size(9.8)
+                        .font(MONO_MEDIUM)
                         .color(p.accent),
                 ]
                 .align_y(Alignment::Center),
@@ -210,8 +205,8 @@ pub fn view_preview_body<'a>(app: &'a MinPackApp, compact: bool) -> Element<'a, 
                     "{page_display} • {} ({decode_ms} ms)",
                     format_bytes(*raw_size)
                 ))
-                .size(10.5)
-                .font(Font::MONOSPACE)
+                .size(10.0)
+                .font(MONO_MEDIUM)
                 .color(p.text_secondary),
                 space::horizontal(),
                 button(text("−").size(11))
@@ -219,8 +214,8 @@ pub fn view_preview_body<'a>(app: &'a MinPackApp, compact: bool) -> Element<'a, 
                     .style(ghost_button(p, 6.0))
                     .on_press(Message::PdfZoomOut),
                 text(format!("{:.0}%", zoom * 100.0))
-                    .size(10)
-                    .font(Font::MONOSPACE)
+                    .size(9.8)
+                    .font(MONO_MEDIUM)
                     .color(p.accent),
                 button(text("+").size(11))
                     .padding([3, 7])
@@ -240,16 +235,13 @@ pub fn view_preview_body<'a>(app: &'a MinPackApp, compact: bool) -> Element<'a, 
             column![
                 row![
                     text(entry_name)
-                        .size(12)
-                        .font(Font {
-                            weight: iced::font::Weight::Semibold,
-                            ..Font::DEFAULT
-                        })
+                        .size(11.8)
+                        .font(UI_SEMIBOLD)
                         .color(p.text_primary),
                     space::horizontal(),
                     text("HAYRO RAM PDF")
-                        .size(10)
-                        .font(Font::MONOSPACE)
+                        .size(9.8)
+                        .font(MONO_MEDIUM)
                         .color(p.success),
                 ]
                 .align_y(Alignment::Center),
@@ -274,8 +266,8 @@ pub fn view_preview_body<'a>(app: &'a MinPackApp, compact: bool) -> Element<'a, 
 
             let editor = text_editor(content)
                 .height(Length::Fixed(ed_h))
-                .font(Font::MONOSPACE)
-                .size(11.5)
+                .font(MONO_MEDIUM)
+                .size(11.2)
                 .highlight(syntax_ext, app.theme.highlighter_theme())
                 .style(crate::theme::code_editor_style(p))
                 .on_action(Message::CodeEditorAction);
@@ -283,17 +275,14 @@ pub fn view_preview_body<'a>(app: &'a MinPackApp, compact: bool) -> Element<'a, 
             let mut col = column![
                 row![
                     text(entry_name)
-                        .size(12)
-                        .font(Font {
-                            weight: iced::font::Weight::Semibold,
-                            ..Font::DEFAULT
-                        })
+                        .size(11.8)
+                        .font(UI_SEMIBOLD)
                         .color(p.text_primary),
                     space::horizontal(),
                     container(
                         text(language.to_uppercase())
-                            .size(10)
-                            .font(Font::MONOSPACE)
+                            .size(9.5)
+                            .font(MONO_MEDIUM)
                             .color(p.purple),
                     )
                     .padding([2, 7])
@@ -318,13 +307,13 @@ pub fn view_preview_body<'a>(app: &'a MinPackApp, compact: bool) -> Element<'a, 
 
             col = col.push(row![
                 text(format!("{encoding} • {}", format_bytes(*raw_size)))
-                    .size(10.5)
-                    .font(Font::MONOSPACE)
+                    .size(10.0)
+                    .font(MONO_MEDIUM)
                     .color(p.text_muted),
                 space::horizontal(),
                 text(format!("BLAKE3: {blake3_short} ✓"))
-                    .size(10.5)
-                    .font(Font::MONOSPACE)
+                    .size(10.0)
+                    .font(MONO_MEDIUM)
                     .color(p.success),
             ]);
             col.into()
@@ -342,7 +331,7 @@ pub fn view_preview_body<'a>(app: &'a MinPackApp, compact: bool) -> Element<'a, 
                 container(
                     markdown::view(
                         content.items(),
-                        markdown::Settings::with_text_size(12.5, app.theme.iced_theme()),
+                        markdown::Settings::with_text_size(12.2, app.iced_theme()),
                     )
                     .map(Message::MarkdownLinkClicked),
                 )
@@ -354,19 +343,16 @@ pub fn view_preview_body<'a>(app: &'a MinPackApp, compact: bool) -> Element<'a, 
             let mut col = column![
                 row![
                     text(entry_name)
-                        .size(12)
-                        .font(Font {
-                            weight: iced::font::Weight::Semibold,
-                            ..Font::DEFAULT
-                        })
+                        .size(11.8)
+                        .font(UI_SEMIBOLD)
                         .color(p.text_primary),
                     space::horizontal(),
                     text(format!(
                         "MARKDOWN • {encoding} • {}",
                         format_bytes(*raw_size)
                     ))
-                    .size(10)
-                    .font(Font::MONOSPACE)
+                    .size(9.5)
+                    .font(MONO_MEDIUM)
                     .color(p.accent),
                 ],
                 container(md_view).width(Length::Fill).style(surface_style(
@@ -398,8 +384,8 @@ pub fn view_preview_body<'a>(app: &'a MinPackApp, compact: bool) -> Element<'a, 
             let hex_view = scrollable(
                 container(
                     text(dump)
-                        .font(Font::MONOSPACE)
-                        .size(11)
+                        .font(MONO_MEDIUM)
+                        .size(10.5)
                         .color(p.text_secondary),
                 )
                 .padding(10),
@@ -410,19 +396,16 @@ pub fn view_preview_body<'a>(app: &'a MinPackApp, compact: bool) -> Element<'a, 
             let mut col = column![
                 row![
                     text(entry_name)
-                        .size(12)
-                        .font(Font {
-                            weight: iced::font::Weight::Semibold,
-                            ..Font::DEFAULT
-                        })
+                        .size(11.8)
+                        .font(UI_SEMIBOLD)
                         .color(p.text_primary),
                     space::horizontal(),
                     text(format!(
                         "HEX • {} • {blake3_short}",
                         format_bytes(*raw_size)
                     ))
-                    .size(10)
-                    .font(Font::MONOSPACE)
+                    .size(9.8)
+                    .font(MONO_MEDIUM)
                     .color(p.warning),
                 ],
                 container(hex_view).width(Length::Fill).style(surface_style(
@@ -455,15 +438,12 @@ pub fn view_preview_body<'a>(app: &'a MinPackApp, compact: bool) -> Element<'a, 
                     p.accent
                 ),
                 text(entry_name)
-                    .size(13)
-                    .font(Font {
-                        weight: iced::font::Weight::Bold,
-                        ..Font::DEFAULT
-                    })
+                    .size(12.5)
+                    .font(UI_SEMIBOLD)
                     .color(p.text_primary),
                 text(format_bytes(*raw_size))
-                    .size(11)
-                    .font(Font::MONOSPACE)
+                    .size(10.5)
+                    .font(MONO_MEDIUM)
                     .color(p.text_muted),
                 button(text(t.nested_open_ram).size(11.5))
                     .padding([8, 14])
@@ -489,14 +469,11 @@ pub fn view_preview_body<'a>(app: &'a MinPackApp, compact: bool) -> Element<'a, 
         } => container(
             column![
                 text(entry_name)
-                    .size(12.5)
-                    .font(Font {
-                        weight: iced::font::Weight::Semibold,
-                        ..Font::DEFAULT
-                    })
+                    .size(12.0)
+                    .font(UI_SEMIBOLD)
                     .color(p.text_primary),
-                text(title).size(11.5).color(p.accent),
-                text(detail).size(11).color(p.text_muted),
+                text(title).size(11.2).color(p.accent),
+                text(detail).size(10.8).color(p.text_muted),
             ]
             .spacing(5),
         )
@@ -520,16 +497,13 @@ pub fn view_mojibake_card<'a>(app: &'a MinPackApp) -> Element<'a, Message> {
         row![
             icons::sparkles_icon(13.0, p.success),
             text(t.mojibake_title)
-                .size(10.5)
-                .font(Font {
-                    weight: iced::font::Weight::Bold,
-                    ..Font::DEFAULT
-                })
+                .size(10.0)
+                .font(UI_SEMIBOLD)
                 .color(p.success),
             space::horizontal(),
             text(&report.applied_encoding)
-                .size(10)
-                .font(Font::MONOSPACE)
+                .size(9.8)
+                .font(MONO_MEDIUM)
                 .color(p.text_secondary),
         ]
         .spacing(6)
@@ -543,7 +517,7 @@ pub fn view_mojibake_card<'a>(app: &'a MinPackApp) -> Element<'a, Message> {
                 "{} ({})",
                 t.mojibake_clean, report.detected_encoding
             ))
-            .size(11)
+            .size(10.8)
             .color(p.text_secondary),
         );
     } else {
@@ -553,13 +527,13 @@ pub fn view_mojibake_card<'a>(app: &'a MinPackApp) -> Element<'a, Message> {
             body = body.push(
                 row![
                     text(orig_short)
-                        .size(10.5)
-                        .font(Font::MONOSPACE)
+                        .size(10.0)
+                        .font(MONO_MEDIUM)
                         .color(p.danger),
-                    text("→").size(10.5).color(p.text_muted),
+                    text("→").size(10.0).color(p.text_muted),
                     text(rep_short)
-                        .size(10.5)
-                        .font(Font::MONOSPACE)
+                        .size(10.0)
+                        .font(MONO_MEDIUM)
                         .color(p.success),
                 ]
                 .spacing(5)
@@ -577,46 +551,4 @@ pub fn view_mojibake_card<'a>(app: &'a MinPackApp) -> Element<'a, Message> {
             11.0,
         ))
         .into()
-}
-
-pub fn view_inspector_actions<'a>(app: &'a MinPackApp) -> Element<'a, Message> {
-    let p = app.palette();
-    let t = tr(app.lang);
-    let busy = app.is_busy();
-    let can_rewrite = !busy
-        && app
-            .active_tab()
-            .map(|tab| !tab.is_in_memory && tab.archive.driver.format().supports_rewrite_utf8())
-            .unwrap_or(false);
-    let has_sel = !busy
-        && app
-            .active_tab()
-            .map(|tab| tab.selection.count() > 0)
-            .unwrap_or(false);
-
-    row![
-        button(
-            container(text(t.rewrite_utf8_zip).size(11.5))
-                .width(Length::Fill)
-                .align_x(Alignment::Center)
-        )
-        .padding([8, 10])
-        .width(Length::Fill)
-        .style(ghost_button(p, 999.0))
-        .on_press_maybe(can_rewrite.then_some(Message::RewriteUtf8Zip)),
-        button(
-            container(text(t.extract_selected).size(11.5).font(Font {
-                weight: iced::font::Weight::Semibold,
-                ..Font::DEFAULT
-            }))
-            .width(Length::Fill)
-            .align_x(Alignment::Center)
-        )
-        .padding([8, 10])
-        .width(Length::Fill)
-        .style(primary_button(p, 999.0))
-        .on_press_maybe(has_sel.then_some(Message::PickExtractSelected)),
-    ]
-    .spacing(8)
-    .into()
 }

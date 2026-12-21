@@ -11,6 +11,7 @@ path = "src/main.rs"
 [dependencies]
 minpack-core = { path = "../minpack-core" }
 minpack-updater = { path = "../minpack-updater" }
+minstudio-ui = { path = "../../vendor/mindesign/crates/minstudio-ui" }
 iced = { version = "0.14", features = [
     "wgpu",
     "canvas",

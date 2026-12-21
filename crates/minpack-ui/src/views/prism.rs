@@ -1,5 +1,7 @@
-//! Layout 02 — Obsidian Prism (Live WGSL Refraction Backdrop + Squarified Space Treemap
-//! + Sortable Virtualized File List + Real Throughput Waveform + RAM Preview).
+//! Layout 02 — Space Treemap Prism (Squarified Space Treemap + Live I/O Throughput Waveform,
+//! Sortable Virtualized File List, and optional Live WGSL Refraction Backdrop).
+//!
+//! Paired with the Right Telemetry & Crypto Inspector via `minstudio_ui::workstation_split_frame`.
 
 use crate::canvas::telemetry::ThroughputWave;
 use crate::canvas::treemap::SpaceTreemapCanvas;
@@ -7,16 +9,15 @@ use crate::i18n::tr;
 use crate::message::{Message, PaneSlot};
 use crate::shader::prism_bg::PrismBackdrop;
 use crate::state::MinPackApp;
-use crate::theme::{ThemePreset, elevated_card_style, ghost_button, slim_scrollable};
+use crate::theme::{ThemePreset, ghost_button, workstation_pane_style};
 use crate::views::file_list::view_sortable_file_list;
-use crate::views::preview_pane::{view_inspector_actions, view_preview_body};
-use iced::widget::{
-    button, canvas, column, container, row, scrollable, shader, space, stack, text,
-};
-use iced::{Alignment, Element, Font, Length};
+use iced::widget::{button, canvas, column, container, row, shader, space, stack, text};
+use iced::{Alignment, Element, Length, Padding};
+use minstudio_ui::fonts::{MONO_BOLD, MONO_MEDIUM, UI_MEDIUM};
 
 pub fn view_prism<'a>(app: &'a MinPackApp) -> Element<'a, Message> {
     let p = app.palette();
+    let st = app.studio_theme();
     let t = tr(app.lang);
     let Some(tab) = app.active_tab() else {
         return space::vertical().height(0).into();
@@ -29,23 +30,23 @@ pub fn view_prism<'a>(app: &'a MinPackApp) -> Element<'a, Message> {
 
     let mut tm_header = row![
         text(t.treemap_header)
-            .size(10)
-            .font(Font {
-                weight: iced::font::Weight::Bold,
-                ..Font::DEFAULT
-            })
-            .color(p.accent),
+            .size(9.8)
+            .font(MONO_BOLD)
+            .color(st.accent_text),
         space::horizontal(),
-        text(t.treemap_hint).size(10.5).color(p.text_muted),
+        text(t.treemap_hint)
+            .font(UI_MEDIUM)
+            .size(10.2)
+            .color(st.text_muted),
     ]
     .spacing(10)
     .align_y(Alignment::Center);
 
     if !tab.current_dir.is_empty() {
         tm_header = tm_header.push(
-            button(text(t.treemap_up).size(10.5))
-                .padding([3, 8])
-                .style(ghost_button(p, 6.0))
+            button(text(t.treemap_up).font(UI_MEDIUM).size(10.2))
+                .padding(Padding::from([3, 9]))
+                .style(ghost_button(p, 999.0))
                 .on_press(Message::NavigateParent(PaneSlot::Primary)),
         );
     }
@@ -65,15 +66,9 @@ pub fn view_prism<'a>(app: &'a MinPackApp) -> Element<'a, Message> {
     )
     .padding(12)
     .width(Length::Fill)
-    .style(elevated_card_style(p, 13.0));
+    .style(workstation_pane_style(st, 16.0));
 
-    let list_card = container(view_sortable_file_list(app, true))
-        .padding(10)
-        .width(Length::FillPortion(6))
-        .height(Length::Fill)
-        .style(elevated_card_style(p, 13.0));
-
-    // Real throughput waveform card — shows real peak MB/s or Idle (NEVER hardcoded 2,909 MB/s!)
+    // Real throughput waveform strip — shows real peak MB/s or Idle (NEVER fake numbers!)
     let cur_mbps = app.live_progress.speed_bps as f64 / (1024.0 * 1024.0);
     let peak_mbps = app.peak_speed_bps as f64 / (1024.0 * 1024.0);
     let speed_readout = if app.busy_label.is_some() {
@@ -84,73 +79,51 @@ pub fn view_prism<'a>(app: &'a MinPackApp) -> Element<'a, Message> {
         t.idle_label.to_string()
     };
 
-    let wave_card = container(
-        column![
-            row![
-                text("THROUGHPUT • LIVE I/O")
-                    .size(9.5)
-                    .font(Font {
-                        weight: iced::font::Weight::Bold,
-                        ..Font::DEFAULT
-                    })
-                    .color(p.text_muted),
-                space::horizontal(),
-                text(speed_readout).size(10.5).font(Font::MONOSPACE).color(
-                    if app.busy_label.is_some() {
-                        p.success
-                    } else {
-                        p.text_secondary
-                    }
-                ),
-            ],
-            canvas(ThroughputWave {
-                samples: app.wave_samples.clone(),
-                active: app.busy_label.is_some(),
-                palette: p,
-            })
-            .width(Length::Fill)
-            .height(Length::Fixed(62.0)),
+    let wave_strip = container(
+        row![
+            text("I/O WAVE")
+                .size(9.2)
+                .font(MONO_BOLD)
+                .color(st.text_muted),
+            container(
+                canvas(ThroughputWave {
+                    samples: app.wave_samples.clone(),
+                    active: app.busy_label.is_some(),
+                    palette: p,
+                })
+                .width(Length::Fill)
+                .height(Length::Fixed(28.0)),
+            )
+            .width(Length::Fill),
+            text(speed_readout)
+                .size(10.0)
+                .font(MONO_MEDIUM)
+                .color(if app.busy_label.is_some() {
+                    st.ok_text
+                } else {
+                    st.text_secondary
+                }),
         ]
-        .spacing(6),
+        .spacing(10)
+        .align_y(Alignment::Center),
     )
-    .padding(10)
+    .padding(Padding::from([6, 12]))
     .width(Length::Fill)
-    .style(elevated_card_style(p, 12.0));
+    .style(workstation_pane_style(st, 12.0));
 
-    let right_col = column![
-        wave_card,
-        container(
-            column![
-                scrollable(view_preview_body(app, true))
-                    .height(Length::Fill)
-                    .style(slim_scrollable(p)),
-                view_inspector_actions(app),
-            ]
-            .spacing(8),
-        )
+    let list_card = container(view_sortable_file_list(app, true))
         .padding(10)
         .width(Length::Fill)
         .height(Length::Fill)
-        .style(elevated_card_style(p, 13.0)),
-    ]
-    .spacing(10)
-    .width(Length::FillPortion(4))
-    .height(Length::Fill);
+        .style(workstation_pane_style(st, 16.0));
 
-    let foreground = container(
-        column![
-            treemap_card,
-            row![list_card, right_col].spacing(10).height(Length::Fill),
-        ]
+    let foreground = column![treemap_card, wave_strip, list_card]
         .spacing(10)
-        .height(Length::Fill),
-    )
-    .padding(12)
-    .width(Length::Fill)
-    .height(Length::Fill);
+        .width(Length::Fill)
+        .height(Length::Fill);
 
-    // Live WGSL Refraction Shader behind Obsidian Prism cards!
-    if app.theme == ThemePreset::ObsidianPrism {
+    // Live WGSL Refraction Shader behind Obsidian Prism when not translucent DWM
+    if app.theme == ThemePreset::ObsidianPrism && !st.is_translucent && !st.is_lite {
         let bg = shader(PrismBackdrop::new(app.shader_time, app.theme))
             .width(Length::Fill)
             .height(Length::Fill);
