@@ -3,6 +3,16 @@
 All notable changes to MinPack are documented in this file.
 Release workflows read bilingual notes for each tag directly from the matching `## [vX.Y.Z]` section below.
 
+## [v0.4.2]
+
+### Tiếng Việt
+- **Sửa lỗi hiển thị trình cài đặt (`minpack-setup`) trên bộ vẽ CPU `iced_tiny_skia`**: Gỡ bỏ `Shadow` có `blur_radius` lớn trên thẻ tùy chỉnh và nút CTA gây vệt bóng đen đè lên danh sách checkbox và hào quang tràn xuống chân trang.
+- **Tối ưu bố cục & thay đổi kích thước cửa sổ trình cài đặt**: Loại bỏ xung đột `scrollable(body)` với `Space::new().height(Length::Fill)`, tăng biên chiều cao an toàn khi mở rộng `Tùy chỉnh cài đặt`, và làm mới `AuroraBackdrop` cache ngay khi đổi kích thước cửa sổ.
+
+### English
+- **Fixed `minpack-setup` rendering glitches on `iced_tiny_skia` CPU renderer**: Removed large `blur_radius` `Shadow` styles on cards and CTA buttons that caused dark shadow artifacts over customization checkboxes and overflowing glow over the footer.
+- **Installer layout & resize polish**: Removed conflicting outer `scrollable(body)` around `Length::Fill` layout spacers, increased expanded Customize height headroom, and cleared `AuroraBackdrop` cache on window resize and screen transitions.
+
 ## [v0.4.1]
 
 ### Tiếng Việt

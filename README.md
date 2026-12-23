@@ -1,4 +1,4 @@
-# MinPack v0.4.1
+# MinPack v0.4.2
 
 Ứng dụng nén & giải nén hiện đại thay thế 7-Zip / WinRAR viết **100% thuần Rust**, giao diện **MinDesign v3.2 Pro Workstation** chạy **Native GPU DirectX 12 (`Iced 0.14`) — 0% WebView2**, hỗ trợ **5 chế độ Kính mờ VisionOS (`ThemeMode`) & 4 bố cục chuyển nóng**, tự động sửa lỗi vỡ font tên tệp tiếng Việt & CJK, xem trước ảnh / mã nguồn / PDF / SVG / Markdown trực tiếp từ RAM không tạo tệp rác, và mã hóa két sắt **AES-256-GCM + Argon2id**.
 

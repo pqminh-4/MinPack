@@ -4,7 +4,7 @@
 
 use iced::gradient;
 use iced::widget::{button, checkbox, container, text_input};
-use iced::{Background, Border, Color, Radians, Shadow, Theme, Vector};
+use iced::{Background, Border, Color, Radians, Theme};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SetupTheme {
@@ -136,15 +136,6 @@ pub fn frosted_card(p: Palette) -> container::Style {
             width: 1.0,
             radius: 12.0.into(),
         },
-        shadow: Shadow {
-            color: if p.is_dark {
-                rgba(0, 0, 0, 0.25)
-            } else {
-                rgba(15, 23, 42, 0.06)
-            },
-            offset: Vector::new(0.0, 4.0),
-            blur_radius: 12.0,
-        },
         ..Default::default()
     }
 }
@@ -259,15 +250,6 @@ pub fn primary_cta_button(p: Palette, status: button::Status) -> button::Style {
             width: 1.0,
             radius: 10.0.into(),
         },
-        shadow: Shadow {
-            color: if matches!(status, button::Status::Disabled) {
-                Color::TRANSPARENT
-            } else {
-                rgba(86, 212, 224, if p.is_dark { 0.26 } else { 0.20 })
-            },
-            offset: Vector::new(0.0, 4.0),
-            blur_radius: 16.0,
-        },
         ..Default::default()
     }
 }
@@ -298,11 +280,6 @@ pub fn solid_accent_button(p: Palette, status: button::Status) -> button::Style 
             width: 1.0,
             radius: 9.0.into(),
         },
-        shadow: Shadow {
-            color: rgba(86, 212, 224, 0.22),
-            offset: Vector::new(0.0, 3.0),
-            blur_radius: 12.0,
-        },
         ..Default::default()
     }
 }
@@ -324,11 +301,6 @@ pub fn danger_button(p: Palette, status: button::Status) -> button::Style {
             color: rgba(255, 255, 255, 0.14),
             width: 1.0,
             radius: 9.0.into(),
-        },
-        shadow: Shadow {
-            color: rgba(217, 56, 14, 0.24),
-            offset: Vector::new(0.0, 3.0),
-            blur_radius: 12.0,
         },
         ..Default::default()
     }

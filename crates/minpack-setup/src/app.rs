@@ -145,14 +145,14 @@ pub struct SetupApp {
 impl SetupApp {
     pub fn initial_height(args: &SetupArgs) -> f32 {
         let has_existing = detect_existing_install().is_some();
-        let extra = if has_existing { 36.0 } else { 0.0 };
+        let extra = if has_existing { 42.0 } else { 0.0 };
         match args.preview.as_deref() {
-            Some("expanded") => 580.0 + extra,
+            Some("expanded") => 606.0 + extra,
             Some("progress") => 430.0,
             Some("done") => 445.0,
             Some("uninstall") => 465.0,
             _ if args.uninstall => 465.0,
-            _ => 390.0 + extra,
+            _ => 396.0 + extra,
         }
     }
 
@@ -344,11 +344,11 @@ impl SetupApp {
     fn desired_height(&self) -> f32 {
         match &self.screen {
             Screen::Welcome => {
-                let extra_banner = if self.existing.is_some() { 36.0 } else { 0.0 };
+                let extra_banner = if self.existing.is_some() { 42.0 } else { 0.0 };
                 if self.customize_expanded {
-                    580.0 + extra_banner
+                    606.0 + extra_banner
                 } else {
-                    390.0 + extra_banner
+                    396.0 + extra_banner
                 }
             }
             Screen::UninstallConfirm => 465.0,
@@ -388,12 +388,14 @@ impl SetupApp {
                 self.exit_cleanly(false)
             }
             Message::SystemEvent(ev) => {
-                if let Event::Keyboard(keyboard::Event::KeyPressed {
-                    key: keyboard::Key::Named(named),
-                    ..
-                }) = ev
-                {
-                    match named {
+                match ev {
+                    Event::Window(window::Event::Resized(_)) => {
+                        self.backdrop_cache.clear();
+                    }
+                    Event::Keyboard(keyboard::Event::KeyPressed {
+                        key: keyboard::Key::Named(named),
+                        ..
+                    }) => match named {
                         keyboard::key::Named::Escape => {
                             if !matches!(self.screen, Screen::Running { .. }) {
                                 return self.exit_cleanly(false);
@@ -405,7 +407,8 @@ impl SetupApp {
                             }
                         }
                         _ => {}
-                    }
+                    },
+                    _ => {}
                 }
                 Task::none()
             }
@@ -426,6 +429,7 @@ impl SetupApp {
             }
             Message::ToggleCustomize => {
                 self.customize_expanded = !self.customize_expanded;
+                self.backdrop_cache.clear();
                 resize_window(self.desired_height())
             }
             Message::TargetDirChanged(v) => {
@@ -492,6 +496,7 @@ impl SetupApp {
             }
             Message::GoToUninstall => {
                 self.screen = Screen::UninstallConfirm;
+                self.backdrop_cache.clear();
                 resize_window(self.desired_height())
             }
             Message::StartInstall => {
@@ -817,7 +822,7 @@ impl SetupApp {
 
         let foreground = column![
             self.view_titlebar(p),
-            scrollable(body).width(Length::Fill).height(Length::Fill),
+            container(body).width(Length::Fill).height(Length::Fill),
         ]
         .width(Length::Fill)
         .height(Length::Fill);
