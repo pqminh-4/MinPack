@@ -11,11 +11,47 @@ use crate::theme::{
     workstation_subcard_style,
 };
 use crate::views::icons;
-use iced::widget::{button, container, row, scrollable, space, text, text_input};
+use iced::widget::{button, container, pick_list, row, scrollable, space, text, text_input};
 use iced::{Alignment, Element, Length, Padding};
 use minpack_core::EncodingChoice;
 use minstudio_ui::fonts::{MONO_MEDIUM, UI_MEDIUM, UI_SEMIBOLD};
 use minstudio_ui::theme::{header_pill_style, topbar_style};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct EncodingOpt(EncodingChoice);
+
+impl EncodingOpt {
+    const ALL: [Self; 10] = [
+        Self(EncodingChoice::Auto),
+        Self(EncodingChoice::Utf8),
+        Self(EncodingChoice::Cp1258),
+        Self(EncodingChoice::ShiftJis),
+        Self(EncodingChoice::Gb18030),
+        Self(EncodingChoice::EucKr),
+        Self(EncodingChoice::Windows1252),
+        Self(EncodingChoice::Cp437),
+        Self(EncodingChoice::Cp850),
+        Self(EncodingChoice::Tcvn3),
+    ];
+}
+
+impl std::fmt::Display for EncodingOpt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let lbl = match self.0 {
+            EncodingChoice::Auto => "Auto",
+            EncodingChoice::Utf8 => "UTF-8",
+            EncodingChoice::Cp1258 => "CP1258 (VN)",
+            EncodingChoice::ShiftJis => "Shift-JIS (JP)",
+            EncodingChoice::Gb18030 => "GB18030 (CN)",
+            EncodingChoice::EucKr => "EUC-KR (KR)",
+            EncodingChoice::Windows1252 => "Win-1252",
+            EncodingChoice::Cp437 => "CP437 (DOS)",
+            EncodingChoice::Cp850 => "CP850 (OEM)",
+            EncodingChoice::Tcvn3 => "TCVN3 (ABC)",
+        };
+        f.write_str(lbl)
+    }
+}
 
 pub fn view_subbar<'a>(app: &'a MinPackApp) -> Element<'a, Message> {
     let p = app.palette();
@@ -125,7 +161,7 @@ pub fn view_subbar<'a>(app: &'a MinPackApp) -> Element<'a, Message> {
             button(
                 row![
                     icons::drag_icon(11.5, st.accent_text),
-                    text(t.drag_out_explorer).font(UI_MEDIUM).size(10.0),
+                    text(t.copy_explorer_btn).font(UI_MEDIUM).size(10.0),
                 ]
                 .spacing(4)
                 .align_y(Alignment::Center),
@@ -145,28 +181,24 @@ pub fn view_subbar<'a>(app: &'a MinPackApp) -> Element<'a, Message> {
     .width(Length::FillPortion(5))
     .style(workstation_subcard_style(st, 999.0));
 
-    // Capsule 2: Quick In-RAM Encoding Switcher + Instant Search Box
-    let cur_enc = tab.archive.encoding_choice;
-    let enc_presets = [
-        (EncodingChoice::Auto, "Auto"),
-        (EncodingChoice::Utf8, "UTF-8"),
-        (EncodingChoice::Cp1258, "CP1258"),
-        (EncodingChoice::ShiftJis, "SJIS"),
-        (EncodingChoice::Tcvn3, "TCVN3"),
-    ];
-    let mut enc_row = row![].spacing(2);
-    for (enc, lbl) in enc_presets {
-        enc_row = enc_row.push(
-            button(text(lbl).size(9.5).font(MONO_MEDIUM))
-                .padding(Padding::from([3, 6]))
-                .style(seg_button(p, cur_enc == enc, 999.0))
-                .on_press_maybe((!busy).then_some(Message::SetEncoding(enc))),
-        );
-    }
+    // Capsule 2: Full 10-Encoding In-RAM Switcher Dropdown + Instant Search Box
+    let cur_enc = EncodingOpt(tab.archive.encoding_choice);
+    let enc_picker = pick_list(EncodingOpt::ALL, Some(cur_enc), move |opt| {
+        if busy {
+            Message::NoOp
+        } else {
+            Message::SetEncoding(opt.0)
+        }
+    })
+    .font(MONO_MEDIUM)
+    .text_size(10.0)
+    .padding(Padding::from([4, 9]))
+    .width(Length::Fixed(122.0));
+
     let enc_pill =
-        container(enc_row)
-            .padding(2)
-            .style(surface_style(p.input_bg, st.border_hairline, 999.0));
+        container(enc_picker)
+            .padding(1)
+            .style(surface_style(p.input_bg, st.border_hairline, 10.0));
 
     let search = text_input(t.search_placeholder, &app.search_query)
         .id(widget_id(SEARCH_INPUT_ID))

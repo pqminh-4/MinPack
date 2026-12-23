@@ -6,14 +6,14 @@ use crate::canvas::category_color;
 use crate::canvas::telemetry::{AeadChunkStrip, AeadVerifyVisual};
 use crate::i18n::tr;
 use crate::message::{Message, PaneSlot};
-use crate::state::{LocalDirState, MinPackApp, SecondaryPane};
+use crate::state::{ContextMenuTarget, LocalDirState, MinPackApp, SecondaryPane};
 use crate::theme::{
     format_bytes, ghost_button, slim_scrollable, surface_style, with_alpha, workstation_cta_button,
     workstation_pane_style, workstation_row_button,
 };
 use crate::views::file_list::view_sortable_file_list;
 use crate::views::icons;
-use iced::widget::{button, canvas, column, container, row, scrollable, space, text};
+use iced::widget::{button, canvas, column, container, mouse_area, row, scrollable, space, text};
 use iced::{Alignment, Color, Element, Length, Padding};
 use minpack_core::ArchiveFormat;
 use minstudio_ui::fonts::{MONO_BOLD, MONO_MEDIUM, UI_MEDIUM, UI_SEMIBOLD};
@@ -79,7 +79,7 @@ pub fn view_hyperion<'a>(app: &'a MinPackApp) -> Element<'a, Message> {
                         .color(badge_col),
                     if tab.verified_report.is_some() {
                         Element::from(
-                            button(text("Report").font(MONO_MEDIUM).size(9.5))
+                            button(text(t.report_btn).font(MONO_MEDIUM).size(9.5))
                                 .padding(Padding::from([2, 8]))
                                 .style(ghost_button(p, 999.0))
                                 .on_press(Message::OpenVerifyReportModal),
@@ -149,7 +149,7 @@ pub fn view_hyperion<'a>(app: &'a MinPackApp) -> Element<'a, Message> {
     let can_r2l = !busy
         && tab.is_editable()
         && match &app.secondary {
-            SecondaryPane::Local(l) => l.selected.is_some(),
+            SecondaryPane::Local(l) => !l.selected_paths().is_empty(),
             SecondaryPane::Archive(_) => true,
             SecondaryPane::Empty => false,
         };
@@ -258,7 +258,7 @@ pub fn view_hyperion<'a>(app: &'a MinPackApp) -> Element<'a, Message> {
                 list = list.push(text(err).size(11.2).color(st.danger_text));
             }
             for entry in local.entries.iter().take(500) {
-                let is_sel = local.selected.as_ref() == Some(&entry.path);
+                let is_sel = local.is_selected(&entry.path);
                 let icon: Element<'a, Message> = if entry.is_dir {
                     icons::folder_icon(14.0, st.warn).into()
                 } else {
@@ -316,7 +316,7 @@ pub fn view_hyperion<'a>(app: &'a MinPackApp) -> Element<'a, Message> {
                             .font(MONO_MEDIUM)
                             .color(st.text_primary),
                         space::horizontal(),
-                        button(text("Explorer").font(UI_MEDIUM).size(10.0))
+                        button(text(t.open_explorer_btn).font(UI_MEDIUM).size(10.0))
                             .padding(Padding::from([3, 8]))
                             .style(ghost_button(p, 999.0))
                             .on_press(Message::OpenFolderInExplorer(local.dir.clone())),
@@ -346,46 +346,16 @@ pub fn view_hyperion<'a>(app: &'a MinPackApp) -> Element<'a, Message> {
         }
 
         SecondaryPane::Archive(sec) => {
-            // Live two-archive comparison map: path -> (size, crc32)
-            let left_map: std::collections::HashMap<&str, (u64, Option<u32>)> = tab
-                .archive
-                .vfs
-                .nodes
-                .iter()
-                .filter(|n| !n.is_dir && !(app.hide_junk && n.is_junk))
-                .map(|n| (n.path.as_str(), (n.size, n.crc32)))
-                .collect();
-            let mut only_right = 0usize;
-            let mut modified = 0usize;
-            let mut identical = 0usize;
-            let mut seen_right = std::collections::HashSet::new();
-            for n in sec
-                .archive
-                .vfs
-                .nodes
-                .iter()
-                .filter(|n| !n.is_dir && !(app.hide_junk && n.is_junk))
-            {
-                seen_right.insert(n.path.as_str());
-                match left_map.get(n.path.as_str()) {
-                    None => only_right += 1,
-                    Some(&(lsz, lcrc)) => {
-                        if lsz == n.size && (lcrc.is_none() || n.crc32.is_none() || lcrc == n.crc32)
-                        {
-                            identical += 1;
-                        } else {
-                            modified += 1;
-                        }
-                    }
-                }
-            }
-            let only_left = left_map.keys().filter(|k| !seen_right.contains(*k)).count();
+            // Cached two-archive comparison map (zero per-frame HashMap rebuild!)
+            let diff = &app.dual_diff_cache;
             let diff_summary = match app.lang {
                 crate::i18n::Language::Vi => format!(
-                    "So sánh: chỉ trái {only_left} • chỉ phải {only_right} • khác {modified} • giống {identical}"
+                    "So sánh: chỉ trái {} • chỉ phải {} • khác {} • giống {}",
+                    diff.only_left, diff.only_right, diff.modified, diff.identical
                 ),
                 crate::i18n::Language::En => format!(
-                    "Compare: left-only {only_left} • right-only {only_right} • modified {modified} • same {identical}"
+                    "Compare: left-only {} • right-only {} • modified {} • same {}",
+                    diff.only_left, diff.only_right, diff.modified, diff.identical
                 ),
             };
 
@@ -409,7 +379,7 @@ pub fn view_hyperion<'a>(app: &'a MinPackApp) -> Element<'a, Message> {
             }
             for item in items.into_iter().take(500) {
                 let is_sel = sec.selection.is_selected(&item.path);
-                let msg = if item.is_dir {
+                let msg = if item.is_dir && !app.modifiers.command() && !app.modifiers.shift() {
                     Message::NavigateDir(PaneSlot::Secondary, item.path.clone())
                 } else {
                     Message::SelectEntry(PaneSlot::Secondary, item.path.clone())
@@ -423,7 +393,7 @@ pub fn view_hyperion<'a>(app: &'a MinPackApp) -> Element<'a, Message> {
                 let (diff_tag, diff_col) = if item.is_dir {
                     ("", st.text_muted)
                 } else {
-                    match left_map.get(item.path.as_str()) {
+                    match diff.left_entries.get(item.path.as_str()) {
                         None => ("NEW", st.ok_text),
                         Some(&(lsz, lcrc))
                             if lsz == item.size
@@ -436,30 +406,36 @@ pub fn view_hyperion<'a>(app: &'a MinPackApp) -> Element<'a, Message> {
                         Some(_) => ("DIFF", st.warn_text),
                     }
                 };
-                list = list.push(
-                    button(
-                        row![
-                            icon,
-                            text(item.name).font(UI_MEDIUM).size(11.6),
-                            space::horizontal(),
-                            text(diff_tag).size(9.5).font(MONO_BOLD).color(diff_col),
-                            text(if item.is_dir {
-                                "DIR".to_string()
-                            } else {
-                                format_bytes(item.size)
-                            })
-                            .size(10.0)
-                            .font(MONO_MEDIUM)
-                            .color(st.text_muted),
-                        ]
-                        .spacing(8)
-                        .align_y(Alignment::Center),
-                    )
-                    .width(Length::Fill)
-                    .padding(Padding::from([6, 8]))
-                    .style(workstation_row_button(st, is_sel, !item.is_dir, false, 9.0))
-                    .on_press(msg),
-                );
+                let row_btn = button(
+                    row![
+                        icon,
+                        text(item.name).font(UI_MEDIUM).size(11.6),
+                        space::horizontal(),
+                        text(diff_tag).size(9.5).font(MONO_BOLD).color(diff_col),
+                        text(if item.is_dir {
+                            "DIR".to_string()
+                        } else {
+                            format_bytes(item.size)
+                        })
+                        .size(10.0)
+                        .font(MONO_MEDIUM)
+                        .color(st.text_muted),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                )
+                .width(Length::Fill)
+                .padding(Padding::from([6, 8]))
+                .style(workstation_row_button(st, is_sel, !item.is_dir, false, 9.0))
+                .on_press(msg);
+
+                list = list.push(mouse_area(row_btn).on_right_press(Message::OpenContextMenu(
+                    ContextMenuTarget::Entry {
+                        slot: PaneSlot::Secondary,
+                        path: item.path.clone(),
+                        is_dir: item.is_dir,
+                    },
+                )));
             }
 
             container(

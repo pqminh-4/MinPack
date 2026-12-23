@@ -16,7 +16,7 @@ pub fn generate_vietnamese_demo_zip() -> Result<PathBuf, String> {
 
     std::fs::write(
         src.join("Tài liệu Q4/Ghi chú kiến trúc tiếng Việt.md"),
-        "# MinPack v0.3.0 Native Rust Iced 0.14\n\n- 100% Native DirectX 12 (`wgpu`)\n- Real Win32 CPU Telemetry & Squarified Treemap\n- `.mpk` v2 Vault (Argon2id + HKDF-SHA256 + AES-256-GCM)\n",
+        "# MinPack v0.4.0 Native Rust Iced 0.14\n\n- 100% Native DirectX 12 (`wgpu`)\n- Real Win32 CPU Telemetry & Squarified Treemap\n- `.mpk` v2 Vault (Argon2id + HKDF-SHA256 + AES-256-GCM)\n",
     )
     .map_err(|e| e.to_string())?;
 

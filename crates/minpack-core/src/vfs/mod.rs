@@ -24,16 +24,6 @@ pub struct VfsItem {
     pub is_junk: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct FolderTreeNode {
-    pub path: String,
-    pub name: String,
-    pub file_count: u32,
-    pub total_size: u64,
-    pub children: Vec<FolderTreeNode>,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum FileCategory {
@@ -127,11 +117,51 @@ impl VfsTree {
         let mut has_encrypted_entries = false;
         let mut junk_entries = 0u64;
 
+        let promote_file_to_dir = |existing_id: u32,
+                                   nodes: &mut Vec<VfsItem>,
+                                   path_to_node: &HashMap<String, u32>,
+                                   total_files: &mut u64,
+                                   total_dirs: &mut u64,
+                                   total_uncompressed: &mut u64,
+                                   total_compressed: &mut u64| {
+            let old_size = nodes[existing_id as usize].size;
+            let old_comp = nodes[existing_id as usize].compressed_size;
+            let parent_path = nodes[existing_id as usize].parent_path.clone();
+
+            let node = &mut nodes[existing_id as usize];
+            node.is_dir = true;
+            node.entry_id = None;
+            node.size = 0;
+            node.compressed_size = 0;
+            node.extension.clear();
+
+            *total_files = total_files.saturating_sub(1);
+            *total_dirs += 1;
+            *total_uncompressed = total_uncompressed.saturating_sub(old_size);
+            *total_compressed = total_compressed.saturating_sub(old_comp);
+
+            let mut cur_parent = parent_path.as_str();
+            while !cur_parent.is_empty() {
+                if let Some(&pid) = path_to_node.get(cur_parent) {
+                    let pnode = &mut nodes[pid as usize];
+                    if pnode.is_dir {
+                        pnode.size = pnode.size.saturating_sub(old_size);
+                        pnode.compressed_size = pnode.compressed_size.saturating_sub(old_comp);
+                        pnode.child_count = pnode.child_count.saturating_sub(1);
+                    }
+                }
+                cur_parent = cur_parent.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
+            }
+        };
+
         let ensure_dir = |dir_path: &str,
                           nodes: &mut Vec<VfsItem>,
                           path_to_node: &mut HashMap<String, u32>,
                           children_by_parent: &mut HashMap<String, Vec<u32>>,
-                          total_dirs: &mut u64| {
+                          total_files: &mut u64,
+                          total_dirs: &mut u64,
+                          total_uncompressed: &mut u64,
+                          total_compressed: &mut u64| {
             let trimmed = dir_path.trim_matches('/');
             if trimmed.is_empty() {
                 return;
@@ -154,10 +184,15 @@ impl VfsTree {
                 acc.push_str(part);
                 if let Some(&existing) = path_to_node.get(&acc) {
                     if !nodes[existing as usize].is_dir {
-                        // Promote colliding file path entry to directory container safely
-                        nodes[existing as usize].is_dir = true;
-                        nodes[existing as usize].extension.clear();
-                        *total_dirs += 1;
+                        promote_file_to_dir(
+                            existing,
+                            nodes,
+                            path_to_node,
+                            total_files,
+                            total_dirs,
+                            total_uncompressed,
+                            total_compressed,
+                        );
                     }
                     continue;
                 }
@@ -216,12 +251,26 @@ impl VfsTree {
                     &mut nodes,
                     &mut path_to_node,
                     &mut children_by_parent,
+                    &mut total_files,
                     &mut total_dirs,
+                    &mut total_uncompressed,
+                    &mut total_compressed,
                 );
             }
 
             if raw.is_dir {
                 if let Some(&existing_id) = path_to_node.get(trimmed) {
+                    if !nodes[existing_id as usize].is_dir {
+                        promote_file_to_dir(
+                            existing_id,
+                            &mut nodes,
+                            &path_to_node,
+                            &mut total_files,
+                            &mut total_dirs,
+                            &mut total_uncompressed,
+                            &mut total_compressed,
+                        );
+                    }
                     let node = &mut nodes[existing_id as usize];
                     node.entry_id = Some(raw.id);
                     node.is_dir = true;
@@ -253,10 +302,13 @@ impl VfsTree {
                     total_dirs += 1;
                 }
             } else {
-                // Handle duplicate file path cleanly: update existing node & adjust rollups
+                // Handle duplicate path cleanly: update existing file or never orphan an existing dir
                 if let Some(&existing_id) = path_to_node.get(trimmed) {
-                    let prev_is_dir = nodes[existing_id as usize].is_dir;
-                    if !prev_is_dir {
+                    if nodes[existing_id as usize].is_dir {
+                        // Never overwrite a directory node in `path_to_node` (would orphan its subtree)
+                        continue;
+                    }
+                    {
                         let old_size = nodes[existing_id as usize].size;
                         let old_comp = nodes[existing_id as usize].compressed_size;
                         let node = &mut nodes[existing_id as usize];
@@ -373,17 +425,6 @@ impl VfsTree {
         }
     }
 
-    /// Returns the total visible file count respecting `hide_junk`.
-    pub fn visible_file_count(&self, hide_junk: bool) -> u64 {
-        if !hide_junk {
-            return self.summary.total_files;
-        }
-        self.nodes
-            .iter()
-            .filter(|n| !n.is_dir && !n.is_junk)
-            .count() as u64
-    }
-
     pub fn list_dir(&self, dir_path: &str, hide_junk: bool) -> Vec<VfsItem> {
         let key = dir_path.trim_matches('/');
         let mut items: Vec<VfsItem> = self
@@ -467,43 +508,6 @@ impl VfsTree {
         });
         matches.truncate(limit);
         matches.into_iter().cloned().collect()
-    }
-
-    /// Returns a nested directory tree for the left sidebar (capped at reasonable depth).
-    pub fn folder_tree(&self, hide_junk: bool) -> Vec<FolderTreeNode> {
-        self.build_folder_children("", hide_junk, 0)
-    }
-
-    fn build_folder_children(
-        &self,
-        parent: &str,
-        hide_junk: bool,
-        depth: usize,
-    ) -> Vec<FolderTreeNode> {
-        if depth > 16 {
-            return Vec::new();
-        }
-        let mut dirs: Vec<&VfsItem> = self
-            .children_by_parent
-            .get(parent)
-            .map(|ids| {
-                ids.iter()
-                    .map(|&id| &self.nodes[id as usize])
-                    .filter(|n| n.is_dir && (!hide_junk || !n.is_junk))
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        dirs.sort_by(|a, b| natural_cmp_ci(&a.name, &b.name));
-        dirs.into_iter()
-            .map(|d| FolderTreeNode {
-                path: d.path.clone(),
-                name: d.name.clone(),
-                file_count: d.child_count,
-                total_size: d.size,
-                children: self.build_folder_children(&d.path, hide_junk, depth + 1),
-            })
-            .collect()
     }
 
     /// Collects all entry_ids recursively underneath a directory (or the single file itself)

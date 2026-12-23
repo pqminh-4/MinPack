@@ -2,7 +2,7 @@
 
 use crate::handlers::archive::spawn_open_archive;
 use crate::handlers::navigation::handle_navigation_message;
-use crate::message::{Message, PaneSlot};
+use crate::message::{DeferredShortcut, Message, PaneSlot};
 use crate::state::tabs::looks_like_archive_path;
 use crate::state::{ActiveModal, MinPackApp, SEARCH_INPUT_ID, widget_id};
 use crate::theme::LayoutMode;
@@ -14,11 +14,14 @@ use zeroize::Zeroizing;
 
 pub fn handle_system_event(app: &mut MinPackApp, ev: Event) -> Task<Message> {
     match ev {
-        Event::Mouse(mouse::Event::CursorMoved { position }) if !app.glass_mode.is_lite() => {
-            app.cursor_norm = [
-                (position.x / (app.window_size.0.max(1) as f32)).clamp(0.0, 1.0),
-                (position.y / (app.window_size.1.max(1) as f32)).clamp(0.0, 1.0),
-            ];
+        Event::Mouse(mouse::Event::CursorMoved { position }) => {
+            app.cursor_pos = position;
+            if !app.glass_mode.is_lite() {
+                app.cursor_norm = [
+                    (position.x / (app.window_size.0.max(1) as f32)).clamp(0.0, 1.0),
+                    (position.y / (app.window_size.1.max(1) as f32)).clamp(0.0, 1.0),
+                ];
+            }
             Task::none()
         }
         Event::Mouse(mouse::Event::CursorLeft) => {
@@ -35,7 +38,10 @@ pub fn handle_system_event(app: &mut MinPackApp, ev: Event) -> Task<Message> {
             Task::none()
         }
         Event::Window(window::Event::Resized(size)) => {
-            app.window_size = (size.width.round() as u32, size.height.round() as u32);
+            // Ignore minimized 0x0 resize events on Windows so closing while minimized never corrupts saved size!
+            if size.width >= 320.0 && size.height >= 240.0 {
+                app.window_size = (size.width.round() as u32, size.height.round() as u32);
+            }
             Task::none()
         }
         Event::Window(window::Event::FileHovered(_)) => {
@@ -48,6 +54,19 @@ pub fn handle_system_event(app: &mut MinPackApp, ev: Event) -> Task<Message> {
         }
         Event::Window(window::Event::FileDropped(path)) => {
             app.is_file_hovered = false;
+            // Multi-file drag-in emits one FileDropped per item: accumulate if DropFilesChoice or CreateArchive is already open!
+            if let ActiveModal::DropFilesChoice { ref mut paths } = app.modal {
+                if !paths.contains(&path) {
+                    paths.push(path);
+                }
+                return Task::none();
+            }
+            if matches!(app.modal, ActiveModal::CreateArchive) {
+                if !app.create_form.inputs.contains(&path) {
+                    app.create_form.inputs.push(path);
+                }
+                return Task::none();
+            }
             if path.is_file() && looks_like_archive_path(&path) {
                 return spawn_open_archive(path, PaneSlot::Primary, None, None);
             }
@@ -69,10 +88,10 @@ pub fn handle_system_event(app: &mut MinPackApp, ev: Event) -> Task<Message> {
         Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => {
             app.modifiers = modifiers;
 
-            // Escape ALWAYS closes active modal, glass popover, or clears search/selection
+            // Escape ALWAYS closes active context menu, active modal, or clears search
             if matches!(key, Key::Named(keyboard::key::Named::Escape)) {
-                if app.glass_panel_open {
-                    app.glass_panel_open = false;
+                if app.context_menu.is_some() {
+                    app.context_menu = None;
                     return Task::none();
                 }
                 if !matches!(app.modal, ActiveModal::None) {
@@ -86,6 +105,14 @@ pub fn handle_system_event(app: &mut MinPackApp, ev: Event) -> Task<Message> {
                     app.search_query.clear();
                     app.invalidate_file_list_cache();
                     app.refresh_file_list_cache();
+                }
+                return Task::none();
+            }
+
+            // ConfirmDelete modal supports Enter to confirm
+            if matches!(app.modal, ActiveModal::ConfirmDelete { .. }) {
+                if matches!(key, Key::Named(keyboard::key::Named::Enter)) {
+                    return app.update(Message::ConfirmDeleteSubmit);
                 }
                 return Task::none();
             }
@@ -130,10 +157,10 @@ pub fn handle_system_event(app: &mut MinPackApp, ev: Event) -> Task<Message> {
                     Key::Character("l" | "L") => {
                         return app.update(Message::OpenCreateModal(CreateFormat::MpkVault));
                     }
-                    Key::Character("e" | "E") => {
+                    Key::Character("e" | "E") if !app.tabs.is_empty() => {
                         return app.update(Message::PickSmartExtractAll);
                     }
-                    Key::Character("u" | "U") => {
+                    Key::Character("u" | "U") if !app.tabs.is_empty() => {
                         return app.update(Message::RewriteUtf8Zip);
                     }
                     Key::Character("f" | "F") => {
@@ -143,7 +170,7 @@ pub fn handle_system_event(app: &mut MinPackApp, ev: Event) -> Task<Message> {
                         return app.update(Message::OpenSettingsModal);
                     }
                     Key::Character("a" | "A") if !app.tabs.is_empty() => {
-                        return app.update(Message::SelectAllEntries);
+                        return check_search_focus(DeferredShortcut::SelectAll);
                     }
                     Key::Character("w" | "W") if !app.tabs.is_empty() => {
                         let idx = app.active_tab;
@@ -152,7 +179,7 @@ pub fn handle_system_event(app: &mut MinPackApp, ev: Event) -> Task<Message> {
                     Key::Character("t" | "T") if modifiers.shift() => {
                         return app.update(Message::CycleTheme);
                     }
-                    Key::Character("t" | "T") => {
+                    Key::Character("t" | "T") if !app.tabs.is_empty() => {
                         return app.update(Message::VerifyIntegrity);
                     }
                     _ => {}
@@ -178,44 +205,27 @@ pub fn handle_system_event(app: &mut MinPackApp, ev: Event) -> Task<Message> {
                 }
             }
 
-            // Navigation keys (only when no modifiers and archive is open)
+            // Navigation & editing keys: always verify SEARCH_INPUT_ID is NOT focused so typing
+            // Delete / Backspace / Arrow keys in the search box NEVER deletes archive entries!
             if !modifiers.command() && !modifiers.alt() && !app.tabs.is_empty() {
                 match key {
                     Key::Named(keyboard::key::Named::F2) => {
-                        return app.update(Message::OpenRenameModal);
+                        return check_search_focus(DeferredShortcut::OpenRename);
                     }
                     Key::Named(keyboard::key::Named::Delete) => {
-                        return app.update(Message::EditDeleteSelected);
+                        return check_search_focus(DeferredShortcut::DeleteSelected);
                     }
                     Key::Named(keyboard::key::Named::ArrowDown) => {
-                        return move_file_selection(app, 1);
+                        return check_search_focus(DeferredShortcut::MoveDown);
                     }
                     Key::Named(keyboard::key::Named::ArrowUp) => {
-                        return move_file_selection(app, -1);
+                        return check_search_focus(DeferredShortcut::MoveUp);
                     }
                     Key::Named(keyboard::key::Named::Enter) => {
-                        if let Some(sel) =
-                            app.active_tab().and_then(|t| t.selection.primary.clone())
-                        {
-                            let is_dir = app
-                                .cached_items()
-                                .iter()
-                                .find(|n| n.path == sel)
-                                .map(|n| n.is_dir)
-                                .unwrap_or(false);
-                            if is_dir {
-                                return handle_navigation_message(
-                                    app,
-                                    Message::NavigateDir(PaneSlot::Primary, sel),
-                                );
-                            }
-                        }
+                        return check_search_focus(DeferredShortcut::EnterDir);
                     }
                     Key::Named(keyboard::key::Named::Backspace) if app.search_query.is_empty() => {
-                        return handle_navigation_message(
-                            app,
-                            Message::NavigateParent(PaneSlot::Primary),
-                        );
+                        return check_search_focus(DeferredShortcut::NavigateParent);
                     }
                     _ => {}
                 }
@@ -224,6 +234,48 @@ pub fn handle_system_event(app: &mut MinPackApp, ev: Event) -> Task<Message> {
         }
 
         _ => Task::none(),
+    }
+}
+
+fn check_search_focus(action: DeferredShortcut) -> Task<Message> {
+    operation::is_focused(widget_id(SEARCH_INPUT_ID))
+        .map(move |focused| Message::CheckSearchFocusForShortcut(action, focused))
+}
+
+pub fn dispatch_deferred_shortcut(
+    app: &mut MinPackApp,
+    action: DeferredShortcut,
+    is_search_focused: bool,
+) -> Task<Message> {
+    if is_search_focused || !matches!(app.modal, ActiveModal::None) || app.tabs.is_empty() {
+        return Task::none();
+    }
+    match action {
+        DeferredShortcut::SelectAll => app.update(Message::SelectAllEntries),
+        DeferredShortcut::OpenRename => app.update(Message::OpenRenameModal),
+        DeferredShortcut::DeleteSelected => app.update(Message::EditDeleteSelected),
+        DeferredShortcut::MoveDown => move_file_selection(app, 1),
+        DeferredShortcut::MoveUp => move_file_selection(app, -1),
+        DeferredShortcut::EnterDir => {
+            if let Some(sel) = app.active_tab().and_then(|t| t.selection.primary.clone()) {
+                let is_dir = app
+                    .cached_items()
+                    .iter()
+                    .find(|n| n.path == sel)
+                    .map(|n| n.is_dir)
+                    .unwrap_or(false);
+                if is_dir {
+                    return handle_navigation_message(
+                        app,
+                        Message::NavigateDir(PaneSlot::Primary, sel),
+                    );
+                }
+            }
+            Task::none()
+        }
+        DeferredShortcut::NavigateParent => {
+            handle_navigation_message(app, Message::NavigateParent(PaneSlot::Primary))
+        }
     }
 }
 

@@ -14,39 +14,46 @@ use crate::theme::{
 };
 use crate::views::icons;
 use iced::widget::{
-    button, column, container, image, markdown, row, scrollable, space, text, text_editor,
+    button, column, container, image, markdown, mouse_area, row, scrollable, space, text,
+    text_editor,
 };
 use iced::{Alignment, ContentFit, Element, Length};
 use minstudio_ui::fonts::{MONO_MEDIUM, UI_SEMIBOLD};
 
-fn map_language_to_syntect_ext(language: &str) -> &str {
+pub(crate) fn map_language_to_syntect_ext(language: &str) -> &str {
     match language.to_ascii_lowercase().as_str() {
-        "rust" => "rs",
-        "typescript" | "tsx" => "ts",
-        "javascript" | "jsx" => "js",
-        "python" => "py",
-        "markdown" => "md",
-        "shell" | "bash" | "sh" => "sh",
-        "powershell" => "ps1",
-        "batch" | "cmd" => "bat",
+        "rust" | "rs" => "rs",
+        "typescript" | "tsx" | "ts" => "ts",
+        "javascript" | "jsx" | "js" => "js",
+        "python" | "py" => "py",
+        "markdown" | "md" => "md",
+        "shell" | "bash" | "sh" | "zsh" => "sh",
+        "powershell" | "ps1" => "ps1",
+        "batch" | "bat" | "cmd" => "bat",
         "yaml" | "yml" => "yaml",
         "toml" => "toml",
-        "json" | "jsonc" => "json",
-        "html" | "htm" => "html",
-        "css" | "scss" => "css",
+        "json" | "jsonc" | "jsonl" => "json",
+        "html" | "htm" | "vue" | "svelte" => "html",
+        "css" | "scss" | "sass" => "css",
         "xml" | "svg" => "xml",
         "c" | "h" => "c",
         "cpp" | "cxx" | "cc" | "hpp" => "cpp",
         "csharp" | "cs" => "cs",
         "java" => "java",
         "kotlin" | "kt" => "kt",
+        "swift" => "swift",
+        "zig" => "zig",
         "go" => "go",
         "sql" => "sql",
         "php" => "php",
         "ruby" | "rb" => "rb",
         "lua" => "lua",
-        "ini" | "cfg" => "ini",
+        "ini" | "cfg" | "conf" | "env" => "ini",
+        "diff" | "patch" => "diff",
+        "makefile" => "Makefile",
         "dockerfile" => "Dockerfile",
+        "graphql" | "gql" => "graphql",
+        "csv" | "tsv" => "csv",
         _ => "txt",
     }
 }
@@ -123,15 +130,18 @@ pub fn view_preview_body<'a>(app: &'a MinPackApp, compact: bool) -> Element<'a, 
             decode_ms,
         } => {
             let max_h = if compact { 176.0 } else { 270.0 };
-            let img_stage = container(
-                image(handle.clone())
-                    .width(Length::Fill)
-                    .height(Length::Fixed(max_h))
-                    .content_fit(ContentFit::Contain),
+            let img_stage = mouse_area(
+                container(
+                    image(handle.clone())
+                        .width(Length::Fill)
+                        .height(Length::Fixed(max_h))
+                        .content_fit(ContentFit::Contain),
+                )
+                .padding(6)
+                .width(Length::Fill)
+                .style(surface_style(p.input_bg, p.border, 10.0)),
             )
-            .padding(6)
-            .width(Length::Fill)
-            .style(surface_style(p.input_bg, p.border, 10.0));
+            .on_press(Message::OpenImageLightbox);
 
             let meta_row = row![
                 text(format!("{original_width} × {original_height} px"))
@@ -157,10 +167,15 @@ pub fn view_preview_body<'a>(app: &'a MinPackApp, compact: bool) -> Element<'a, 
                         .color(p.text_primary),
                     space::horizontal(),
                     text("RGBA8 GPU")
-                        .size(9.8)
+                        .size(9.5)
                         .font(MONO_MEDIUM)
                         .color(p.accent),
+                    button(text(format!("⤢ {}", t.open_lightbox_btn)).size(9.8))
+                        .padding([2, 7])
+                        .style(ghost_button(p, 999.0))
+                        .on_press(Message::OpenImageLightbox),
                 ]
+                .spacing(6)
                 .align_y(Alignment::Center),
                 img_stage,
                 meta_row,
@@ -178,12 +193,26 @@ pub fn view_preview_body<'a>(app: &'a MinPackApp, compact: bool) -> Element<'a, 
             raw_size,
             decode_ms,
         } => {
-            let max_h = if compact { 205.0 } else { 320.0 };
+            let stage_h = if compact { 215.0 } else { 320.0 };
+            let base_w = if compact { 268.0 } else { 420.0 };
+            let zoomed_w = (base_w * zoom.clamp(0.75, 2.25)).clamp(200.0, 980.0);
             let pdf_stage = container(
-                image(handle.clone())
-                    .width(Length::Fill)
-                    .height(Length::Fixed(max_h))
-                    .content_fit(ContentFit::Contain),
+                scrollable(
+                    container(
+                        image(handle.clone())
+                            .width(Length::Fixed(zoomed_w))
+                            .content_fit(ContentFit::Contain),
+                    )
+                    .width(Length::Shrink)
+                    .align_x(Alignment::Center),
+                )
+                .direction(scrollable::Direction::Both {
+                    vertical: scrollable::Scrollbar::new().width(4).scroller_width(4),
+                    horizontal: scrollable::Scrollbar::new().width(4).scroller_width(4),
+                })
+                .width(Length::Fill)
+                .height(Length::Fixed(stage_h))
+                .style(slim_scrollable(p)),
             )
             .padding(6)
             .width(Length::Fill)
@@ -195,33 +224,18 @@ pub fn view_preview_body<'a>(app: &'a MinPackApp, compact: bool) -> Element<'a, 
                 format!("{} / {}", page_index + 1, total_pages)
             };
 
-            let controls = row![
-                button(text(t.page_prev).size(10.5))
+            let nav_row = row![
+                button(text(t.page_prev).size(10.0))
                     .padding([4, 8])
                     .style(ghost_button(p, 7.0))
                     .on_press_maybe((*page_index > 0).then_some(Message::PdfPrevPage)),
                 space::horizontal(),
-                text(format!(
-                    "{page_display} • {} ({decode_ms} ms)",
-                    format_bytes(*raw_size)
-                ))
-                .size(10.0)
-                .font(MONO_MEDIUM)
-                .color(p.text_secondary),
-                space::horizontal(),
-                button(text("−").size(11))
-                    .padding([3, 7])
-                    .style(ghost_button(p, 6.0))
-                    .on_press(Message::PdfZoomOut),
-                text(format!("{:.0}%", zoom * 100.0))
-                    .size(9.8)
+                text(page_display)
+                    .size(10.5)
                     .font(MONO_MEDIUM)
-                    .color(p.accent),
-                button(text("+").size(11))
-                    .padding([3, 7])
-                    .style(ghost_button(p, 6.0))
-                    .on_press(Message::PdfZoomIn),
-                button(text(t.page_next).size(10.5))
+                    .color(p.text_primary),
+                space::horizontal(),
+                button(text(t.page_next).size(10.0))
                     .padding([4, 8])
                     .style(ghost_button(p, 7.0))
                     .on_press_maybe(
@@ -229,7 +243,29 @@ pub fn view_preview_body<'a>(app: &'a MinPackApp, compact: bool) -> Element<'a, 
                             .then_some(Message::PdfNextPage)
                     ),
             ]
-            .spacing(4)
+            .spacing(6)
+            .align_y(Alignment::Center);
+
+            let zoom_row = row![
+                button(text("−").size(11))
+                    .padding([2, 8])
+                    .style(ghost_button(p, 6.0))
+                    .on_press(Message::PdfZoomOut),
+                text(format!("{:.0}%", zoom * 100.0))
+                    .size(9.8)
+                    .font(MONO_MEDIUM)
+                    .color(p.accent),
+                button(text("+").size(11))
+                    .padding([2, 8])
+                    .style(ghost_button(p, 6.0))
+                    .on_press(Message::PdfZoomIn),
+                space::horizontal(),
+                text(format!("{} • {decode_ms} ms", format_bytes(*raw_size)))
+                    .size(9.8)
+                    .font(MONO_MEDIUM)
+                    .color(p.text_secondary),
+            ]
+            .spacing(5)
             .align_y(Alignment::Center);
 
             column![
@@ -240,15 +276,16 @@ pub fn view_preview_body<'a>(app: &'a MinPackApp, compact: bool) -> Element<'a, 
                         .color(p.text_primary),
                     space::horizontal(),
                     text("HAYRO RAM PDF")
-                        .size(9.8)
+                        .size(9.5)
                         .font(MONO_MEDIUM)
                         .color(p.success),
                 ]
                 .align_y(Alignment::Center),
                 pdf_stage,
-                controls,
+                nav_row,
+                zoom_row,
             ]
-            .spacing(7)
+            .spacing(6)
             .into()
         }
 

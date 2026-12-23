@@ -11,12 +11,12 @@ use iced::widget::canvas::{self, Frame, Geometry, Path, Stroke, gradient};
 use iced::{Color, Point, Rectangle, Renderer, Size, Theme};
 use std::f32::consts::{PI, TAU};
 
-pub struct AuroraBackdrop {
+pub struct AuroraBackdrop<'a> {
     pub palette: Palette,
-    pub accent_phase: f32,
+    pub cache: &'a canvas::Cache,
 }
 
-impl<M> canvas::Program<M> for AuroraBackdrop {
+impl<M> canvas::Program<M> for AuroraBackdrop<'_> {
     type State = ();
 
     fn draw(
@@ -27,73 +27,73 @@ impl<M> canvas::Program<M> for AuroraBackdrop {
         bounds: Rectangle,
         _cursor: mouse::Cursor,
     ) -> Vec<Geometry> {
-        let mut frame = Frame::new(renderer, bounds.size());
-        let w = bounds.width;
-        let h = bounds.height;
+        let geom = self.cache.draw(renderer, bounds.size(), |frame| {
+            let w = bounds.width;
+            let h = bounds.height;
 
-        // 1. Base frosted window fill with silky diagonal Aurora sheen
-        if self.palette.is_dark {
-            let base_grad = gradient::Linear::new(Point::ORIGIN, Point::new(w, h))
-                .add_stop(0.0, rgba(16, 26, 44, self.palette.base_bg.a))
-                .add_stop(0.42, self.palette.base_bg)
-                .add_stop(1.0, rgba(11, 14, 24, self.palette.base_bg.a));
-            frame.fill_rectangle(Point::ORIGIN, bounds.size(), base_grad);
-        } else {
-            let base_grad = gradient::Linear::new(Point::ORIGIN, Point::new(w, h))
-                .add_stop(0.0, rgba(247, 250, 255, self.palette.base_bg.a))
-                .add_stop(0.55, self.palette.base_bg)
-                .add_stop(1.0, rgba(238, 242, 249, self.palette.base_bg.a));
-            frame.fill_rectangle(Point::ORIGIN, bounds.size(), base_grad);
-        }
+            // 1. Base frosted window fill with silky diagonal Aurora sheen
+            if self.palette.is_dark {
+                let base_grad = gradient::Linear::new(Point::ORIGIN, Point::new(w, h))
+                    .add_stop(0.0, rgba(16, 26, 44, self.palette.base_bg.a))
+                    .add_stop(0.42, self.palette.base_bg)
+                    .add_stop(1.0, rgba(11, 14, 24, self.palette.base_bg.a));
+                frame.fill_rectangle(Point::ORIGIN, bounds.size(), base_grad);
+            } else {
+                let base_grad = gradient::Linear::new(Point::ORIGIN, Point::new(w, h))
+                    .add_stop(0.0, rgba(247, 250, 255, self.palette.base_bg.a))
+                    .add_stop(0.55, self.palette.base_bg)
+                    .add_stop(1.0, rgba(238, 242, 249, self.palette.base_bg.a));
+                frame.fill_rectangle(Point::ORIGIN, bounds.size(), base_grad);
+            }
 
-        // 2. Velvety 36-layer radial ambient Aurora bloom behind hero region (zero banding)
-        let shift = (self.accent_phase * 0.6).sin() * 14.0;
-        if self.palette.is_dark {
-            let cyan_center = Point::new(w * 0.22 + shift, h * 0.22);
-            fill_soft_radial_glow(&mut frame, cyan_center, w * 0.50, 86, 212, 224, 0.13);
-            fill_soft_radial_glow(
-                &mut frame,
-                Point::new(w * 0.34 + shift, h * 0.28),
-                w * 0.44,
-                46,
-                124,
-                246,
-                0.08,
+            // 2. Velvety 36-layer radial ambient Aurora bloom behind hero region (cached once!)
+            if self.palette.is_dark {
+                let cyan_center = Point::new(w * 0.22, h * 0.22);
+                fill_soft_radial_glow(frame, cyan_center, w * 0.50, 86, 212, 224, 0.13);
+                fill_soft_radial_glow(
+                    frame,
+                    Point::new(w * 0.34, h * 0.28),
+                    w * 0.44,
+                    46,
+                    124,
+                    246,
+                    0.08,
+                );
+                let violet_center = Point::new(w * 0.84, h * 0.14);
+                fill_soft_radial_glow(frame, violet_center, w * 0.44, 99, 102, 241, 0.08);
+            } else {
+                let sky_center = Point::new(w * 0.20, h * 0.18);
+                fill_soft_radial_glow(frame, sky_center, w * 0.48, 56, 189, 248, 0.08);
+            }
+
+            // 3. Subtle top divider below 42px custom titlebar
+            let divider = Path::line(Point::new(0.0, 42.0), Point::new(w, 42.0));
+            frame.stroke(
+                &divider,
+                Stroke::default()
+                    .with_color(if self.palette.is_dark {
+                        rgba(255, 255, 255, 0.07)
+                    } else {
+                        rgba(15, 23, 42, 0.07)
+                    })
+                    .with_width(1.0),
             );
-            let violet_center = Point::new(w * 0.84 - shift * 0.6, h * 0.14);
-            fill_soft_radial_glow(&mut frame, violet_center, w * 0.44, 99, 102, 241, 0.08);
-        } else {
-            let sky_center = Point::new(w * 0.20 + shift, h * 0.18);
-            fill_soft_radial_glow(&mut frame, sky_center, w * 0.48, 56, 189, 248, 0.08);
-        }
 
-        // 3. Subtle top divider below 42px custom titlebar
-        let divider = Path::line(Point::new(0.0, 42.0), Point::new(w, 42.0));
-        frame.stroke(
-            &divider,
-            Stroke::default()
-                .with_color(if self.palette.is_dark {
-                    rgba(255, 255, 255, 0.07)
-                } else {
-                    rgba(15, 23, 42, 0.07)
-                })
-                .with_width(1.0),
-        );
+            // 4. Crisp 1px inset hairline frame border
+            let border_rect = Path::rectangle(Point::new(0.5, 0.5), Size::new(w - 1.0, h - 1.0));
+            frame.stroke(
+                &border_rect,
+                Stroke::default()
+                    .with_color(if self.palette.is_dark {
+                        rgba(255, 255, 255, 0.13)
+                    } else {
+                        rgba(15, 23, 42, 0.11)
+                    })
+                    .with_width(1.0),
+            );
+        });
 
-        // 4. Crisp 1px inset hairline frame border
-        let border_rect = Path::rectangle(Point::new(0.5, 0.5), Size::new(w - 1.0, h - 1.0));
-        frame.stroke(
-            &border_rect,
-            Stroke::default()
-                .with_color(if self.palette.is_dark {
-                    rgba(255, 255, 255, 0.13)
-                } else {
-                    rgba(15, 23, 42, 0.11)
-                })
-                .with_width(1.0),
-        );
-
-        vec![frame.into_geometry()]
+        vec![geom]
     }
 }
 

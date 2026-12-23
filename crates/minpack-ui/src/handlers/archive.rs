@@ -6,8 +6,9 @@ use crate::handlers::preview;
 use crate::i18n::{Language, tr};
 use crate::message::{Message, OpenFailureKind, PaneSlot};
 use crate::state::{
-    ActiveModal, ArchiveTab, LiveProgressSink, MinPackApp, PendingProtectedAction, PreviewState,
-    RENAME_INPUT_ID, SecondaryPane, UNLOCK_INPUT_ID, widget_id,
+    ActiveModal, ArchiveTab, FILE_LIST_SCROLL_ID, LiveProgressSink, MinPackApp,
+    PendingProtectedAction, PreviewState, RENAME_INPUT_ID, SecondaryPane, UNLOCK_INPUT_ID,
+    widget_id,
 };
 use crate::theme::format_bytes;
 use iced::Task;
@@ -92,13 +93,17 @@ pub fn spawn_open_archive(
     )
 }
 
-/// Shell-extension launched Quick Smart/Subfolder Extract with real UI progress + auto-unlock!
+/// Shell-extension launched Quick Smart/Subfolder Extract supporting multi-select archives
+/// sequentially (zero file-lock race with `spawn_open_archive`, processes all selected archives!).
 pub fn spawn_quick_shell_extract(
     app: &mut MinPackApp,
-    archive_path: PathBuf,
+    archive_paths: Vec<PathBuf>,
     mode: SmartExtractMode,
 ) -> Task<Message> {
-    let dest_dir = archive_path
+    let Some(first) = archive_paths.first().cloned() else {
+        return Task::none();
+    };
+    let first_dest = first
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .map(|p| p.to_path_buf())
@@ -116,80 +121,176 @@ pub fn spawn_quick_shell_extract(
     app.reset_progress();
     let shared = app.progress_shared.clone();
 
-    Task::batch([
-        spawn_open_archive(archive_path.clone(), PaneSlot::Primary, None, None),
-        Task::perform(
-            async move {
-                let d_clone = dest_dir.clone();
-                let res = tokio::task::spawn_blocking(move || {
+    Task::perform(
+        async move {
+            let dest_out = first_dest.clone();
+            let res = tokio::task::spawn_blocking(move || {
+                let mut total_files = 0u64;
+                let mut total_dirs = 0u64;
+                let mut total_bytes = 0u64;
+                let mut total_skipped = 0u64;
+                let mut total_ms = 0u64;
+                let mut last_dir = dest_out.to_string_lossy().into_owned();
+                let mut created_sub = false;
+
+                for archive_path in &archive_paths {
+                    if cancel.is_cancelled() {
+                        return Err((
+                            minpack_core::CoreError::Cancelled.to_string(),
+                            OpenFailureKind::Other,
+                        ));
+                    }
+                    let dest_dir = archive_path
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .map(|p| p.to_path_buf())
+                        .unwrap_or_else(|| PathBuf::from("."));
                     let opened =
-                        OpenedArchive::open(&archive_path, None, None, EncodingChoice::Auto)
+                        OpenedArchive::open(archive_path, None, None, EncodingChoice::Auto)
                             .map_err(|e| classify_core_err(&e))?;
-                    let sink = LiveProgressSink(shared);
-                    opened
-                        .extract(None, &d_clone, &opts, "shell-x", &sink, &cancel)
-                        .map_err(|e| classify_core_err(&e))
+                    let sink = LiveProgressSink(shared.clone());
+                    let rep = opened
+                        .extract(None, &dest_dir, &opts, "shell-x", &sink, &cancel)
+                        .map_err(|e| classify_core_err(&e))?;
+                    total_files = total_files.saturating_add(rep.files_extracted);
+                    total_dirs = total_dirs.saturating_add(rep.dirs_created);
+                    total_bytes = total_bytes.saturating_add(rep.bytes_written);
+                    total_skipped = total_skipped.saturating_add(rep.skipped_files);
+                    total_ms = total_ms.saturating_add(rep.elapsed_ms);
+                    last_dir = rep.output_dir;
+                    created_sub |= rep.smart_folder_created;
+                }
+
+                Ok(minpack_core::ExtractReport {
+                    output_dir: if archive_paths.len() > 1 {
+                        format!("{} ({} archives)", dest_out.display(), archive_paths.len())
+                    } else {
+                        last_dir
+                    },
+                    files_extracted: total_files,
+                    dirs_created: total_dirs,
+                    bytes_written: total_bytes,
+                    skipped_files: total_skipped,
+                    elapsed_ms: total_ms,
+                    smart_folder_created: created_sub,
                 })
-                .await
-                .unwrap_or_else(|e| Err((e.to_string(), OpenFailureKind::Other)));
-                (res, dest_dir)
-            },
-            |(result, dest_dir)| Message::ExtractFinished {
-                result,
-                dest_dir,
-                selected_only: false,
-            },
-        ),
-    ])
+            })
+            .await
+            .unwrap_or_else(|e| Err((e.to_string(), OpenFailureKind::Other)));
+            (res, first_dest)
+        },
+        |(result, dest_dir)| Message::ExtractFinished {
+            tab_id: None,
+            result,
+            dest_dir,
+            selected_only: false,
+        },
+    )
 }
 
-pub fn spawn_quick_shell_fix_utf8(app: &mut MinPackApp, zip_path: PathBuf) -> Task<Message> {
+/// Runs in-place UTF-8 rewrite sequentially across all selected ZIPs BEFORE opening the first ZIP
+/// (eliminates concurrent read/write sharing violations on Windows!).
+pub fn spawn_quick_shell_fix_utf8(app: &mut MinPackApp, zip_paths: Vec<PathBuf>) -> Task<Message> {
+    let Some(first) = zip_paths.first().cloned() else {
+        return Task::none();
+    };
     app.busy_label = Some(tr(app.lang).rewrite_utf8_zip.to_string());
-    Task::batch([
-        spawn_open_archive(zip_path.clone(), PaneSlot::Primary, None, None),
-        Task::perform(
-            async move {
-                tokio::task::spawn_blocking(move || {
-                    let opened = OpenedArchive::open(&zip_path, None, None, EncodingChoice::Auto)
+    Task::perform(
+        async move {
+            tokio::task::spawn_blocking(move || {
+                let mut total_count = 0u64;
+                for zip_path in &zip_paths {
+                    let opened = OpenedArchive::open(zip_path, None, None, EncodingChoice::Auto)
                         .map_err(|e| e.to_string())?;
-                    let count = rewrite_zip_utf8(&zip_path, &opened.decoded_paths, &zip_path)
+                    let count = rewrite_zip_utf8(zip_path, &opened.decoded_paths, zip_path)
                         .map_err(|e| e.to_string())?;
-                    Ok((zip_path, count))
-                })
-                .await
-                .unwrap_or_else(|e| Err(e.to_string()))
-            },
-            Message::RewriteUtf8Finished,
-        ),
-    ])
+                    total_count = total_count.saturating_add(count);
+                }
+                Ok((first, total_count))
+            })
+            .await
+            .unwrap_or_else(|e| Err(e.to_string()))
+        },
+        |result| Message::RewriteUtf8Finished {
+            result,
+            open_after: true,
+        },
+    )
 }
 
-pub fn spawn_quick_shell_verify(app: &mut MinPackApp, archive_path: PathBuf) -> Task<Message> {
+/// Verifies all selected archives sequentially BEFORE opening the first archive (zero unlock race!).
+pub fn spawn_quick_shell_verify(
+    app: &mut MinPackApp,
+    archive_paths: Vec<PathBuf>,
+) -> Task<Message> {
+    let Some(first) = archive_paths.first().cloned() else {
+        return Task::none();
+    };
     let cancel = CancelToken::new();
     app.active_cancel = Some(cancel.clone());
     app.busy_label = Some(tr(app.lang).verifying_now.to_string());
     app.reset_progress();
     let shared = app.progress_shared.clone();
 
-    Task::batch([
-        spawn_open_archive(archive_path.clone(), PaneSlot::Primary, None, None),
-        Task::perform(
-            async move {
-                tokio::task::spawn_blocking(move || {
+    Task::perform(
+        async move {
+            let first_clone = first.clone();
+            let res = tokio::task::spawn_blocking(move || {
+                let mut total_files = 0u64;
+                let mut total_bytes = 0u64;
+                let mut total_ms = 0u64;
+                let mut total_chunks_v = 0u64;
+                let mut total_chunks_t = 0u64;
+                let mut all_failures = Vec::new();
+                for archive_path in &archive_paths {
+                    if cancel.is_cancelled() {
+                        return Err((
+                            minpack_core::CoreError::Cancelled.to_string(),
+                            OpenFailureKind::Other,
+                        ));
+                    }
                     let opened =
-                        OpenedArchive::open(&archive_path, None, None, EncodingChoice::Auto)
+                        OpenedArchive::open(archive_path, None, None, EncodingChoice::Auto)
                             .map_err(|e| classify_core_err(&e))?;
-                    let sink = LiveProgressSink(shared);
-                    opened
+                    let sink = LiveProgressSink(shared.clone());
+                    let rep = opened
                         .verify(None, "shell-verify", &sink, &cancel)
-                        .map_err(|e| classify_core_err(&e))
+                        .map_err(|e| classify_core_err(&e))?;
+                    total_files = total_files.saturating_add(rep.files_checked);
+                    total_bytes = total_bytes.saturating_add(rep.bytes_checked);
+                    total_ms = total_ms.saturating_add(rep.elapsed_ms);
+                    total_chunks_v = total_chunks_v.saturating_add(rep.chunks_verified);
+                    total_chunks_t = total_chunks_t.saturating_add(rep.chunks_total);
+                    if !rep.ok {
+                        let fname = archive_path
+                            .file_name()
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        for f in rep.failures {
+                            all_failures.push(format!("[{fname}] {f}"));
+                        }
+                    }
+                }
+                Ok(minpack_core::VerifyReport {
+                    ok: all_failures.is_empty(),
+                    files_checked: total_files,
+                    bytes_checked: total_bytes,
+                    failures: all_failures,
+                    elapsed_ms: total_ms,
+                    chunks_verified: total_chunks_v,
+                    chunks_total: total_chunks_t,
                 })
-                .await
-                .unwrap_or_else(|e| Err((e.to_string(), OpenFailureKind::Other)))
-            },
-            Message::VerifyFinished,
-        ),
-    ])
+            })
+            .await
+            .unwrap_or_else(|e| Err((e.to_string(), OpenFailureKind::Other)));
+            (res, first_clone)
+        },
+        |(result, open_path)| Message::VerifyFinished {
+            tab_id: None,
+            result,
+            open_after: Some(open_path),
+        },
+    )
 }
 
 pub fn spawn_quick_shell_compress(
@@ -245,7 +346,7 @@ pub fn handle_archive_message(app: &mut MinPackApp, msg: Message) -> Task<Messag
             },
             move |opt| match opt {
                 Some(path) => Message::OpenArchivePath(path, slot, None, None),
-                None => Message::DismissToast,
+                None => Message::NoOp,
             },
         ),
 
@@ -285,7 +386,8 @@ pub fn handle_archive_message(app: &mut MinPackApp, msg: Message) -> Task<Messag
 
                 let repaired = opened.encoding_report.was_repaired;
                 let applied = opened.encoding_report.applied_encoding.clone();
-                let tab = ArchiveTab::new(path.clone(), opened, used_password, used_keyfile);
+                let mut tab = ArchiveTab::new(path.clone(), opened, used_password, used_keyfile);
+                tab.refresh_treemap(app.hide_junk);
 
                 // Record in Recent Archives
                 app.settings
@@ -310,6 +412,7 @@ pub fn handle_archive_message(app: &mut MinPackApp, msg: Message) -> Task<Messag
                         app.preview = PreviewState::Empty;
                         app.preview_pdf_page = 0;
                         app.file_list_scroll_y = 0.0;
+                        app.refresh_dual_diff_cache();
                         app.invalidate_file_list_cache();
                         app.refresh_file_list_cache();
 
@@ -319,10 +422,17 @@ pub fn handle_archive_message(app: &mut MinPackApp, msg: Message) -> Task<Messag
                                 false,
                             ));
                         }
-                        preview::maybe_spawn_filmstrip_thumbnails(app)
+                        Task::batch([
+                            operation::snap_to(
+                                widget_id(FILE_LIST_SCROLL_ID),
+                                operation::RelativeOffset::START,
+                            ),
+                            preview::maybe_spawn_filmstrip_thumbnails(app),
+                        ])
                     }
                     PaneSlot::Secondary => {
                         app.secondary = SecondaryPane::Archive(Box::new(tab));
+                        app.refresh_dual_diff_cache();
                         Task::none()
                     }
                 }
@@ -361,12 +471,23 @@ pub fn handle_archive_message(app: &mut MinPackApp, msg: Message) -> Task<Messag
             let Some(tab) = app.active_tab() else {
                 return Task::none();
             };
+            let tab_id = tab.id;
             let parent_archive = tab.archive.clone();
             let parent_pw = tab.password.clone();
-            spawn_open_nested_ram(parent_archive, parent_pw, entry_id, virtual_name, None)
+            spawn_open_nested_ram(
+                Some(tab_id),
+                parent_archive,
+                parent_pw,
+                entry_id,
+                virtual_name,
+                None,
+                None,
+            )
         }
 
         Message::NestedArchiveOpened {
+            tab_id,
+            entry_id,
             virtual_name,
             result,
             used_password,
@@ -375,12 +496,21 @@ pub fn handle_archive_message(app: &mut MinPackApp, msg: Message) -> Task<Messag
                 app.modal = ActiveModal::None;
                 app.unlock_password = Zeroizing::new(String::new());
                 app.unlock_keyfile = None;
-                if let Some(tab) = app.active_tab_mut() {
+                let hide_junk = app.hide_junk;
+                let target_tab = if let Some(tid) = tab_id {
+                    app.tabs.iter_mut().find(|t| t.id == tid)
+                } else {
+                    app.active_tab_mut()
+                };
+                if let Some(tab) = target_tab {
                     tab.push_nested_ram(virtual_name.clone(), nested, used_password);
+                    tab.refresh_treemap(hide_junk);
                 }
                 app.category_filter = None;
                 app.search_query.clear();
                 app.preview = PreviewState::Empty;
+                app.file_list_scroll_y = 0.0;
+                app.refresh_dual_diff_cache();
                 app.invalidate_file_list_cache();
                 app.refresh_file_list_cache();
                 let msg = match app.lang {
@@ -392,18 +522,21 @@ pub fn handle_archive_message(app: &mut MinPackApp, msg: Message) -> Task<Messag
                     }
                 };
                 app.toast = Some((msg, false));
-                preview::maybe_spawn_filmstrip_thumbnails(app)
+                Task::batch([
+                    operation::snap_to(
+                        widget_id(FILE_LIST_SCROLL_ID),
+                        operation::RelativeOffset::START,
+                    ),
+                    preview::maybe_spawn_filmstrip_thumbnails(app),
+                ])
             }
             Err((err_msg, kind)) => {
                 if is_auth_failure(kind) {
-                    let entry_id = match &app.preview {
-                        PreviewState::NestedArchive { entry_id, .. } => *entry_id,
-                        _ => 0,
-                    };
                     open_unlock_modal(
                         app,
                         virtual_name.clone(),
                         PendingProtectedAction::OpenNestedRam {
+                            tab_id,
                             entry_id,
                             virtual_name,
                         },
@@ -417,15 +550,23 @@ pub fn handle_archive_message(app: &mut MinPackApp, msg: Message) -> Task<Messag
         },
 
         Message::PopNestedArchive => {
+            let hide_junk = app.hide_junk;
             if let Some(tab) = app.active_tab_mut()
                 && tab.pop_nested()
             {
+                tab.refresh_treemap(hide_junk);
                 app.category_filter = None;
                 app.search_query.clear();
                 app.preview = PreviewState::Empty;
+                app.file_list_scroll_y = 0.0;
+                app.refresh_dual_diff_cache();
                 app.invalidate_file_list_cache();
                 app.refresh_file_list_cache();
                 return Task::batch([
+                    operation::snap_to(
+                        widget_id(FILE_LIST_SCROLL_ID),
+                        operation::RelativeOffset::START,
+                    ),
                     preview::reload_selected_preview(app),
                     preview::maybe_spawn_filmstrip_thumbnails(app),
                 ]);
@@ -461,12 +602,21 @@ pub fn handle_archive_message(app: &mut MinPackApp, msg: Message) -> Task<Messag
         Message::SwitchTab(idx) => {
             if idx < app.tabs.len() {
                 app.active_tab = idx;
+                let hide_junk = app.hide_junk;
+                if let Some(tab) = app.active_tab_mut() {
+                    tab.refresh_treemap(hide_junk);
+                }
                 app.preview = PreviewState::Empty;
                 app.preview_pdf_page = 0;
                 app.file_list_scroll_y = 0.0;
+                app.refresh_dual_diff_cache();
                 app.invalidate_file_list_cache();
                 app.refresh_file_list_cache();
                 return Task::batch([
+                    operation::snap_to(
+                        widget_id(FILE_LIST_SCROLL_ID),
+                        operation::RelativeOffset::START,
+                    ),
                     preview::reload_selected_preview(app),
                     preview::maybe_spawn_filmstrip_thumbnails(app),
                 ]);
@@ -484,13 +634,23 @@ pub fn handle_archive_message(app: &mut MinPackApp, msg: Message) -> Task<Messag
                 } else if app.active_tab >= app.tabs.len() && !app.tabs.is_empty() {
                     app.active_tab = app.tabs.len() - 1;
                 }
-                app.thumbnails.retain(|(p, _), _| p != &removed_path);
+                app.evict_thumbnails_for_archive(&removed_path);
                 app.preview = PreviewState::Empty;
                 app.preview_pdf_page = 0;
+                app.file_list_scroll_y = 0.0;
+                app.refresh_dual_diff_cache();
                 app.invalidate_file_list_cache();
                 app.refresh_file_list_cache();
                 if !app.tabs.is_empty() {
+                    let hide_junk = app.hide_junk;
+                    if let Some(tab) = app.active_tab_mut() {
+                        tab.refresh_treemap(hide_junk);
+                    }
                     return Task::batch([
+                        operation::snap_to(
+                            widget_id(FILE_LIST_SCROLL_ID),
+                            operation::RelativeOffset::START,
+                        ),
                         preview::reload_selected_preview(app),
                         preview::maybe_spawn_filmstrip_thumbnails(app),
                     ]);
@@ -501,6 +661,7 @@ pub fn handle_archive_message(app: &mut MinPackApp, msg: Message) -> Task<Messag
 
         Message::CloseSecondaryPane => {
             app.secondary = SecondaryPane::Empty;
+            app.refresh_dual_diff_cache();
             Task::none()
         }
 
@@ -526,7 +687,7 @@ pub fn handle_archive_message(app: &mut MinPackApp, msg: Message) -> Task<Messag
                         dest_dir,
                         selected_only: false,
                     },
-                    None => Message::DismissToast,
+                    None => Message::NoOp,
                 },
             )
         }
@@ -552,7 +713,7 @@ pub fn handle_archive_message(app: &mut MinPackApp, msg: Message) -> Task<Messag
                         dest_dir,
                         selected_only: true,
                     },
-                    None => Message::DismissToast,
+                    None => Message::NoOp,
                 },
             )
         }
@@ -670,6 +831,7 @@ pub fn handle_archive_message(app: &mut MinPackApp, msg: Message) -> Task<Messag
         }
 
         Message::ExtractFinished {
+            tab_id,
             result,
             dest_dir,
             selected_only,
@@ -678,10 +840,13 @@ pub fn handle_archive_message(app: &mut MinPackApp, msg: Message) -> Task<Messag
             app.active_cancel = None;
             match result {
                 Ok(rep) => {
-                    // Refresh Dual-Pane local folder if it's pointing at dest_dir
-                    if let Some(local) = app.secondary.as_local_mut() {
-                        local.refresh();
-                    }
+                    // Refresh Dual-Pane local folder asynchronously if active
+                    let reload_local_task = app.secondary.as_local().map(|local| {
+                        Task::done(Message::NavigateLocalDir(
+                            PaneSlot::Secondary,
+                            local.dir.clone(),
+                        ))
+                    });
                     let msg = match app.lang {
                         Language::Vi => format!(
                             "Đã giải nén {} tệp ({}) vào {} trong {} ms ✓",
@@ -699,12 +864,13 @@ pub fn handle_archive_message(app: &mut MinPackApp, msg: Message) -> Task<Messag
                         ),
                     };
                     app.toast = Some((msg, false));
-                    Task::none()
+                    reload_local_task.unwrap_or_else(Task::none)
                 }
                 Err((err_msg, kind)) => {
                     if is_auth_failure(kind) {
-                        let title = app
-                            .active_tab()
+                        let title = tab_id
+                            .and_then(|tid| app.tabs.iter().find(|tb| tb.id == tid))
+                            .or_else(|| app.active_tab())
                             .map(|tb| tb.title.clone())
                             .unwrap_or_default();
                         let opts = ExtractOptions {
@@ -725,6 +891,7 @@ pub fn handle_archive_message(app: &mut MinPackApp, msg: Message) -> Task<Messag
                             app,
                             title,
                             PendingProtectedAction::Extract {
+                                tab_id,
                                 dest_dir,
                                 selected_only,
                                 opts,
@@ -756,7 +923,6 @@ pub fn handle_archive_message(app: &mut MinPackApp, msg: Message) -> Task<Messag
             }
             let src = tab.path.clone();
             let decoded = tab.archive.decoded_paths.clone();
-            app.busy_label = Some(t.rewrite_utf8_zip.to_string());
             Task::perform(
                 async move {
                     let default_name = format!(
@@ -782,13 +948,16 @@ pub fn handle_archive_message(app: &mut MinPackApp, msg: Message) -> Task<Messag
                     .await
                     .unwrap_or_else(|e| Err(e.to_string()))
                 },
-                Message::RewriteUtf8Finished,
+                |result| Message::RewriteUtf8Finished {
+                    result,
+                    open_after: false,
+                },
             )
         }
 
-        Message::RewriteUtf8Finished(res) => {
+        Message::RewriteUtf8Finished { result, open_after } => {
             app.busy_label = None;
-            match res {
+            match result {
                 Ok((out, count)) => {
                     let msg = match app.lang {
                         Language::Vi => {
@@ -800,7 +969,10 @@ pub fn handle_archive_message(app: &mut MinPackApp, msg: Message) -> Task<Messag
                         ),
                     };
                     app.toast = Some((msg, false));
-                    // Reload if rewritten in place
+                    // Open after shell fix-utf8 or reload if rewritten in place
+                    if open_after {
+                        return spawn_open_archive(out, PaneSlot::Primary, None, None);
+                    }
                     if let Some(tab) = app.active_tab()
                         && tab.path == out
                     {
@@ -826,15 +998,22 @@ pub fn handle_archive_message(app: &mut MinPackApp, msg: Message) -> Task<Messag
                 app.toast = Some((t.busy_wait_toast.to_string(), true));
                 return Task::none();
             }
-            spawn_verify_active(app)
+            spawn_verify_active(app, None)
         }
 
-        Message::VerifyFinished(res) => {
+        Message::VerifyFinished {
+            tab_id,
+            result,
+            open_after,
+        } => {
             app.busy_label = None;
             app.active_cancel = None;
-            match res {
+            match result {
                 Ok(rep) => {
-                    if let Some(tab) = app.active_tab_mut() {
+                    // Attach report strictly to originating tab (never clobber another tab!)
+                    if let Some(tid) = tab_id
+                        && let Some(tab) = app.tabs.iter_mut().find(|t| t.id == tid)
+                    {
                         tab.verified_report = Some(rep.clone());
                     }
                     if rep.ok {
@@ -861,18 +1040,45 @@ pub fn handle_archive_message(app: &mut MinPackApp, msg: Message) -> Task<Messag
                     } else {
                         app.modal = ActiveModal::VerifyReport(rep);
                     }
+                    if let Some(path) = open_after {
+                        return spawn_open_archive(path, PaneSlot::Primary, None, None);
+                    }
                     Task::none()
                 }
                 Err((err_msg, kind)) => {
                     if is_auth_failure(kind) {
-                        let title = app
-                            .active_tab()
+                        let title = tab_id
+                            .and_then(|tid| app.tabs.iter().find(|tb| tb.id == tid))
+                            .or_else(|| app.active_tab())
                             .map(|tb| tb.title.clone())
+                            .or_else(|| {
+                                open_after
+                                    .as_ref()
+                                    .and_then(|p| p.file_name())
+                                    .map(|s| s.to_string_lossy().into_owned())
+                            })
                             .unwrap_or_default();
+                        if let Some(path) = open_after
+                            && tab_id.is_none()
+                        {
+                            return open_unlock_modal(
+                                app,
+                                title,
+                                PendingProtectedAction::OpenArchive {
+                                    path,
+                                    slot: PaneSlot::Primary,
+                                },
+                                if kind == OpenFailureKind::WrongPassword {
+                                    Some(err_msg)
+                                } else {
+                                    None
+                                },
+                            );
+                        }
                         open_unlock_modal(
                             app,
                             title,
-                            PendingProtectedAction::Verify,
+                            PendingProtectedAction::Verify { tab_id },
                             if kind == OpenFailureKind::WrongPassword {
                                 Some(err_msg)
                             } else {
@@ -978,11 +1184,43 @@ pub fn handle_archive_message(app: &mut MinPackApp, msg: Message) -> Task<Messag
             if paths.is_empty() {
                 return Task::none();
             }
-            let archive_path = tab.path.clone();
+            app.modal = ActiveModal::ConfirmDelete {
+                archive_path: tab.path.clone(),
+                archive_name: tab.title.clone(),
+                paths,
+            };
+            Task::none()
+        }
+
+        Message::ConfirmDeleteSubmit => {
+            let (archive_path, paths) = match std::mem::replace(&mut app.modal, ActiveModal::None) {
+                ActiveModal::ConfirmDelete {
+                    archive_path,
+                    paths,
+                    ..
+                } => (archive_path, paths),
+                other => {
+                    app.modal = other;
+                    return Task::none();
+                }
+            };
+            if paths.is_empty() {
+                return Task::none();
+            }
+            let (pw, kf) = app
+                .tabs
+                .iter()
+                .find(|tb| {
+                    tb.path
+                        .to_string_lossy()
+                        .eq_ignore_ascii_case(&archive_path.to_string_lossy())
+                })
+                .map(|tb| (tb.password.clone(), tb.keyfile.clone()))
+                .unwrap_or((None, None));
             let opts = ModifyOptions {
                 threads: app.thread_count,
-                password: tab.password.clone(),
-                keyfile_path: tab.keyfile.clone(),
+                password: pw,
+                keyfile_path: kf,
                 skip_os_junk: app.hide_junk,
                 ..Default::default()
             };
@@ -1055,12 +1293,16 @@ pub fn handle_archive_message(app: &mut MinPackApp, msg: Message) -> Task<Messag
 
         Message::ArchiveModified {
             archive_path,
+            mutations,
+            opts,
             result,
         } => {
             app.busy_label = None;
             app.active_cancel = None;
             match result {
                 Ok(rep) => {
+                    // Evict stale thumbnails for this modified archive!
+                    app.evict_thumbnails_for_archive(&archive_path);
                     let msg = match app.lang {
                         Language::Vi => format!(
                             "Đã cập nhật kho nén (+{} / -{} / ✎{}, {}) trong {} ms ✓",
@@ -1110,22 +1352,17 @@ pub fn handle_archive_message(app: &mut MinPackApp, msg: Message) -> Task<Messag
                     Task::none()
                 }
                 Err((err_msg, kind)) => {
-                    if is_auth_failure(kind) {
+                    if is_auth_failure(kind) && !mutations.is_empty() {
                         let title = archive_path
                             .file_name()
                             .map(|s| s.to_string_lossy().to_string())
                             .unwrap_or_default();
-                        let opts = ModifyOptions {
-                            threads: app.thread_count,
-                            skip_os_junk: app.hide_junk,
-                            ..Default::default()
-                        };
                         open_unlock_modal(
                             app,
                             title,
                             PendingProtectedAction::Modify {
                                 archive_path,
-                                mutations: Vec::new(),
+                                mutations,
                                 opts,
                             },
                             Some(err_msg),
@@ -1253,6 +1490,8 @@ pub fn handle_archive_message(app: &mut MinPackApp, msg: Message) -> Task<Messag
                         },
                         |(archive_path, result)| Message::ArchiveModified {
                             archive_path,
+                            mutations: Vec::new(),
+                            opts: ModifyOptions::default(),
                             result,
                         },
                     )
@@ -1288,14 +1527,15 @@ pub fn handle_archive_message(app: &mut MinPackApp, msg: Message) -> Task<Messag
 
             match &app.secondary {
                 SecondaryPane::Local(local) => {
-                    let Some(sel_path) = local.selected.clone() else {
+                    let sel_paths = local.selected_paths();
+                    if sel_paths.is_empty() {
                         let msg = match app.lang {
                             Language::Vi => "Hãy chọn tệp hoặc thư mục ở khung phải trước.",
                             Language::En => "Select a file or folder in the right pane first.",
                         };
                         app.toast = Some((msg.to_string(), true));
                         return Task::none();
-                    };
+                    }
                     let opts = ModifyOptions {
                         threads: app.thread_count,
                         password: left_pw,
@@ -1307,7 +1547,7 @@ pub fn handle_archive_message(app: &mut MinPackApp, msg: Message) -> Task<Messag
                         app,
                         left_path,
                         vec![ArchiveMutation::AddFiles {
-                            inputs: vec![sel_path],
+                            inputs: sel_paths,
                             target_dir: left_dir,
                         }],
                         opts,
@@ -1388,6 +1628,8 @@ pub fn handle_archive_message(app: &mut MinPackApp, msg: Message) -> Task<Messag
                         },
                         |(archive_path, result)| Message::ArchiveModified {
                             archive_path,
+                            mutations: Vec::new(),
+                            opts: ModifyOptions::default(),
                             result,
                         },
                     )
@@ -1485,7 +1727,7 @@ pub fn handle_archive_message(app: &mut MinPackApp, msg: Message) -> Task<Messag
             Task::none()
         }
         Message::CreateLevelChanged(lvl) => {
-            app.create_form.level = lvl.clamp(1, 9);
+            app.create_form.level = lvl.clamp(0, 9);
             Task::none()
         }
         Message::CreateArgonPresetChanged(pr) => {
@@ -1529,9 +1771,11 @@ pub fn handle_archive_message(app: &mut MinPackApp, msg: Message) -> Task<Messag
             let ext = match app.create_form.format {
                 CreateFormat::Zip | CreateFormat::ZipZstd => "zip",
                 CreateFormat::SevenZ => "7z",
+                CreateFormat::Tar => "tar",
                 CreateFormat::TarZst => "tar.zst",
                 CreateFormat::TarGz => "tar.gz",
                 CreateFormat::TarXz => "tar.xz",
+                CreateFormat::TarBz2 => "tar.bz2",
                 CreateFormat::MpkVault => "mpk",
             };
             let stem = app
@@ -1620,8 +1864,11 @@ pub fn handle_archive_message(app: &mut MinPackApp, msg: Message) -> Task<Messag
                         ),
                     };
                     app.toast = Some((msg, false));
-                    if let Some(local) = app.secondary.as_local_mut() {
-                        local.refresh();
+                    if let Some(local) = app.secondary.as_local() {
+                        return Task::done(Message::NavigateLocalDir(
+                            PaneSlot::Secondary,
+                            local.dir.clone(),
+                        ));
                     }
                     Task::none()
                 }
@@ -1650,6 +1897,10 @@ pub fn handle_archive_message(app: &mut MinPackApp, msg: Message) -> Task<Messag
             app.unlock_keyfile = kf;
             Task::none()
         }
+        Message::UnlockClearKeyfile => {
+            app.unlock_keyfile = None;
+            Task::none()
+        }
         Message::UnlockSubmit => {
             let pending = match std::mem::replace(&mut app.modal, ActiveModal::None) {
                 ActiveModal::UnlockArchive { action, .. } => action,
@@ -1672,60 +1923,93 @@ pub fn handle_archive_message(app: &mut MinPackApp, msg: Message) -> Task<Messag
                     spawn_open_archive(path, slot, pw, kf)
                 }
                 PendingProtectedAction::OpenNestedRam {
+                    tab_id,
                     entry_id,
                     virtual_name,
                 } => {
-                    let Some(tab) = app.active_tab() else {
+                    let tab_opt = tab_id
+                        .and_then(|tid| app.tabs.iter().find(|t| t.id == tid))
+                        .or_else(|| app.active_tab());
+                    let Some(tab) = tab_opt else {
                         return Task::none();
                     };
                     spawn_open_nested_ram(
+                        Some(tab.id),
                         tab.archive.clone(),
                         tab.password.clone(),
                         entry_id,
                         virtual_name,
                         pw,
+                        kf,
                     )
                 }
                 PendingProtectedAction::PreviewEntry {
+                    source,
                     entry_path,
                     pdf_page,
-                } => {
-                    if let Some(tab) = app.active_tab_mut() {
-                        tab.password = pw;
-                        if kf.is_some() {
-                            tab.keyfile = kf;
+                } => match source {
+                    PaneSlot::Secondary => {
+                        if let Some(sec) = app.secondary.as_archive_mut() {
+                            sec.password = pw;
+                            if kf.is_some() {
+                                sec.keyfile = kf;
+                            }
                         }
+                        preview::spawn_preview_for_secondary(app, &entry_path, pdf_page)
                     }
-                    preview::spawn_preview_for_path(app, &entry_path, pdf_page)
-                }
+                    PaneSlot::Primary => {
+                        if let Some(tab) = app.active_tab_mut() {
+                            tab.password = pw;
+                            if kf.is_some() {
+                                tab.keyfile = kf;
+                            }
+                        }
+                        preview::spawn_preview_for_path(app, &entry_path, pdf_page)
+                    }
+                },
                 PendingProtectedAction::Extract {
+                    tab_id,
                     dest_dir,
                     selected_only,
                     opts,
                 } => {
-                    if let Some(tab) = app.active_tab_mut() {
+                    let tab_mut = if let Some(tid) = tab_id {
+                        app.tabs.iter_mut().find(|t| t.id == tid)
+                    } else {
+                        app.active_tab_mut()
+                    };
+                    if let Some(tab) = tab_mut {
                         tab.password = pw;
                         if kf.is_some() {
                             tab.keyfile = kf;
                         }
                     }
-                    spawn_extract_active(app, dest_dir, selected_only, opts)
+                    spawn_extract_for_tab(app, tab_id, dest_dir, selected_only, opts)
                 }
-                PendingProtectedAction::Verify => {
-                    if let Some(tab) = app.active_tab_mut() {
+                PendingProtectedAction::Verify { tab_id } => {
+                    let tab_mut = if let Some(tid) = tab_id {
+                        app.tabs.iter_mut().find(|t| t.id == tid)
+                    } else {
+                        app.active_tab_mut()
+                    };
+                    if let Some(tab) = tab_mut {
                         tab.password = pw;
                         if kf.is_some() {
                             tab.keyfile = kf;
                         }
                     }
-                    spawn_verify_active(app)
+                    spawn_verify_active(app, tab_id)
                 }
                 PendingProtectedAction::Modify {
                     archive_path,
                     mutations,
                     mut opts,
                 } => {
-                    if let Some(tab) = app.active_tab_mut() {
+                    if let Some(tab) = app.tabs.iter_mut().find(|tb| {
+                        tb.path
+                            .to_string_lossy()
+                            .eq_ignore_ascii_case(&archive_path.to_string_lossy())
+                    }) {
                         tab.password = pw.clone();
                         if kf.is_some() {
                             tab.keyfile = kf.clone();
@@ -1749,11 +2033,26 @@ fn spawn_extract_active(
     app: &mut MinPackApp,
     dest_dir: PathBuf,
     selected_only: bool,
+    opts: ExtractOptions,
+) -> Task<Message> {
+    let tab_id = app.active_tab().map(|t| t.id);
+    spawn_extract_for_tab(app, tab_id, dest_dir, selected_only, opts)
+}
+
+fn spawn_extract_for_tab(
+    app: &mut MinPackApp,
+    tab_id: Option<u64>,
+    dest_dir: PathBuf,
+    selected_only: bool,
     mut opts: ExtractOptions,
 ) -> Task<Message> {
-    let Some(tab) = app.active_tab() else {
+    let tab_opt = tab_id
+        .and_then(|tid| app.tabs.iter().find(|t| t.id == tid))
+        .or_else(|| app.active_tab());
+    let Some(tab) = tab_opt else {
         return Task::none();
     };
+    let resolved_tab_id = Some(tab.id);
     let archive = tab.archive.clone();
     opts.password = tab.password.clone();
     opts.keyfile_path = tab.keyfile.clone();
@@ -1790,9 +2089,10 @@ fn spawn_extract_active(
             })
             .await
             .unwrap_or_else(|e| Err((e.to_string(), OpenFailureKind::Other)));
-            (res, dest_dir, selected_only)
+            (resolved_tab_id, res, dest_dir, selected_only)
         },
-        |(result, dest_dir, selected_only)| Message::ExtractFinished {
+        |(tab_id, result, dest_dir, selected_only)| Message::ExtractFinished {
+            tab_id,
             result,
             dest_dir,
             selected_only,
@@ -1800,10 +2100,14 @@ fn spawn_extract_active(
     )
 }
 
-fn spawn_verify_active(app: &mut MinPackApp) -> Task<Message> {
-    let Some(tab) = app.active_tab() else {
+fn spawn_verify_active(app: &mut MinPackApp, tab_id: Option<u64>) -> Task<Message> {
+    let tab_opt = tab_id
+        .and_then(|tid| app.tabs.iter().find(|t| t.id == tid))
+        .or_else(|| app.active_tab());
+    let Some(tab) = tab_opt else {
         return Task::none();
     };
+    let resolved_tab_id = Some(tab.id);
     let archive = tab.archive.clone();
     let pw = tab.password.clone();
     let cancel = CancelToken::new();
@@ -1814,7 +2118,7 @@ fn spawn_verify_active(app: &mut MinPackApp) -> Task<Message> {
 
     Task::perform(
         async move {
-            tokio::task::spawn_blocking(move || {
+            let res = tokio::task::spawn_blocking(move || {
                 let sink = LiveProgressSink(shared);
                 archive
                     .verify(
@@ -1826,9 +2130,14 @@ fn spawn_verify_active(app: &mut MinPackApp) -> Task<Message> {
                     .map_err(|e| classify_core_err(&e))
             })
             .await
-            .unwrap_or_else(|e| Err((e.to_string(), OpenFailureKind::Other)))
+            .unwrap_or_else(|e| Err((e.to_string(), OpenFailureKind::Other)));
+            (resolved_tab_id, res)
         },
-        Message::VerifyFinished,
+        |(tab_id, result)| Message::VerifyFinished {
+            tab_id,
+            result,
+            open_after: None,
+        },
     )
 }
 
@@ -1847,28 +2156,42 @@ fn spawn_modify_archive(
     Task::perform(
         async move {
             let p_clone = archive_path.clone();
+            let mut_clone = mutations.clone();
+            let opts_clone = opts.clone();
             let res = tokio::task::spawn_blocking(move || {
                 let sink = LiveProgressSink(shared);
-                modify_archive(&p_clone, &mutations, &opts, "ui-modify", &sink, &cancel)
-                    .map_err(|e| classify_core_err(&e))
+                modify_archive(
+                    &p_clone,
+                    &mut_clone,
+                    &opts_clone,
+                    "ui-modify",
+                    &sink,
+                    &cancel,
+                )
+                .map_err(|e| classify_core_err(&e))
             })
             .await
             .unwrap_or_else(|e| Err((e.to_string(), OpenFailureKind::Other)));
-            (archive_path, res)
+            (archive_path, mutations, opts, res)
         },
-        |(archive_path, result)| Message::ArchiveModified {
+        |(archive_path, mutations, opts, result)| Message::ArchiveModified {
             archive_path,
+            mutations,
+            opts,
             result,
         },
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_open_nested_ram(
+    tab_id: Option<u64>,
     parent_archive: Arc<OpenedArchive>,
     parent_pw: Option<Zeroizing<String>>,
     entry_id: u32,
     virtual_name: String,
     nested_pw: Option<Zeroizing<String>>,
+    nested_kf: Option<PathBuf>,
 ) -> Task<Message> {
     const MAX_NESTED_RAM_BYTES: usize = 128 * 1024 * 1024;
     Task::perform(
@@ -1887,7 +2210,7 @@ fn spawn_open_nested_ram(
                     &name_clone,
                     bytes,
                     pw_clone.as_deref().map(|s| s.as_bytes()),
-                    None,
+                    nested_kf.as_deref(),
                     EncodingChoice::Auto,
                 )
                 .map(Arc::new)
@@ -1895,9 +2218,11 @@ fn spawn_open_nested_ram(
             })
             .await
             .unwrap_or_else(|e| Err((e.to_string(), OpenFailureKind::Other)));
-            (virtual_name, res, nested_pw)
+            (tab_id, entry_id, virtual_name, res, nested_pw)
         },
-        |(virtual_name, result, used_password)| Message::NestedArchiveOpened {
+        |(tab_id, entry_id, virtual_name, result, used_password)| Message::NestedArchiveOpened {
+            tab_id,
+            entry_id,
             virtual_name,
             result,
             used_password,

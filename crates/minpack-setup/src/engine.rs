@@ -15,7 +15,6 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-#[allow(dead_code)]
 mod payload_meta {
     include!(concat!(env!("OUT_DIR"), "/payload_meta.rs"));
 }
@@ -25,7 +24,7 @@ use payload_meta::{
 
 pub const EMBEDDED_PAYLOAD: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/payload.tar.zst"));
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const INSTALLED_MARKER: &str = ".minpack-installed";
+pub const INSTALLED_MARKER: &str = minpack_shared::INSTALLED_MARKER_FILE;
 pub const INSTALL_MANIFEST_FILE: &str = ".minpack-manifest.json";
 
 const KNOWN_LEGACY_FILES: &[&str] = &[
@@ -44,15 +43,12 @@ const KNOWN_LEGACY_FILES: &[&str] = &[
     "icons/icon.ico",
 ];
 
-const ARCHIVE_EXTENSIONS: &[&str] = &[
-    ".mpk", ".zip", ".7z", ".rar", ".tar", ".gz", ".tgz", ".zst", ".tzst", ".xz", ".txz", ".bz2",
-    ".tbz2", ".iso", ".udf",
-];
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SetupArgs {
     pub silent: bool,
     pub relaunch: bool,
+    pub repair: bool,
+    pub allow_downgrade: bool,
     pub uninstall: bool,
     pub uninstall_worker: bool,
     pub remove_data: bool,
@@ -61,13 +57,16 @@ pub struct SetupArgs {
     pub no_path: bool,
     pub no_context_menu: bool,
     pub no_assoc: bool,
+    pub no_system_integration: bool,
     pub show_help: bool,
     pub show_version: bool,
+    pub lang_override: Option<String>,
     pub wait_pid: Option<u32>,
     pub target_dir: PathBuf,
     pub target_dir_explicit: bool,
     pub updated_from: Option<String>,
     pub preview: Option<String>,
+    pub unknown_args: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,6 +77,7 @@ pub struct InstallOptions {
     pub add_to_path: bool,
     pub register_context_menu: bool,
     pub register_file_associations: bool,
+    pub skip_os_integration: bool,
     pub language: String,
 }
 
@@ -90,6 +90,7 @@ impl InstallOptions {
             add_to_path: true,
             register_context_menu: true,
             register_file_associations: true,
+            skip_os_integration: false,
             language: if detect_system_is_vietnamese() {
                 "vi".to_string()
             } else {
@@ -139,6 +140,7 @@ pub fn load_install_manifest(target_dir: &Path) -> Option<InstallManifest> {
 pub struct UninstallOptions {
     pub target_dir: PathBuf,
     pub remove_user_data: bool,
+    pub skip_os_integration: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -177,6 +179,7 @@ pub enum ProgressEvent {
         created_desktop: bool,
         added_to_path: bool,
         registered_context_menu: bool,
+        registered_file_associations: bool,
         needs_self_cleanup_worker: bool,
     },
     Failed(String),
@@ -239,6 +242,8 @@ where
     let mut args = SetupArgs {
         silent: false,
         relaunch: false,
+        repair: false,
+        allow_downgrade: false,
         uninstall: false,
         uninstall_worker: false,
         remove_data: false,
@@ -247,13 +252,16 @@ where
         no_path: false,
         no_context_menu: false,
         no_assoc: false,
+        no_system_integration: false,
         show_help: false,
         show_version: false,
+        lang_override: None,
         wait_pid: None,
         target_dir: default_install_dir(),
         target_dir_explicit: false,
         updated_from: None,
         preview: None,
+        unknown_args: Vec::new(),
     };
 
     let mut it = iter.into_iter().map(Into::into);
@@ -271,9 +279,20 @@ where
             }
             continue;
         }
+        if let Some(val) = arg.strip_prefix("--lang=") {
+            let v = val.trim().to_ascii_lowercase();
+            if v == "vi" || v == "en" {
+                args.lang_override = Some(v);
+            } else {
+                args.unknown_args.push(arg);
+            }
+            continue;
+        }
         match lower.as_str() {
             "--silent" | "/s" | "/silent" | "/quiet" | "/verysilent" | "-s" => args.silent = true,
             "--relaunch" => args.relaunch = true,
+            "--repair" | "/repair" => args.repair = true,
+            "--allow-downgrade" => args.allow_downgrade = true,
             "--uninstall" | "/uninstall" => args.uninstall = true,
             "--uninstall-worker" => {
                 args.uninstall_worker = true;
@@ -285,8 +304,21 @@ where
             "--no-path" => args.no_path = true,
             "--no-context-menu" => args.no_context_menu = true,
             "--no-assoc" => args.no_assoc = true,
+            "--no-system-integration" => args.no_system_integration = true,
             "--help" | "-h" | "/?" => args.show_help = true,
             "--version" | "-v" => args.show_version = true,
+            "--lang" => {
+                if let Some(v) = it.next() {
+                    let lv = v.trim().to_ascii_lowercase();
+                    if lv == "vi" || lv == "en" {
+                        args.lang_override = Some(lv);
+                    } else {
+                        args.unknown_args.push(format!("--lang {v}"));
+                    }
+                } else {
+                    args.unknown_args.push(arg);
+                }
+            }
             "--wait-pid" => {
                 if let Some(v) = it.next() {
                     args.wait_pid = v.parse::<u32>().ok();
@@ -307,7 +339,9 @@ where
             "--preview" => {
                 args.preview = it.next();
             }
-            _ => {}
+            _ => {
+                args.unknown_args.push(arg);
+            }
         }
     }
     args
@@ -319,7 +353,8 @@ pub fn parse_args() -> SetupArgs {
 
 pub fn parse_marker_version(content: &str) -> Option<String> {
     for line in content.lines() {
-        if let Some(rest) = line.trim().strip_prefix("version=") {
+        let trimmed = line.trim_start_matches('\u{FEFF}').trim();
+        if let Some(rest) = trimmed.strip_prefix("version=") {
             let v = rest.trim();
             if !v.is_empty() {
                 return Some(v.to_string());
@@ -359,15 +394,38 @@ pub fn validate_safe_target_dir(dir: &Path) -> Result<(), String> {
     if trimmed.is_empty() {
         return Err("Installation path cannot be empty.".to_string());
     }
+    if dir.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(format!(
+            "Refusing installation path containing parent traversal ('..'): {raw}"
+        ));
+    }
 
-    let norm = normalize_path_key(dir);
+    let abs = if dir.is_absolute() {
+        dir.to_path_buf()
+    } else {
+        std::path::absolute(dir)
+            .map_err(|e| format!("Failed to resolve installation path '{raw}': {e}"))?
+    };
+
+    let mut clean = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                clean.pop();
+            }
+            other => clean.push(other.as_os_str()),
+        }
+    }
+
+    let norm = normalize_path_key(&clean);
     // Reject drive roots like `c:` or `d:`
     if norm.len() <= 3 && norm.ends_with(':') {
         return Err(format!(
             "Refusing to install/uninstall directly in drive root: {raw}"
         ));
     }
-    let normal_count = dir
+    let normal_count = clean
         .components()
         .filter(|c| matches!(c, Component::Normal(_)))
         .count();
@@ -379,6 +437,7 @@ pub fn validate_safe_target_dir(dir: &Path) -> Result<(), String> {
         r"c:\windows".into(),
         r"c:\program files".into(),
         r"c:\program files (x86)".into(),
+        r"c:\programdata".into(),
         r"c:\users".into(),
     ];
     for var in [
@@ -387,6 +446,10 @@ pub fn validate_safe_target_dir(dir: &Path) -> Result<(), String> {
         "APPDATA",
         "SYSTEMROOT",
         "PROGRAMFILES",
+        "PROGRAMFILES(X86)",
+        "PROGRAMDATA",
+        "TEMP",
+        "TMP",
     ] {
         if let Ok(val) = std::env::var(var) {
             let p = PathBuf::from(&val);
@@ -417,6 +480,26 @@ fn normalize_path_key(p: &Path) -> String {
         .replace('/', "\\")
         .trim_end_matches('\\')
         .to_ascii_lowercase()
+}
+
+pub fn detect_existing_install_in_dir(dir: &Path) -> Option<ExistingInstall> {
+    if let Ok(content) = fs::read_to_string(dir.join(INSTALLED_MARKER))
+        && let Some(version) = parse_marker_version(&content)
+    {
+        return Some(ExistingInstall {
+            version,
+            install_dir: dir.to_path_buf(),
+        });
+    }
+    if let Some(manifest) = load_install_manifest(dir)
+        && !manifest.version.trim().is_empty()
+    {
+        return Some(ExistingInstall {
+            version: manifest.version,
+            install_dir: dir.to_path_buf(),
+        });
+    }
+    None
 }
 
 pub fn detect_existing_install() -> Option<ExistingInstall> {
@@ -495,34 +578,36 @@ pub fn format_speed(bytes_per_sec: f64) -> String {
     }
 }
 
+fn normalize_path_segment(seg: &str) -> String {
+    seg.trim()
+        .trim_matches('"')
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase()
+}
+
 pub fn merge_user_path(current: &str, target: &str) -> String {
-    let target_trimmed = target.trim().trim_end_matches('\\');
-    let already = current.split(';').any(|seg| {
-        seg.trim()
-            .trim_end_matches('\\')
-            .eq_ignore_ascii_case(target_trimmed)
-    });
+    let target_norm = normalize_path_segment(target);
+    let already = current
+        .split(';')
+        .any(|seg| normalize_path_segment(seg) == target_norm);
     if already {
         return current.to_string();
     }
+    let clean_target = target.trim().trim_matches('"').replace('/', "\\");
     if current.trim().is_empty() {
-        target.trim().to_string()
+        clean_target
     } else {
-        format!("{};{}", current.trim_end_matches(';'), target.trim())
+        format!("{};{}", current.trim_end_matches(';'), clean_target)
     }
 }
 
 pub fn remove_from_user_path(current: &str, target: &str) -> String {
-    let target_trimmed = target.trim().trim_end_matches('\\');
+    let target_norm = normalize_path_segment(target);
     let kept: Vec<&str> = current
         .split(';')
         .map(str::trim)
-        .filter(|seg| {
-            !seg.is_empty()
-                && !seg
-                    .trim_end_matches('\\')
-                    .eq_ignore_ascii_case(target_trimmed)
-        })
+        .filter(|seg| !seg.is_empty() && normalize_path_segment(seg) != target_norm)
         .collect();
     kept.join(";")
 }
@@ -574,11 +659,18 @@ where
     }
 
     // Capture previous install dir if migrating so we clean stale PATH entries
-    let prev_install_dir = detect_existing_install()
-        .map(|e| e.install_dir)
-        .filter(|old| !paths_equal_ci(old, target));
+    let prev_install_dir = if opts.skip_os_integration {
+        None
+    } else {
+        detect_existing_install()
+            .map(|e| e.install_dir)
+            .filter(|old| !paths_equal_ci(old, target))
+    };
 
-    let total_expected = 1;
+    // Keep `#[allow(clippy::unnecessary_min_or_max)]` because `PAYLOAD_UNCOMPRESSED_BYTES` is 0
+    // in payload-less dev builds, but > 20 MB in release builds with `MINPACK_SETUP_PAYLOAD_DIR`.
+    #[allow(clippy::unnecessary_min_or_max)]
+    let total_expected = PAYLOAD_UNCOMPRESSED_BYTES.max(1);
 
     // Step 0: Extract Zstd package entry-by-entry with real byte-proportional progress
     emit(ProgressEvent::StepStarted {
@@ -732,23 +824,24 @@ where
         detail: "MinPack.exe".to_string(),
     });
     #[cfg(windows)]
-    {
+    if !opts.skip_os_integration {
         shutdown_running_minpack_processes(target);
     }
 
-    swap_directory_with_rollback(&staging, target, &mut |fname| {
+    minpack_shared::swap_directory_with_rollback(&staging, target, &mut |fname| {
         emit(ProgressEvent::ExtractionProgress {
             fraction: 0.82,
             current_file: fname.to_string(),
             file_size_bytes: 0,
             speed_bps: extracted_total as f64 / elapsed,
         });
-    })?;
+    })
+    .map_err(|e| format!("Failed to install application files: {e}"))?;
 
     if let Ok(self_exe) = std::env::current_exe() {
         let uninst = target.join("Uninstall-MinPack.exe");
         if !paths_equal_ci(&self_exe, &uninst) {
-            copy_with_unique_backup(&self_exe, &uninst, 0)
+            minpack_shared::copy_file_with_backup(&self_exe, &uninst)
                 .map_err(|e| format!("Failed to install uninstaller binary: {e}"))?;
         }
     }
@@ -780,30 +873,43 @@ where
         .map_err(|e| format!("Failed to write install manifest: {e}"))?;
 
     // Sync chosen language to `%APPDATA%\MinPack\settings.json` on fresh install
-    let settings_path = minpack_updater::AppSettings::default_path();
-    if !settings_path.exists() {
-        let s = minpack_updater::AppSettings {
-            language: opts.language.clone(),
-            ..Default::default()
-        };
-        let _ = s.save_to(&settings_path);
+    if !opts.skip_os_integration {
+        let settings_path = minpack_shared::AppSettings::default_path();
+        if !settings_path.exists() {
+            let s = minpack_shared::AppSettings {
+                language: opts.language.clone(),
+                ..Default::default()
+            };
+            let _ = s.save_to(&settings_path);
+        }
     }
 
     emit(ProgressEvent::StepFinished { step: 1 });
 
     // Step 2: Shortcuts, Add/Remove Programs, & User PATH (preserving REG_EXPAND_SZ)
+    let is_vi = opts.language.eq_ignore_ascii_case("vi");
     emit(ProgressEvent::StepStarted {
         step: 2,
-        detail: "Start Menu / PATH".to_string(),
+        detail: if is_vi {
+            "Phím tắt & PATH".to_string()
+        } else {
+            "Start Menu / PATH".to_string()
+        },
     });
     emit(ProgressEvent::ExtractionProgress {
         fraction: 0.90,
-        current_file: "Shortcuts & PATH".to_string(),
+        current_file: if is_vi {
+            "Phím tắt & biến PATH".to_string()
+        } else {
+            "Shortcuts & PATH".to_string()
+        },
         file_size_bytes: 0,
         speed_bps: 0.0,
     });
     #[cfg(windows)]
-    let (actual_start_menu, actual_desktop, actual_path) = {
+    let (actual_start_menu, actual_desktop, actual_path) = if opts.skip_os_integration {
+        (false, false, false)
+    } else {
         let reg_res =
             register_programs_and_shortcuts(opts, extracted_total, prev_install_dir.as_deref())?;
         (reg_res.start_menu, reg_res.desktop, reg_res.path)
@@ -822,24 +928,44 @@ where
     });
     emit(ProgressEvent::ExtractionProgress {
         fraction: 0.97,
-        current_file: "Explorer & Associations".to_string(),
+        current_file: if is_vi {
+            "Explorer & Định dạng tệp".to_string()
+        } else {
+            "Explorer & Associations".to_string()
+        },
         file_size_bytes: 0,
         speed_bps: 0.0,
     });
     #[cfg(windows)]
-    {
-        if opts.register_context_menu {
-            register_context_menu(target);
-        } else {
-            unregister_context_menu();
+    let (actual_ctx, actual_assoc) = if opts.skip_os_integration {
+        (false, false)
+    } else {
+        let gui_exe = target.join("MinPack.exe");
+        let shell_opts = minpack_shared::ShellInstallOptions {
+            install_dir: target,
+            gui_exe: &gui_exe,
+            register_context_menu: opts.register_context_menu,
+            register_file_associations: opts.register_file_associations,
+            try_win11_sparse: true,
+        };
+        match minpack_shared::install_windows_shell(&shell_opts) {
+            Ok(out) => {
+                for note in out.notes {
+                    append_setup_log(&note);
+                }
+                (
+                    out.sparse_package_registered || out.classic_context_menu_registered,
+                    out.file_associations_registered,
+                )
+            }
+            Err(err) => {
+                append_setup_log(&format!("Shell registration warning: {err}"));
+                (false, false)
+            }
         }
-        if opts.register_file_associations {
-            register_file_associations(target);
-        } else {
-            unregister_file_associations();
-        }
-        notify_shell_assoc_changed();
-    }
+    };
+    #[cfg(not(windows))]
+    let (actual_ctx, actual_assoc) = (false, false);
     emit(ProgressEvent::StepFinished { step: 3 });
 
     emit(ProgressEvent::ExtractionProgress {
@@ -855,7 +981,8 @@ where
         created_start_menu: actual_start_menu,
         created_desktop: actual_desktop,
         added_to_path: actual_path,
-        registered_context_menu: opts.register_context_menu,
+        registered_context_menu: actual_ctx,
+        registered_file_associations: actual_assoc,
         needs_self_cleanup_worker: false,
     });
 
@@ -882,10 +1009,9 @@ where
     });
 
     #[cfg(windows)]
-    {
+    if !opts.skip_os_integration {
         shutdown_running_minpack_processes(target);
         unregister_windows_integration(target);
-        notify_shell_assoc_changed();
     }
     emit(ProgressEvent::StepFinished { step: 0 });
 
@@ -902,14 +1028,21 @@ where
     });
 
     #[cfg(windows)]
-    {
+    if !opts.skip_os_integration {
         remove_shortcuts();
     }
-    if opts.remove_user_data
-        && let Some(data_dir) = user_data_dir()
-        && data_dir.exists()
-    {
-        let _ = fs::remove_dir_all(&data_dir);
+    if opts.remove_user_data && !opts.skip_os_integration {
+        if let Some(data_dir) = user_data_dir()
+            && data_dir.exists()
+        {
+            let _ = fs::remove_dir_all(&data_dir);
+        }
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            let local_data = PathBuf::from(local).join("MinPack");
+            if local_data.exists() {
+                let _ = fs::remove_dir_all(&local_data);
+            }
+        }
     }
     emit(ProgressEvent::StepFinished { step: 1 });
 
@@ -966,13 +1099,28 @@ where
                     .and_then(|n| n.to_str())
                     .is_some_and(|n| n.eq_ignore_ascii_case("minpack_shell_win.dll"));
                 if is_shell_dll {
-                    let temp_trash = std::env::temp_dir()
-                        .join(format!("minpack_shell_old_{}.dll", std::process::id()));
-                    if fs::rename(&p, &temp_trash).is_err() {
-                        locked_remaining.push(format!("{} ({e})", p.display()));
-                    } else {
+                    // Rename on the SAME volume first (cross-volume rename to %TEMP% fails on D:\!)
+                    let same_vol_trash = p.with_file_name(format!(
+                        "minpack_shell_win.dll{}-{}.old",
+                        minpack_shared::UPDATE_BACKUP_MARKER,
+                        std::process::id()
+                    ));
+                    if fs::rename(&p, &same_vol_trash).is_ok() {
                         #[cfg(windows)]
-                        schedule_hkcu_runonce_delete(&temp_trash);
+                        if !opts.skip_os_integration {
+                            schedule_hkcu_runonce_delete(&same_vol_trash);
+                        }
+                    } else {
+                        let temp_trash = std::env::temp_dir()
+                            .join(format!("minpack_shell_old_{}.dll", std::process::id()));
+                        if fs::rename(&p, &temp_trash).is_err() {
+                            locked_remaining.push(format!("{} ({e})", p.display()));
+                        } else {
+                            #[cfg(windows)]
+                            if !opts.skip_os_integration {
+                                schedule_hkcu_runonce_delete(&temp_trash);
+                            }
+                        }
                     }
                 } else {
                     locked_remaining.push(format!("{} ({e})", p.display()));
@@ -985,7 +1133,7 @@ where
             for entry in entries.flatten() {
                 let p = entry.path();
                 if let Some(name) = p.file_name().and_then(|n| n.to_str())
-                    && name.contains(minpack_updater::UPDATE_BACKUP_MARKER)
+                    && name.contains(minpack_shared::UPDATE_BACKUP_MARKER)
                     && name.ends_with(".old")
                 {
                     let _ = fs::remove_file(&p);
@@ -1025,6 +1173,7 @@ where
         created_desktop: false,
         added_to_path: false,
         registered_context_menu: false,
+        registered_file_associations: false,
         needs_self_cleanup_worker,
     });
 
@@ -1083,123 +1232,6 @@ pub fn paths_equal_ci(a: &Path, b: &Path) -> bool {
     let ca = fs::canonicalize(a).unwrap_or_else(|_| a.to_path_buf());
     let cb = fs::canonicalize(b).unwrap_or_else(|_| b.to_path_buf());
     normalize_path_key(&ca) == normalize_path_key(&cb)
-}
-
-fn copy_with_unique_backup(src: &Path, dst: &Path, seq: u32) -> Result<Option<PathBuf>, String> {
-    if dst.exists() {
-        let name = dst
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| "file".into());
-        let pid = std::process::id();
-        let mut moved_bak: Option<PathBuf> = None;
-
-        for attempt in 0..12u32 {
-            let candidate = dst.with_file_name(format!(
-                "{name}{}{pid}-{seq}-{attempt}.old",
-                minpack_updater::UPDATE_BACKUP_MARKER
-            ));
-            if fs::rename(dst, &candidate).is_ok() {
-                moved_bak = Some(candidate);
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(120));
-        }
-        let Some(bak) = moved_bak else {
-            return Err(format!(
-                "File is locked by another process: {}",
-                dst.display()
-            ));
-        };
-
-        if let Err(e) = fs::copy(src, dst) {
-            // Immediately restore the original binary so copy failure never leaves file missing!
-            let _ = fs::remove_file(dst);
-            let _ = fs::rename(&bak, dst);
-            return Err(format!("Failed to copy {}: {e}", dst.display()));
-        }
-        Ok(Some(bak))
-    } else {
-        fs::copy(src, dst).map_err(|e| format!("Failed to copy {}: {e}", dst.display()))?;
-        Ok(None)
-    }
-}
-
-fn swap_directory_with_rollback<F>(src: &Path, dst: &Path, on_file: &mut F) -> Result<(), String>
-where
-    F: FnMut(&str),
-{
-    let mut backups: Vec<(PathBuf, PathBuf)> = Vec::new();
-    let mut created_files: Vec<PathBuf> = Vec::new();
-    let mut created_dirs: Vec<PathBuf> = Vec::new();
-    let mut seq = 0u32;
-
-    let res = swap_recursive(
-        src,
-        dst,
-        on_file,
-        &mut backups,
-        &mut created_files,
-        &mut created_dirs,
-        &mut seq,
-    );
-
-    if let Err(err) = res {
-        for f in created_files.into_iter().rev() {
-            let _ = fs::remove_file(f);
-        }
-        for d in created_dirs.into_iter().rev() {
-            let _ = fs::remove_dir(d);
-        }
-        for (orig, bak) in backups.into_iter().rev() {
-            let _ = fs::remove_file(&orig);
-            let _ = fs::rename(&bak, &orig);
-        }
-        return Err(err);
-    }
-
-    // Best-effort removal of backup files (locked Explorer DLL stays until next app launch)
-    for (_, bak) in backups {
-        let _ = fs::remove_file(&bak);
-    }
-    Ok(())
-}
-
-fn swap_recursive<F>(
-    src: &Path,
-    dst: &Path,
-    on_file: &mut F,
-    backups: &mut Vec<(PathBuf, PathBuf)>,
-    created_files: &mut Vec<PathBuf>,
-    created_dirs: &mut Vec<PathBuf>,
-    seq: &mut u32,
-) -> Result<(), String>
-where
-    F: FnMut(&str),
-{
-    for entry in fs::read_dir(src).map_err(|e| e.to_string())? {
-        let entry = entry.map_err(|e| e.to_string())?;
-        let s = entry.path();
-        let name = entry.file_name();
-        let d = dst.join(&name);
-
-        if s.is_dir() {
-            if !d.exists() {
-                fs::create_dir_all(&d).map_err(|e| e.to_string())?;
-                created_dirs.push(d.clone());
-            }
-            swap_recursive(&s, &d, on_file, backups, created_files, created_dirs, seq)?;
-            continue;
-        }
-
-        on_file(&name.to_string_lossy());
-        *seq = seq.wrapping_add(1);
-        match copy_with_unique_backup(&s, &d, *seq)? {
-            Some(bak) => backups.push((d, bak)),
-            None => created_files.push(d),
-        }
-    }
-    Ok(())
 }
 
 pub fn launch_minpack(target_dir: &Path, updated_from: Option<&str>) {
@@ -1290,7 +1322,18 @@ pub fn detect_system_is_vietnamese() -> bool {
 
 #[cfg(not(windows))]
 pub fn detect_system_is_vietnamese() -> bool {
-    true
+    for var in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+        if let Ok(val) = std::env::var(var) {
+            let lower = val.to_ascii_lowercase();
+            if lower.starts_with("vi") {
+                return true;
+            }
+            if !lower.is_empty() && lower != "c" && lower != "posix" {
+                return false;
+            }
+        }
+    }
+    false
 }
 
 #[cfg(windows)]
@@ -1310,25 +1353,6 @@ pub fn detect_system_prefers_light_theme() -> bool {
 #[cfg(not(windows))]
 pub fn detect_system_prefers_light_theme() -> bool {
     false
-}
-
-#[cfg(windows)]
-pub fn windows_build_number() -> u32 {
-    use winreg::RegKey;
-    use winreg::enums::*;
-    let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
-    if let Ok(key) = hklm.open_subkey(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion") {
-        let build_str: String = key.get_value("CurrentBuildNumber").unwrap_or_default();
-        if let Ok(build) = build_str.trim().parse::<u32>() {
-            return build;
-        }
-    }
-    0
-}
-
-#[cfg(not(windows))]
-pub fn windows_build_number() -> u32 {
-    0
 }
 
 #[cfg(windows)]
@@ -1477,329 +1501,6 @@ fn register_programs_and_shortcuts(
     })
 }
 
-/// Registers a clean cascading HKCU Explorer submenu (standard Windows-compatible Deflate `.zip`
-/// default, separate Zip-Zstd / 7z / `.mpk` Vault actions, never polluting `*` with Extract on `.txt`).
-#[cfg(windows)]
-fn register_context_menu(target: &Path) {
-    use winreg::RegKey;
-    use winreg::enums::*;
-
-    // Clean any legacy flat v0.2.1 keys first
-    unregister_context_menu();
-
-    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-    let exe_str = target.join("MinPack.exe").display().to_string();
-    let mpk_str = target.join("mpk.exe").display().to_string();
-    let icon_val = format!("{exe_str},0");
-
-    // 1. Cascading compress submenu on both files (`*`) and folders (`Directory`)
-    for root in [
-        r"Software\Classes\*\shell\MinPackMenu",
-        r"Software\Classes\Directory\shell\MinPackMenu",
-    ] {
-        if let Ok((rk, _)) = hkcu.create_subkey(root) {
-            let _ = rk.set_value("MUIVerb", &"MinPack");
-            let _ = rk.set_value("Icon", &icon_val);
-            let _ = rk.set_value("SubCommands", &"");
-
-            let sub_verbs: &[(&str, &str, String)] = &[
-                (
-                    r"shell\01_Open",
-                    "Open in MinPack",
-                    format!("\"{exe_str}\" \"%1\""),
-                ),
-                (
-                    r"shell\02_ZipDeflate",
-                    "Compress to .zip (Standard)",
-                    format!("\"{mpk_str}\" a \"%1.zip\" \"%1\" --format zip"),
-                ),
-                (
-                    r"shell\03_ZipZstd",
-                    "Compress to .zip (Zstd Fast)",
-                    format!("\"{mpk_str}\" a \"%1.zip\" \"%1\" --format zip-zstd"),
-                ),
-                (
-                    r"shell\04_7z",
-                    "Compress to .7z (Solid LZMA2)",
-                    format!("\"{mpk_str}\" a \"%1.7z\" \"%1\" --format 7z"),
-                ),
-                (
-                    r"shell\05_TarZst",
-                    "Compress to .tar.zst (Multi-Core)",
-                    format!("\"{mpk_str}\" a \"%1.tar.zst\" \"%1\" --format tar.zst"),
-                ),
-                (
-                    r"shell\06_Vault",
-                    "Encrypt with MinPack Vault (.mpk)...",
-                    format!("\"{exe_str}\" --create-vault \"%1\""),
-                ),
-            ];
-            for (sub, label, cmd) in sub_verbs {
-                if let Ok((vk, _)) = rk.create_subkey(sub) {
-                    let _ = vk.set_value("MUIVerb", label);
-                    let _ = vk.set_value("Icon", &icon_val);
-                    if let Ok((ck, _)) = vk.create_subkey("command") {
-                        let _ = ck.set_value("", cmd);
-                    }
-                }
-            }
-        }
-    }
-
-    // 2. Archive-specific Extract / Test / Fix UTF-8 verbs on `MinPack.Archive` and `SystemFileAssociations\<ext>`
-    let archive_verbs: &[(&str, &str, String)] = &[
-        (
-            "01_Open",
-            "Open with MinPack",
-            format!("\"{exe_str}\" \"%1\""),
-        ),
-        (
-            "02_SmartExtract",
-            "Smart Extract Here",
-            format!("\"{exe_str}\" --action smart-extract \"%1\""),
-        ),
-        (
-            "03_ExtractSubfolder",
-            "Extract to Subfolder\\",
-            format!("\"{exe_str}\" --action extract-subfolder \"%1\""),
-        ),
-        (
-            "04_Test",
-            "Test Archive Integrity",
-            format!("\"{exe_str}\" --action verify \"%1\""),
-        ),
-    ];
-
-    if let Ok((ak, _)) = hkcu.create_subkey(r"Software\Classes\MinPack.Archive\shell") {
-        for (sub, label, cmd) in archive_verbs {
-            if let Ok((vk, _)) = ak.create_subkey(sub) {
-                let _ = vk.set_value("", label);
-                let _ = vk.set_value("Icon", &icon_val);
-                if let Ok((ck, _)) = vk.create_subkey("command") {
-                    let _ = ck.set_value("", cmd);
-                }
-            }
-        }
-    }
-
-    for &ext in ARCHIVE_EXTENSIONS {
-        let root_key = format!(r"Software\Classes\SystemFileAssociations\{ext}\shell\MinPackMenu");
-        let _ = hkcu.delete_subkey_all(&root_key);
-        if let Ok((rk, _)) = hkcu.create_subkey(&root_key) {
-            let _ = rk.set_value("MUIVerb", &"MinPack");
-            let _ = rk.set_value("Icon", &icon_val);
-            let _ = rk.set_value("SubCommands", &"");
-            for (sub, label, cmd) in archive_verbs {
-                if let Ok((vk, _)) = rk.create_subkey(format!(r"shell\{sub}")) {
-                    let _ = vk.set_value("MUIVerb", label);
-                    let _ = vk.set_value("Icon", &icon_val);
-                    if let Ok((ck, _)) = vk.create_subkey("command") {
-                        let _ = ck.set_value("", cmd);
-                    }
-                }
-            }
-            if ext == ".zip"
-                && let Ok((vk, _)) = rk.create_subkey(r"shell\05_FixUtf8")
-            {
-                let _ = vk.set_value("MUIVerb", &"Fix Legacy / Vietnamese UTF-8 (.zip)");
-                let _ = vk.set_value("Icon", &icon_val);
-                if let Ok((ck, _)) = vk.create_subkey("command") {
-                    let _ = ck.set_value("", &format!("\"{exe_str}\" --action fix-utf8 \"%1\""));
-                }
-            }
-        }
-    }
-
-    // 3. On Windows 11 with Developer Mode enabled, also register the modern IExplorerCommand Sparse Package
-    maybe_register_win11_sparse_package(target);
-}
-
-#[cfg(windows)]
-fn is_developer_mode_enabled() -> bool {
-    use winreg::RegKey;
-    use winreg::enums::*;
-    let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
-    hklm.open_subkey(r"SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock")
-        .ok()
-        .and_then(|k| {
-            k.get_value::<u32, _>("AllowDevelopmentWithoutDevLicense")
-                .ok()
-        })
-        .map(|v| v == 1)
-        .unwrap_or(false)
-}
-
-#[cfg(windows)]
-fn maybe_register_win11_sparse_package(target: &Path) {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-    if windows_build_number() < 22000 || !is_developer_mode_enabled() {
-        return;
-    }
-    let manifest = target.join("AppxManifest.xml");
-    let dll = target.join("minpack_shell_win.dll");
-    if !manifest.is_file() || !dll.is_file() {
-        return;
-    }
-
-    // Pass paths strictly via environment variables to avoid shell interpolation/quoting bugs
-    let script = "Get-AppxPackage -Name 'MinPack.ShellExtension' -ErrorAction SilentlyContinue | Remove-AppxPackage -ErrorAction SilentlyContinue; Add-AppxPackage -Register $env:MINPACK_APPX_MANIFEST -ExternalLocation $env:MINPACK_APPX_DIR";
-    let res = std::process::Command::new("powershell.exe")
-        .creation_flags(CREATE_NO_WINDOW)
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-WindowStyle",
-            "Hidden",
-            "-Command",
-            script,
-        ])
-        .env("MINPACK_APPX_MANIFEST", &manifest)
-        .env("MINPACK_APPX_DIR", target)
-        .output();
-    match res {
-        Ok(o) if o.status.success() => {
-            append_setup_log("Registered Windows 11 Sparse Package (MinPack.ShellExtension).");
-        }
-        Ok(o) => {
-            append_setup_log(&format!(
-                "Win11 Sparse Package skipped (fallback HKCU active): {}",
-                String::from_utf8_lossy(&o.stderr).trim()
-            ));
-        }
-        Err(e) => {
-            append_setup_log(&format!(
-                "Win11 Sparse Package registration unavailable (fallback HKCU active): {e}"
-            ));
-        }
-    }
-}
-
-#[cfg(windows)]
-fn maybe_unregister_win11_sparse_package() {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-    if windows_build_number() < 22000 {
-        return;
-    }
-    let script = "Get-AppxPackage -Name 'MinPack.ShellExtension' -ErrorAction SilentlyContinue | Remove-AppxPackage -ErrorAction SilentlyContinue";
-    let _ = std::process::Command::new("powershell.exe")
-        .creation_flags(CREATE_NO_WINDOW)
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-WindowStyle",
-            "Hidden",
-            "-Command",
-            script,
-        ])
-        .output();
-}
-
-#[cfg(windows)]
-fn unregister_context_menu() {
-    use winreg::RegKey;
-    use winreg::enums::*;
-    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-    for key in [
-        r"Software\Classes\*\shell\MinPackOpen",
-        r"Software\Classes\*\shell\MinPackSmartExtract",
-        r"Software\Classes\*\shell\MinPackMenu",
-        r"Software\Classes\*\shell\MinPack",
-        r"Software\Classes\Directory\shell\MinPackCompressZip",
-        r"Software\Classes\Directory\shell\MinPackCompressZst",
-        r"Software\Classes\Directory\shell\MinPackMenu",
-        r"Software\Classes\Directory\shell\MinPack",
-    ] {
-        let _ = hkcu.delete_subkey_all(key);
-    }
-    for &ext in ARCHIVE_EXTENSIONS {
-        let _ = hkcu.delete_subkey_all(format!(
-            r"Software\Classes\SystemFileAssociations\{ext}\shell\MinPackMenu"
-        ));
-        let _ = hkcu.delete_subkey_all(format!(
-            r"Software\Classes\SystemFileAssociations\{ext}\shell\MinPack"
-        ));
-    }
-    maybe_unregister_win11_sparse_package();
-}
-
-/// Registers Per-User File Type Associations:
-/// - Sets `.mpk` (MinPack's own vault format) default ProgID to `MinPack.Archive`
-/// - Registers non-hijacking `OpenWithProgids` and `Applications\MinPack.exe\SupportedTypes`
-///   for `.zip`, `.7z`, `.rar`, `.tar`, `.gz`, `.zst`, `.xz`, `.bz2`, `.iso`, etc.
-#[cfg(windows)]
-fn register_file_associations(target: &Path) {
-    use winreg::RegKey;
-    use winreg::enums::*;
-
-    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-    let exe_str = target.join("MinPack.exe").display().to_string();
-    let icon_val = format!("{exe_str},0");
-
-    if let Ok((prog, _)) = hkcu.create_subkey(r"Software\Classes\MinPack.Archive") {
-        let _ = prog.set_value("", &"MinPack Archive / Vault");
-        if let Ok((di, _)) = prog.create_subkey("DefaultIcon") {
-            let _ = di.set_value("", &icon_val);
-        }
-        if let Ok((cmd, _)) = prog.create_subkey(r"shell\open\command") {
-            let _ = cmd.set_value("", &format!("\"{exe_str}\" \"%1\""));
-        }
-    }
-
-    if let Ok((app, _)) = hkcu.create_subkey(r"Software\Classes\Applications\MinPack.exe") {
-        let _ = app.set_value("FriendlyAppName", &"MinPack");
-        if let Ok((cmd, _)) = app.create_subkey(r"shell\open\command") {
-            let _ = cmd.set_value("", &format!("\"{exe_str}\" \"%1\""));
-        }
-        if let Ok((st, _)) = app.create_subkey("SupportedTypes") {
-            for ext in ARCHIVE_EXTENSIONS {
-                let _ = st.set_value(ext, &"");
-            }
-        }
-    }
-
-    for &ext in ARCHIVE_EXTENSIONS {
-        let ext_path = format!(r"Software\Classes\{ext}");
-        if let Ok((ek, _)) = hkcu.create_subkey(&ext_path) {
-            if ext == ".mpk" {
-                let _ = ek.set_value("", &"MinPack.Archive");
-            }
-            if let Ok((ow, _)) = ek.create_subkey("OpenWithProgids") {
-                let _ = ow.set_value("MinPack.Archive", &"");
-            }
-        }
-    }
-}
-
-#[cfg(windows)]
-fn unregister_file_associations() {
-    use winreg::RegKey;
-    use winreg::enums::*;
-
-    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-    let _ = hkcu.delete_subkey_all(r"Software\Classes\MinPack.Archive");
-    let _ = hkcu.delete_subkey_all(r"Software\Classes\Applications\MinPack.exe");
-
-    for &ext in ARCHIVE_EXTENSIONS {
-        let ow_path = format!(r"Software\Classes\{ext}\OpenWithProgids");
-        if let Ok(ow) = hkcu.open_subkey_with_flags(&ow_path, KEY_SET_VALUE) {
-            let _ = ow.delete_value("MinPack.Archive");
-        }
-        if ext == ".mpk" {
-            let ext_path = format!(r"Software\Classes\{ext}");
-            if let Ok(ek) = hkcu.open_subkey_with_flags(&ext_path, KEY_READ | KEY_SET_VALUE) {
-                let cur: String = ek.get_value("").unwrap_or_default();
-                if cur == "MinPack.Archive" {
-                    let _ = ek.delete_value("");
-                }
-            }
-        }
-    }
-}
-
 #[cfg(windows)]
 fn unregister_windows_integration(target: &Path) {
     use winreg::RegKey;
@@ -1807,8 +1508,7 @@ fn unregister_windows_integration(target: &Path) {
 
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     let _ = hkcu.delete_subkey_all(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\MinPack");
-    unregister_context_menu();
-    unregister_file_associations();
+    let _ = minpack_shared::uninstall_windows_shell();
 
     if let Ok((env_key, _)) = hkcu.create_subkey("Environment") {
         let cur_path: String = env_key.get_value("Path").unwrap_or_default();
@@ -1869,7 +1569,8 @@ fn desktop_dir() -> Option<PathBuf> {
 }
 
 /// Gracefully shuts down running `MinPack.exe` / `mpk.exe` instances holding files inside `target`
-/// via native Windows Restart Manager (`RmStartSession` -> `RmRegisterResources` -> `RmShutdown`).
+/// via native Windows Restart Manager (`RmStartSession` -> `RmRegisterResources` -> graceful
+/// `RmShutdown(0)` first, falling back to `RmForceShutdown` only if still running).
 #[cfg(windows)]
 fn shutdown_running_minpack_processes(target: &Path) {
     use windows::Win32::System::RestartManager::{
@@ -1897,7 +1598,11 @@ fn shutdown_running_minpack_processes(target: &Path) {
         let ptrs: Vec<PCWSTR> = targets.iter().map(|w| PCWSTR(w.as_ptr())).collect();
         let reg_err = RmRegisterResources(session_handle, Some(&ptrs), None, None);
         if reg_err.0 == 0 {
-            let _ = RmShutdown(session_handle, RmForceShutdown.0 as u32, None);
+            // Try graceful WM_CLOSE shutdown first so MinPack can save settings & flush state
+            let graceful = RmShutdown(session_handle, 0, None);
+            if graceful.0 != 0 {
+                let _ = RmShutdown(session_handle, RmForceShutdown.0 as u32, None);
+            }
             std::thread::sleep(Duration::from_millis(250));
         }
         let _ = RmEndSession(session_handle);
@@ -1913,8 +1618,8 @@ fn self_delete_running_exe_0uac() -> bool {
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::Storage::FileSystem::{
         CreateFileW, DELETE, FILE_DISPOSITION_INFO, FILE_FLAGS_AND_ATTRIBUTES, FILE_RENAME_INFO,
-        FILE_SHARE_READ, FileDispositionInfo, FileRenameInfo, OPEN_EXISTING, SYNCHRONIZE,
-        SetFileInformationByHandle,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FileDispositionInfo, FileRenameInfo, OPEN_EXISTING,
+        SYNCHRONIZE, SetFileInformationByHandle,
     };
     use windows::core::PCWSTR;
 
@@ -1929,7 +1634,7 @@ fn self_delete_running_exe_0uac() -> bool {
         let Ok(h1) = CreateFileW(
             PCWSTR(path_w.as_ptr()),
             (DELETE | SYNCHRONIZE).0,
-            FILE_SHARE_READ,
+            FILE_SHARE_READ | FILE_SHARE_DELETE,
             None,
             OPEN_EXISTING,
             FILE_FLAGS_AND_ATTRIBUTES(0),
@@ -1938,9 +1643,11 @@ fn self_delete_running_exe_0uac() -> bool {
             return false;
         };
 
+        // Allocate strictly 8-byte aligned buffer for `FILE_RENAME_INFO` (zero Rust UB!)
         let stream_bytes = stream_name.len() * 2;
         let alloc_size = std::mem::size_of::<FILE_RENAME_INFO>() + stream_bytes;
-        let mut rename_buf = vec![0u8; alloc_size];
+        let words = alloc_size.div_ceil(std::mem::size_of::<u64>());
+        let mut rename_buf = vec![0u64; words];
         let info = rename_buf.as_mut_ptr() as *mut FILE_RENAME_INFO;
         (*info).FileNameLength = stream_bytes as u32;
         std::ptr::copy_nonoverlapping(
@@ -1965,7 +1672,7 @@ fn self_delete_running_exe_0uac() -> bool {
         let Ok(h2) = CreateFileW(
             PCWSTR(path_w.as_ptr()),
             (DELETE | SYNCHRONIZE).0,
-            FILE_SHARE_READ,
+            FILE_SHARE_READ | FILE_SHARE_DELETE,
             None,
             OPEN_EXISTING,
             FILE_FLAGS_AND_ATTRIBUTES(0),
@@ -1992,21 +1699,16 @@ fn self_delete_running_exe_0uac() -> bool {
 /// Fallback 0-UAC cleanup via `HKCU\...\RunOnce` if running on non-NTFS filesystem (FAT32/exFAT).
 #[cfg(windows)]
 fn schedule_hkcu_runonce_delete(path: &Path) {
+    use std::sync::atomic::{AtomicU64, Ordering};
     use winreg::RegKey;
     use winreg::enums::*;
+    static RUNONCE_SEQ: AtomicU64 = AtomicU64::new(1);
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     if let Ok((rk, _)) = hkcu.create_subkey(r"Software\Microsoft\Windows\CurrentVersion\RunOnce") {
-        let name = format!("MinPackCleanup_{}", std::process::id());
+        let seq = RUNONCE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let name = format!("MinPackCleanup_{}_{seq}", std::process::id());
         let cmd = format!("cmd.exe /C del /F /Q \"{}\"", path.display());
         let _ = rk.set_value(&name, &cmd);
-    }
-}
-
-#[cfg(windows)]
-fn notify_shell_assoc_changed() {
-    use windows::Win32::UI::Shell::{SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify};
-    unsafe {
-        SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None);
     }
 }
 
@@ -2237,6 +1939,7 @@ mod tests {
         let opts = UninstallOptions {
             target_dir: tmp.clone(),
             remove_user_data: false,
+            skip_os_integration: true,
         };
         run_uninstall_with_progress(&opts, |_| {}).unwrap();
 
@@ -2259,5 +1962,97 @@ mod tests {
         assert_eq!(dedup, merged);
         let cleaned = remove_from_user_path(&merged, target);
         assert_eq!(cleaned, p);
+    }
+
+    #[test]
+    fn parses_repair_lang_allow_downgrade_and_rejects_unknown_args() {
+        let args = parse_args_from([
+            "--silent",
+            "--repair",
+            "--allow-downgrade",
+            "--lang",
+            "en",
+            "--no-system-integration",
+        ]);
+        assert!(args.silent);
+        assert!(args.repair);
+        assert!(args.allow_downgrade);
+        assert!(args.no_system_integration);
+        assert_eq!(args.lang_override.as_deref(), Some("en"));
+        assert!(args.unknown_args.is_empty());
+
+        let args_eq = parse_args_from(["--lang=vi"]);
+        assert_eq!(args_eq.lang_override.as_deref(), Some("vi"));
+        assert!(args_eq.unknown_args.is_empty());
+
+        let bad = parse_args_from(["--bogus-flag", "--lang=fr"]);
+        assert_eq!(bad.unknown_args.len(), 2);
+    }
+
+    #[test]
+    fn target_dir_guard_blocks_parent_traversal_and_relative_system_paths() {
+        assert!(validate_safe_target_dir(Path::new(r"C:\Apps\..\Windows")).is_err());
+        assert!(validate_safe_target_dir(Path::new(r"..\MinPack")).is_err());
+        assert!(validate_safe_target_dir(Path::new(r"D:\")).is_err());
+    }
+
+    #[test]
+    fn setup_i18n_vi_and_en_have_full_non_empty_parity() {
+        use crate::i18n::Lang;
+
+        for lang in [Lang::Vi, Lang::En] {
+            for s in [
+                lang.window_title(),
+                lang.hero_subtitle(),
+                lang.pill_no_uac(),
+                lang.customize_label(true),
+                lang.customize_label(false),
+                lang.browse_btn(),
+                lang.opt_start_menu(),
+                lang.opt_desktop(),
+                lang.opt_path(),
+                lang.opt_context_menu(),
+                lang.opt_file_assoc(),
+                lang.install_now(),
+                lang.license_note(),
+                lang.uninstall_link(),
+                lang.uninstalling_title(),
+                lang.step_done(),
+                lang.running_footer(),
+                lang.done_install_title(),
+                lang.done_uninstall_title(),
+                lang.done_uninstall_sub(),
+                lang.pill_shortcuts(),
+                lang.pill_start_only(),
+                lang.pill_desktop_only(),
+                lang.pill_path(),
+                lang.pill_explorer(),
+                lang.pill_file_assoc(),
+                lang.launch_now_check(),
+                lang.open_folder_btn(),
+                lang.finish_btn(),
+                lang.close_btn(),
+                lang.manage_title(),
+                lang.uninstall_bullet_1(),
+                lang.uninstall_bullet_2(),
+                lang.uninstall_bullet_3(),
+                lang.remove_data_check(),
+                lang.remove_data_hint(),
+                lang.repair_btn(),
+                lang.uninstall_btn(),
+                lang.error_title(),
+                lang.retry_btn(),
+            ] {
+                assert!(!s.trim().is_empty(), "Empty setup i18n text for {lang:?}");
+            }
+            assert!(!lang.space_info("10 MB", Some("5 GB")).is_empty());
+            assert!(!lang.upgrade_now("0.4.0").is_empty());
+            assert!(!lang.repair_now("0.4.0").is_empty());
+            assert!(!lang.downgrade_now("0.3.0").is_empty());
+            assert!(!lang.downgrade_banner("0.4.0", "0.3.0").is_empty());
+            assert!(!lang.insufficient_space_err("50 MB", "10 MB").is_empty());
+            assert_eq!(lang.install_step_labels("12 MB").len(), 4);
+            assert_eq!(lang.uninstall_step_labels().len(), 3);
+        }
     }
 }

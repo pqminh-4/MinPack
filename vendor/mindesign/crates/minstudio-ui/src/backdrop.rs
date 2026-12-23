@@ -14,7 +14,8 @@ pub enum BackdropBlurMode {
     /// Windows 11 hardware Acrylic (`DWMSBT_TRANSIENTWINDOW`) — smooth frosted see-through blur.
     #[default]
     Win11Acrylic,
-    /// Crystal-clear 0-blur see-through glass (`DwmExtendFrameIntoClientArea(-1)` + `DWMSBT_NONE`):
+    /// Crystal-clear 0-blur see-through glass (`DWMSBT_NONE` with DirectComposition per-pixel alpha
+    /// when `WS_EX_NOREDIRECTIONBITMAP` is active, or `DwmExtendFrameIntoClientArea(-1)` otherwise):
     /// wallpaper and apps behind remain sharply visible through the adjustable translucent tint.
     ClearGlass,
 }
@@ -50,7 +51,7 @@ pub enum BackdropStatus {
     Disabled,
     /// True see-through frosted glass active (Win11 22H2+ `DWMSBT_TRANSIENTWINDOW` or Win10 Acrylic).
     AcrylicActive,
-    /// Crystal-clear 0-blur transparent compositing active (`DwmExtendFrameIntoClientArea(-1)`).
+    /// Crystal-clear 0-blur transparent compositing active (DirectComposition / DWM glass sheet).
     ClearGlassActive,
     /// Windows 11 21H2 Mica fallback active.
     MicaFallback,
@@ -67,12 +68,26 @@ impl BackdropStatus {
     }
 
     pub const fn label(self) -> &'static str {
+        self.label_en()
+    }
+
+    pub const fn label_en(self) -> &'static str {
         match self {
             Self::Disabled => "Opaque Mode",
             Self::AcrylicActive => "Win11 Acrylic ON",
             Self::ClearGlassActive => "Clear Glass 0-Blur",
             Self::MicaFallback => "Win11 Mica Fallback",
             Self::OpaqueFallback => "Safe Opaque Fallback",
+        }
+    }
+
+    pub const fn label_vi(self) -> &'static str {
+        match self {
+            Self::Disabled => "Chế độ Đục",
+            Self::AcrylicActive => "Win11 Acrylic BẬT",
+            Self::ClearGlassActive => "Kính Xuyên 0-Blur",
+            Self::MicaFallback => "Win11 Mica Dự phòng",
+            Self::OpaqueFallback => "Nền Đục An toàn",
         }
     }
 }
@@ -164,8 +179,9 @@ fn apply_to_native_window(
     use windows_sys::Win32::UI::Controls::MARGINS;
     use windows_sys::Win32::UI::Shell::SetWindowSubclass;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GWL_STYLE, GetWindowLongPtrW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-        SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, WS_SYSMENU,
+        GWL_EXSTYLE, GWL_STYLE, GetWindowLongPtrW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+        SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, WS_EX_NOREDIRECTIONBITMAP,
+        WS_SYSMENU,
     };
 
     const DWMWA_SYSTEMBACKDROP_TYPE: u32 = 38;
@@ -289,14 +305,30 @@ fn apply_to_native_window(
             } else {
                 let _ = apply_win10_accent(hwnd, false, is_dark);
             }
-            let margins = MARGINS {
-                cxLeftWidth: 0,
-                cxRightWidth: 0,
-                cyTopHeight: 0,
-                cyBottomHeight: 0,
+            let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            let has_direct_comp = (ex_style & (WS_EX_NOREDIRECTIONBITMAP as isize)) != 0;
+            let margins = if has_direct_comp {
+                // DirectComposition swapchain composites per-pixel alpha natively with zero DWM blur.
+                MARGINS {
+                    cxLeftWidth: 0,
+                    cxRightWidth: 0,
+                    cyTopHeight: 0,
+                    cyBottomHeight: 0,
+                }
+            } else {
+                // Non-DX12 fallback requires DWM glass sheet extension for transparent alpha compositing.
+                MARGINS {
+                    cxLeftWidth: -1,
+                    cxRightWidth: -1,
+                    cyTopHeight: -1,
+                    cyBottomHeight: -1,
+                }
             };
-            let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
-            return BackdropStatus::ClearGlassActive;
+            let hr = DwmExtendFrameIntoClientArea(hwnd, &margins);
+            if has_direct_comp || hr == S_OK {
+                return BackdropStatus::ClearGlassActive;
+            }
+            return BackdropStatus::OpaqueFallback;
         }
 
         // 5. Extend DWM glass sheet across entire frameless client area for hardware Acrylic

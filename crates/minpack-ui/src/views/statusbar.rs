@@ -155,8 +155,8 @@ pub fn view_statusbar<'a>(app: &'a MinPackApp) -> Element<'a, Message> {
             .spacing(5)
             .into()
         } else {
-            // Build a genuine 32-block proportional archive ribbon from real category shares & verification state
-            let stats = tab.archive.vfs.category_breakdown(app.hide_junk);
+            // Build a genuine 32-block proportional archive ribbon from cached category shares
+            let stats = tab.analytics.categories(app.hide_junk);
             let verified_ok = tab.verified_report.as_ref().map(|r| r.ok).unwrap_or(false);
             let mut segments = Vec::with_capacity(32);
             let active_ratio = if verified_ok {
@@ -164,14 +164,37 @@ pub fn view_statusbar<'a>(app: &'a MinPackApp) -> Element<'a, Message> {
             } else {
                 (1.0 - (summary.ratio_percent.clamp(0.0, 92.0) / 100.0)).clamp(0.35, 1.0)
             };
-            let cat_count = stats.len().max(1);
-            for i in 0..32 {
-                let share = stats
-                    .get(i % cat_count)
-                    .map(|c| c.share_percent / 100.0)
-                    .unwrap_or(0.5);
-                let val = (0.48 + share * 0.48 * active_ratio).clamp(0.35, 1.0);
-                segments.push(val);
+            if stats.is_empty() {
+                segments.resize(32, (0.5 * active_ratio).clamp(0.35, 1.0));
+            } else {
+                let total_share: f32 = stats
+                    .iter()
+                    .map(|c| c.share_percent.max(0.1))
+                    .sum::<f32>()
+                    .max(0.1);
+                for (cat_idx, stat) in stats.iter().enumerate() {
+                    if segments.len() >= 32 {
+                        break;
+                    }
+                    let remaining = 32 - segments.len();
+                    let slots = if cat_idx + 1 == stats.len() {
+                        remaining
+                    } else {
+                        ((stat.share_percent / total_share) * 32.0)
+                            .round()
+                            .clamp(1.0, remaining as f32) as usize
+                    };
+                    let band_val = (0.45
+                        + (stat.share_percent / 100.0) * 0.45 * active_ratio
+                        + ((cat_idx % 3) as f32) * 0.05)
+                        .clamp(0.35, 1.0);
+                    for _ in 0..slots {
+                        segments.push(band_val);
+                    }
+                }
+                while segments.len() < 32 {
+                    segments.push(0.45);
+                }
             }
 
             let sel_count = tab.selection.count();

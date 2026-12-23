@@ -1,8 +1,8 @@
 <#
 .SYNOPSIS
     Registers or unregisters MinPack's Windows 11 top-level Explorer Context Menu
-    (IExplorerCommand COM DLL via Sparse Package) with automatic fallback to clean
-    cascading HKCU classic menu on Windows 10 or when Developer Mode is disabled.
+    (IExplorerCommand COM DLL via Sparse Package) with true fallback to clean
+    cascading HKCU classic menu (never creating duplicate Explorer entries).
 #>
 param(
     [switch]$Uninstall,
@@ -11,6 +11,15 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+
+# Ensure Appx cmdlets work on both Windows PowerShell 5.1 and PowerShell 7+ (pwsh)
+if ($PSVersionTable.PSEdition -eq "Core") {
+    try {
+        Import-Module Appx -UseWindowsPowerShell -WarningAction SilentlyContinue -ErrorAction SilentlyContinue
+    } catch {
+        # Handled gracefully below by classic fallback
+    }
+}
 
 # Auto-detect portable/installed flat layout vs repository dev layout
 if ([string]::IsNullOrWhiteSpace($BinDir)) {
@@ -22,6 +31,7 @@ if ([string]::IsNullOrWhiteSpace($BinDir)) {
 }
 
 $BinDir = (Resolve-Path $BinDir).Path
+$GuiExe = Join-Path $BinDir "MinPack.exe"
 $MpkCli = Join-Path $BinDir "mpk.exe"
 $ShellDll = Join-Path $BinDir "minpack_shell_win.dll"
 
@@ -50,12 +60,39 @@ function Test-DeveloperModeEnabled {
     }
 }
 
+function Remove-ClassicMenuKeys {
+    foreach ($sub in @(
+        "HKCU:\Software\Classes\*\shell\MinPack",
+        "HKCU:\Software\Classes\*\shell\MinPackMenu",
+        "HKCU:\Software\Classes\Directory\shell\MinPack",
+        "HKCU:\Software\Classes\Directory\shell\MinPackMenu"
+    )) {
+        if (Test-Path $sub) {
+            Remove-Item -Path $sub -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+    $sfaRoot = "HKCU:\Software\Classes\SystemFileAssociations"
+    if (Test-Path $sfaRoot) {
+        Get-ChildItem -Path $sfaRoot -ErrorAction SilentlyContinue | ForEach-Object {
+            foreach ($name in @("MinPack", "MinPackMenu")) {
+                $k = Join-Path $_.PSPath "shell\$name"
+                if (Test-Path $k) {
+                    Remove-Item -Path $k -Recurse -Force -ErrorAction SilentlyContinue
+                }
+            }
+        }
+    }
+}
+
 function Register-ClassicMenu {
+    if (-not (Test-Path $GuiExe)) {
+        throw "MinPack.exe not found in '$BinDir'."
+    }
     if (-not (Test-Path $MpkCli)) {
         throw "mpk.exe not found in '$BinDir'."
     }
     Write-Host "Registering clean cascading HKCU Explorer Context Menu via mpk.exe..." -ForegroundColor Cyan
-    & $MpkCli shell install
+    & $MpkCli shell install --app-exe $GuiExe
     if ($LASTEXITCODE -ne 0) {
         throw "mpk.exe shell install failed with exit code $LASTEXITCODE."
     }
@@ -69,6 +106,7 @@ if ($Uninstall) {
             Write-Warning "mpk.exe shell uninstall returned exit code $LASTEXITCODE."
         }
     }
+    Remove-ClassicMenuKeys
     $pkgs = @(Get-AppxPackage -Name "MinPack.ShellExtension" -ErrorAction SilentlyContinue)
     if ($pkgs.Count -gt 0) {
         $pkgs | Remove-AppxPackage
@@ -77,6 +115,10 @@ if ($Uninstall) {
         Write-Host "No Windows 11 Sparse Shell Package was installed." -ForegroundColor DarkGray
     }
     exit 0
+}
+
+if (-not (Test-Path $GuiExe)) {
+    throw "MinPack.exe not found in '$BinDir'. Build release binaries before registering shell integration."
 }
 
 if ($ClassicOnly -or -not (Test-Path $ShellDll) -or -not $Manifest) {
@@ -110,6 +152,8 @@ try {
         $existing | Remove-AppxPackage
     }
     Add-AppxPackage -Register $Manifest -ExternalLocation $BinDir
+    # Remove classic HKCU menu keys so Windows 11 Explorer never displays duplicate entries
+    Remove-ClassicMenuKeys
     Write-Host "Registered MinPack Windows 11 Top-Level Context Menu! Restart Explorer if it does not appear immediately." -ForegroundColor Green
 } catch {
     Write-Warning "Sparse Package registration failed ($($_.Exception.Message)). Falling back to HKCU cascading context menu..."

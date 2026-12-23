@@ -25,6 +25,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
 
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -54,7 +56,10 @@ jobs:
           }
           Write-Host "Ed25519 signing key format OK (32 raw bytes)." -ForegroundColor Green
 
-      - name: Run Workspace Test Suite (all 6 crates)
+      - name: Run Clippy (all workspace targets, warnings denied)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run Workspace Test Suite (all crates)
         run: cargo test --workspace
 
       - name: Validate Windows 11 Sparse AppxManifest.xml
@@ -117,7 +122,8 @@ jobs:
           Copy-Item (Join-Path $relDir "mpk.exe") $bundleDir
           Copy-Item (Join-Path $relDir "minpack_shell_win.dll") $bundleDir
           Copy-Item "crates/minpack-shell-win/sparse/AppxManifest.xml" $bundleDir
-          Copy-Item "crates/minpack-shell-win/sparse/icons/*" (Join-Path $bundleDir "icons")
+          Copy-Item "crates/minpack-ui/assets/icons/32x32.png" (Join-Path $bundleDir "icons")
+          Copy-Item "crates/minpack-ui/assets/icons/128x128.png" (Join-Path $bundleDir "icons")
           Copy-Item "scripts/register-win11-shell.ps1" $bundleDir
           Copy-Item "README.md" $bundleDir
 
@@ -134,6 +140,10 @@ jobs:
           $setupBin = Get-Item (Join-Path $relDir "minpack-setup.exe")
           if ($setupBin.Length -lt 5MB) {
             throw "minpack-setup.exe is too small ($($setupBin.Length) bytes) — embedded Zstd payload missing!"
+          }
+          $setupIcon = [System.Drawing.Icon]::ExtractAssociatedIcon($setupBin.FullName)
+          if ($null -eq $setupIcon -or $setupIcon.Width -lt 16) {
+            throw "minpack-setup.exe is missing an embedded PE icon resource!"
           }
 
           $setupName = "MinPack_${ver}_x64-setup.exe"
@@ -174,20 +184,18 @@ jobs:
           $hExe   = Get-ReleaseHash $exePath
           $hCli   = Get-ReleaseHash $cliPath
 
-          $notesViLines = @(
-            '- Giao diện MinDesign v3.2 Pro Workstation không viền kính mờ xuyên thấu Windows 11 thật (DX12 DirectComposition + WS_EX_NOREDIRECTIONBITMAP).'
-            '- Lớp bảo vệ cửa sổ không viền WM_STYLECHANGING ngăn hoàn toàn bóng nút _ [] x mặc định của Windows khi phóng to, khôi phục hay kéo Aero Snap.'
-            '- Đưa toàn bộ 5 chế độ hiển thị, thanh trượt Độ mờ nền & Độ đục Dock vào Cài đặt để giữ không gian làm việc gọn gàng tuyệt đối.'
-            '- Bảo toàn 100% lõi nén đa nhân Rust (ZIP/7z/RAR/TAR.ZST/ISO/.mpk v2), sửa vỡ font Tiếng Việt/CJK, xem trước 0 tệp rác từ RAM và Tự động Cập nhật Ed25519 v2.'
-          )
-          $notesEnLines = @(
-            '- MinDesign v3.2 Pro Workstation borderless UI with true Windows 11 see-through frosted glass (DX12 DirectComposition + WS_EX_NOREDIRECTIONBITMAP).'
-            '- Win32 WM_STYLECHANGING frameless guard preventing ghost native caption buttons across maximize, restore, minimize, and Aero Snap.'
-            '- Moved all 5 glass modes, Backdrop Frost, and Dock Opacity controls into Settings for a clean main workspace.'
-            '- Preserves 100% multi-core Rust archiving (ZIP/7z/RAR/TAR.ZST/ISO/.mpk v2), Vietnamese/CJK encoding repair, zero-disk RAM preview, and Ed25519 v2 signed OTA updates.'
-          )
-          $notesVi = $notesViLines -join "`n"
-          $notesEn = $notesEnLines -join "`n"
+          # Parse release notes dynamically from CHANGELOG.md section `## [vX.Y.Z]`
+          $changelogRaw = Get-Content -LiteralPath "CHANGELOG.md" -Raw -Encoding UTF8
+          $secPattern = "(?ms)^##\s+\[" + [regex]::Escape($tag) + "\]\s*\r?\n(.*?)(?=^##\s+\[|\z)"
+          $secMatch = [regex]::Match($changelogRaw, $secPattern)
+          if (-not $secMatch.Success) {
+            throw "Missing section '## [$tag]' in CHANGELOG.md — add bilingual release notes before releasing!"
+          }
+          $secBody = $secMatch.Groups[1].Value
+          $viMatch = [regex]::Match($secBody, "(?ms)^###\s+Tiếng Việt\s*\r?\n(.*?)(?=^###\s+|\z)")
+          $enMatch = [regex]::Match($secBody, "(?ms)^###\s+English\s*\r?\n(.*?)(?=^###\s+|\z)")
+          $notesVi = if ($viMatch.Success) { $viMatch.Groups[1].Value.Trim() } else { "- Cập nhật MinPack $tag." }
+          $notesEn = if ($enMatch.Success) { $enMatch.Groups[1].Value.Trim() } else { "- MinPack $tag release." }
 
           $baseDl = "https://github.com/$repo/releases/download/$tag"
           $nowUtc = [DateTime]::UtcNow
@@ -266,7 +274,7 @@ jobs:
           $bt = [char]96
           $fence = "$bt$bt$bt"
           $releaseLines = @(
-            "## MinPack $tag — VisionOS Pro Workstation (Pure Rust Iced 0.14 · DirectX 12)"
+            "## MinPack $tag (Windows x64 · Pure Rust Iced 0.14)"
             ''
             '### Điểm nổi bật (Tiếng Việt)'
             $notesVi
@@ -298,7 +306,7 @@ jobs:
           $ver = "${{ steps.ver.outputs.version }}"
           $tag = "${{ steps.ver.outputs.tag }}"
           $stageRoot = Join-Path (Get-Location) "dist-release"
-          $title = "MinPack $tag — VisionOS Pro Workstation (Pure Rust Iced 0.14)"
+          $title = "MinPack $tag (Windows x64)"
           $notesFile = Join-Path $stageRoot "RELEASE_NOTES.md"
           $assets = @(
             (Join-Path $stageRoot "MinPack_${ver}_x64-setup.exe"),

@@ -14,7 +14,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Unique marker embedded in MinPack's own update backup filenames so startup cleanup
 /// NEVER touches unrelated user `*.old` or `*.bak` files!
-pub const UPDATE_BACKUP_MARKER: &str = ".minpack-upd-";
+pub use minpack_shared::UPDATE_BACKUP_MARKER;
 
 /// Private per-user staging root under `%LOCALAPPDATA%\MinPack\UpdateStage` (mitigates `%TEMP%` TOCTOU).
 pub fn update_staging_root() -> PathBuf {
@@ -87,6 +87,7 @@ pub fn launch_update_apply(
                 .map_err(|e| UpdateError::ApplyFailed(format!("Failed to open update ZIP: {e}")))?;
             let opts = ExtractOptions {
                 mode: SmartExtractMode::Direct,
+                allow_high_ratio: true, // Signed Ed25519 official release payload
                 ..Default::default()
             };
             opened
@@ -103,12 +104,18 @@ pub fn launch_update_apply(
                 })?;
 
             // Prefer newly extracted mpk.exe, then existing mpk.exe, then current_exe itself
+            let current_is_cli = current_exe
+                .file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|n| {
+                    n.eq_ignore_ascii_case("mpk.exe") || n.eq_ignore_ascii_case("mpk")
+                });
             let (swapper_src, use_gui_flag) = if unpacked.join("mpk.exe").exists() {
                 (unpacked.join("mpk.exe"), false)
             } else if target_dir.join("mpk.exe").exists() {
                 (target_dir.join("mpk.exe"), false)
             } else {
-                (current_exe.to_path_buf(), true)
+                (current_exe.to_path_buf(), !current_is_cli)
             };
 
             let swapper_tmp = staging.join("minpack_swapper.exe");
@@ -206,6 +213,21 @@ fn spawn_native_swapper(
     Ok(())
 }
 
+fn append_updater_log(line: &str) {
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        let dir = PathBuf::from(local).join("MinPack");
+        let _ = std::fs::create_dir_all(&dir);
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join("updater.log"))
+        {
+            use std::io::Write;
+            let _ = writeln!(f, "[{}] {line}", chrono::Utc::now().to_rfc3339());
+        }
+    }
+}
+
 /// Executes the detached crash-safe directory swap with full rollback (files + newly created dirs)
 /// and unique `.minpack-upd-*.old` backup naming for Explorer-locked DLLs.
 pub fn execute_portable_swap(
@@ -215,41 +237,19 @@ pub fn execute_portable_swap(
     relaunch_exe: Option<&str>,
     updated_from: Option<&str>,
 ) -> UpdateResult<()> {
-    if let Some(pid) = wait_pid {
-        wait_for_pid_exit(pid, Duration::from_secs(15));
+    if let Some(pid) = wait_pid
+        && !wait_for_pid_exit(pid, Duration::from_secs(15))
+    {
+        let msg = format!("Timed out waiting for process {pid} to exit before portable swap");
+        append_updater_log(&msg);
+        return Err(UpdateError::ApplyFailed(msg));
     }
 
-    std::fs::create_dir_all(target_dir)?;
-    let mut backups: Vec<(PathBuf, PathBuf)> = Vec::new();
-    let mut newly_created_files: Vec<PathBuf> = Vec::new();
-    let mut newly_created_dirs: Vec<PathBuf> = Vec::new();
-    let mut seq = 0u32;
-
-    let copy_result = copy_tree_with_backup(
-        source_dir,
-        target_dir,
-        &mut backups,
-        &mut newly_created_files,
-        &mut newly_created_dirs,
-        &mut seq,
-    );
-    if let Err(err) = copy_result {
-        for created in newly_created_files.into_iter().rev() {
-            let _ = std::fs::remove_file(created);
-        }
-        for dir in newly_created_dirs.into_iter().rev() {
-            let _ = std::fs::remove_dir(dir);
-        }
-        for (orig, bak) in backups.into_iter().rev() {
-            let _ = std::fs::remove_file(&orig);
-            let _ = std::fs::rename(&bak, &orig);
-        }
-        return Err(err);
-    }
-
-    // Best-effort cleanup of backup files (Explorer-locked DLL stays until next launch)
-    for (_, bak) in backups {
-        let _ = std::fs::remove_file(&bak);
+    if let Err(err) =
+        minpack_shared::swap_directory_with_rollback(source_dir, target_dir, &mut |_| {})
+    {
+        append_updater_log(&format!("Portable swap failed (rolled back): {err}"));
+        return Err(UpdateError::ApplyFailed(err.to_string()));
     }
 
     if let Some(exe_name) = relaunch_exe {
@@ -266,74 +266,15 @@ pub fn execute_portable_swap(
     Ok(())
 }
 
-fn copy_tree_with_backup(
-    src_root: &Path,
-    dst_root: &Path,
-    backups: &mut Vec<(PathBuf, PathBuf)>,
-    newly_created_files: &mut Vec<PathBuf>,
-    newly_created_dirs: &mut Vec<PathBuf>,
-    seq: &mut u32,
-) -> UpdateResult<()> {
-    let pid = std::process::id();
-    for entry in std::fs::read_dir(src_root)? {
-        let entry = entry?;
-        let src_path = entry.path();
-        let file_name = entry.file_name();
-        let dst_path = dst_root.join(&file_name);
-
-        if src_path.is_dir() {
-            if !dst_path.exists() {
-                std::fs::create_dir_all(&dst_path)?;
-                newly_created_dirs.push(dst_path.clone());
-            }
-            copy_tree_with_backup(
-                &src_path,
-                &dst_path,
-                backups,
-                newly_created_files,
-                newly_created_dirs,
-                seq,
-            )?;
-            continue;
-        }
-
-        if dst_path.exists() {
-            // Generate a unique MinPack-owned backup name so consecutive updates never collide
-            // with an earlier Explorer-locked DLL backup!
-            let mut renamed_bak: Option<PathBuf> = None;
-            for attempt in 0..12u32 {
-                *seq = seq.wrapping_add(1);
-                let bak_name = format!(
-                    "{}{UPDATE_BACKUP_MARKER}{pid}-{}-{attempt}.old",
-                    file_name.to_string_lossy(),
-                    *seq
-                );
-                let bak_path = dst_root.join(&bak_name);
-                if std::fs::rename(&dst_path, &bak_path).is_ok() {
-                    renamed_bak = Some(bak_path);
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(120));
-            }
-            let Some(bak_path) = renamed_bak else {
-                return Err(UpdateError::ApplyFailed(format!(
-                    "Cannot replace locked file: {}",
-                    dst_path.display()
-                )));
-            };
-            backups.push((dst_path.clone(), bak_path));
-        } else {
-            newly_created_files.push(dst_path.clone());
-        }
-
-        std::fs::copy(&src_path, &dst_path)?;
-    }
-    Ok(())
-}
-
 /// Safely cleans ONLY MinPack's own `.minpack-upd-*.old` backup files (never deleting
 /// unrelated user `*.old` / `*.bak` files in Downloads/Desktop!) and old staging directories.
-pub fn cleanup_old_update_files(app_dir: &Path) {
+/// Accepts either the install directory or the running executable path (normalizing files to parent).
+pub fn cleanup_old_update_files(app_dir_or_exe: &Path) {
+    let app_dir = if app_dir_or_exe.is_file() {
+        app_dir_or_exe.parent().unwrap_or(app_dir_or_exe)
+    } else {
+        app_dir_or_exe
+    };
     let is_minpack_owned_dir = app_dir.join(INSTALLED_MARKER_FILE).exists()
         || (app_dir.join("MinPack.exe").exists() && app_dir.join("mpk.exe").exists());
     clean_marked_backups_in_dir(app_dir, is_minpack_owned_dir, 0);
@@ -386,11 +327,12 @@ fn clean_marked_backups_in_dir(dir: &Path, recurse: bool, depth: usize) {
 }
 
 /// Waits for `pid` to terminate using native Win32 `OpenProcess(SYNCHRONIZE) + WaitForSingleObject`
-/// (zero `tasklist.exe` process spawns, zero fail-open race!).
+/// (zero `tasklist.exe` process spawns, fails closed on `WAIT_TIMEOUT`!).
 #[cfg(windows)]
-fn wait_for_pid_exit(pid: u32, timeout: Duration) {
+fn wait_for_pid_exit(pid: u32, timeout: Duration) -> bool {
     type Handle = *mut std::ffi::c_void;
     const SYNCHRONIZE: u32 = 0x0010_0000;
+    const WAIT_TIMEOUT: u32 = 0x0000_0102;
 
     unsafe extern "system" {
         fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> Handle;
@@ -398,19 +340,27 @@ fn wait_for_pid_exit(pid: u32, timeout: Duration) {
         fn CloseHandle(handle: Handle) -> i32;
     }
 
-    unsafe {
+    let exited = unsafe {
         let h = OpenProcess(SYNCHRONIZE, 0, pid);
         if !h.is_null() {
             let ms = timeout.as_millis().min(u32::MAX as u128) as u32;
-            let _ = WaitForSingleObject(h, ms);
+            let rc = WaitForSingleObject(h, ms);
             let _ = CloseHandle(h);
+            rc != WAIT_TIMEOUT
+        } else {
+            // Process already exited before handle open
+            true
         }
+    };
+    if exited {
+        // Brief grace delay for Windows kernel file-handle tear-down
+        std::thread::sleep(Duration::from_millis(200));
     }
-    // Brief grace delay for Windows kernel file-handle tear-down
-    std::thread::sleep(Duration::from_millis(200));
+    exited
 }
 
 #[cfg(not(windows))]
-fn wait_for_pid_exit(_pid: u32, _timeout: Duration) {
+fn wait_for_pid_exit(_pid: u32, _timeout: Duration) -> bool {
     std::thread::sleep(Duration::from_millis(300));
+    true
 }

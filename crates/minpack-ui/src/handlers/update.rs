@@ -14,7 +14,7 @@ use iced::widget::markdown;
 use minpack_core::CancelToken;
 use minpack_updater::{
     CheckOutcome, DownloadProgress, UpdateError, check_official_update, create_private_staging_dir,
-    detect_install_mode, download_verified_artifact, launch_update_apply,
+    detect_install_mode, download_verified_artifact, is_newer_version, launch_update_apply,
     validate_allowed_release_url,
 };
 
@@ -61,8 +61,38 @@ pub fn handle_update_message(app: &mut MinPackApp, msg: Message) -> Task<Message
 
         Message::UpdateCheckFinished { manual, result } => match result {
             Ok(CheckOutcome::UpdateAvailable(offer)) => {
-                // Save last_checked_unix ONLY on successful check!
+                // Monotonic rollback/freeze guard: reject signed releases older than highest_seen_version!
+                if let Some(ref highest) = app.settings.highest_seen_version
+                    && is_newer_version(&offer.manifest.version, highest).unwrap_or(false)
+                {
+                    let err = match app.lang {
+                        Language::Vi => format!(
+                            "Từ chối bản cập nhật v{} vì cũ hơn phiên bản cao nhất đã biết (v{highest}).",
+                            offer.manifest.version
+                        ),
+                        Language::En => format!(
+                            "Rejected update v{} because it is older than highest seen version v{highest}.",
+                            offer.manifest.version
+                        ),
+                    };
+                    app.update_state = UpdateState::Error(err.clone());
+                    if manual {
+                        app.toast = Some((err, true));
+                    }
+                    return Task::none();
+                }
+
+                // Save last_checked_unix & highest_seen_version ONLY on valid successful check!
                 app.settings.last_checked_unix = Some(chrono::Utc::now().timestamp());
+                let should_bump_highest = app
+                    .settings
+                    .highest_seen_version
+                    .as_deref()
+                    .map(|prev| is_newer_version(prev, &offer.manifest.version).unwrap_or(false))
+                    .unwrap_or(true);
+                if should_bump_highest {
+                    app.settings.highest_seen_version = Some(offer.manifest.version.clone());
+                }
                 app.save_settings_quietly();
 
                 let notes_vi = markdown::Content::parse(if offer.manifest.notes_vi.is_empty() {

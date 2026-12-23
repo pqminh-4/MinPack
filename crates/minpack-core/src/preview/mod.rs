@@ -24,22 +24,6 @@ pub enum PreviewKind {
     Hex,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PreviewMetadata {
-    pub entry_id: u32,
-    pub path: String,
-    pub name: String,
-    pub size: u64,
-    pub kind: PreviewKind,
-    pub mime: String,
-    pub language: Option<String>,
-    pub text_encoding: Option<String>,
-    pub truncated: bool,
-    pub image_width: Option<u32>,
-    pub image_height: Option<u32>,
-}
-
 /// Classifies an entry for in-archive preview using both magic bytes and file extension.
 pub fn classify_preview(name: &str, magic_sample: &[u8]) -> (PreviewKind, String, Option<String>) {
     let ext = name
@@ -52,6 +36,9 @@ pub fn classify_preview(name: &str, magic_sample: &[u8]) -> (PreviewKind, String
         let mime = kind.mime_type();
         if mime == "application/pdf" {
             return (PreviewKind::Pdf, mime.to_string(), None);
+        }
+        if mime == "image/avif" {
+            return (PreviewKind::Hex, mime.to_string(), None);
         }
         if mime.starts_with("image/") {
             return (PreviewKind::Image, mime.to_string(), None);
@@ -100,13 +87,13 @@ pub fn classify_preview(name: &str, magic_sample: &[u8]) -> (PreviewKind, String
     match ext.as_str() {
         "pdf" => (PreviewKind::Pdf, "application/pdf".to_string(), None),
         "svg" => (PreviewKind::Image, "image/svg+xml".to_string(), None),
-        "png" | "jpg" | "jpeg" | "gif" | "webp" | "avif" | "bmp" | "ico" | "tif" | "tiff"
-        | "tga" | "qoi" | "ppm" | "pgm" => {
+        "avif" => (PreviewKind::Hex, "image/avif".to_string(), None),
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" | "tif" | "tiff" | "tga"
+        | "qoi" | "ppm" | "pgm" => {
             let mime = match ext.as_str() {
                 "jpg" | "jpeg" => "image/jpeg",
                 "gif" => "image/gif",
                 "webp" => "image/webp",
-                "avif" => "image/avif",
                 "bmp" => "image/bmp",
                 "ico" => "image/x-icon",
                 "tif" | "tiff" => "image/tiff",
@@ -166,48 +153,6 @@ pub fn classify_preview(name: &str, magic_sample: &[u8]) -> (PreviewKind, String
             )
         }
     }
-}
-
-/// If the image format is not natively supported by WebView2 (TIFF, TGA, QOI, PNM),
-/// transcodes it in RAM to PNG bytes without touching the disk.
-pub fn normalize_image_for_webview(
-    bytes: &[u8],
-    mime: &str,
-) -> (Vec<u8>, String, Option<(u32, u32)>) {
-    if mime == "image/svg+xml" {
-        return (bytes.to_vec(), mime.to_string(), None);
-    }
-
-    let dims = image::load_from_memory(bytes)
-        .ok()
-        .map(|img| (img.width(), img.height()));
-
-    let natively_supported = matches!(
-        mime,
-        "image/png"
-            | "image/jpeg"
-            | "image/gif"
-            | "image/webp"
-            | "image/avif"
-            | "image/bmp"
-            | "image/x-icon"
-    );
-
-    if natively_supported {
-        return (bytes.to_vec(), mime.to_string(), dims);
-    }
-
-    // Transcode TIFF / TGA / QOI / PNM in memory to PNG
-    if let Ok(img) = image::load_from_memory(bytes) {
-        let w = img.width();
-        let h = img.height();
-        let mut out = Cursor::new(Vec::new());
-        if img.write_to(&mut out, image::ImageFormat::Png).is_ok() {
-            return (out.into_inner(), "image/png".to_string(), Some((w, h)));
-        }
-    }
-
-    (bytes.to_vec(), mime.to_string(), dims)
 }
 
 /// Decodes any supported raster or SVG image strictly in RAM into straight RGBA8 pixels

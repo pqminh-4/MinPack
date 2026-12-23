@@ -23,10 +23,7 @@ pub fn view_prism<'a>(app: &'a MinPackApp) -> Element<'a, Message> {
         return space::vertical().height(0).into();
     };
 
-    let treemap_nodes = tab
-        .archive
-        .vfs
-        .treemap_nodes(&tab.current_dir, app.hide_junk, 24);
+    let treemap_nodes = tab.analytics.treemap_nodes.clone();
 
     let mut tm_header = row![
         text(t.treemap_header)
@@ -57,6 +54,7 @@ pub fn view_prism<'a>(app: &'a MinPackApp) -> Element<'a, Message> {
             canvas(SpaceTreemapCanvas {
                 nodes: treemap_nodes,
                 active_path: tab.selection.primary.clone(),
+                other_label: t.treemap_other_label,
                 palette: p,
             })
             .width(Length::Fill)

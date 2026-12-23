@@ -7,14 +7,17 @@ use minpack_core::{
     ProgressEvent, ProgressSink, SmartExtractMode, create_archive, detect_split_volumes,
     modify_archive, num_threads_default, rewrite_zip_utf8,
 };
-use sha2::{Digest, Sha256};
-use std::io::{IsTerminal, Read, Write};
+use std::collections::HashSet;
+use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 static ACTIVE_CANCEL: OnceLock<Mutex<Option<CancelToken>>> = OnceLock::new();
+static ORIG_INPUT_MODE: AtomicU32 = AtomicU32::new(0);
+static INPUT_MODE_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 fn set_active_cancel(token: Option<CancelToken>) {
     let lock = ACTIVE_CANCEL.get_or_init(|| Mutex::new(None));
@@ -37,32 +40,67 @@ impl Drop for ActiveCancelGuard {
 }
 
 #[cfg(windows)]
+struct ConsoleCpGuard {
+    orig_output_cp: u32,
+}
+
+#[cfg(windows)]
+impl Drop for ConsoleCpGuard {
+    fn drop(&mut self) {
+        if self.orig_output_cp != 0 {
+            unsafe {
+                let _ = windows::Win32::System::Console::SetConsoleOutputCP(self.orig_output_cp);
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+struct ConsoleCpGuard;
+
+#[cfg(windows)]
 unsafe extern "system" fn console_ctrl_handler(
     _ctrl_type: u32,
 ) -> windows::Win32::Foundation::BOOL {
+    // Restore terminal echo immediately if Ctrl+C hits during a hidden password prompt!
+    if INPUT_MODE_ACTIVE.swap(false, Ordering::AcqRel) {
+        use windows::Win32::System::Console::{
+            CONSOLE_MODE, GetStdHandle, STD_INPUT_HANDLE, SetConsoleMode,
+        };
+        if let Ok(handle) = unsafe { GetStdHandle(STD_INPUT_HANDLE) } {
+            let orig = ORIG_INPUT_MODE.load(Ordering::Acquire);
+            let _ = unsafe { SetConsoleMode(handle, CONSOLE_MODE(orig)) };
+        }
+    }
+    // Never call `eprintln!` here — locking stderr from the OS Ctrl-C thread can deadlock!
     if let Some(lock) = ACTIVE_CANCEL.get()
-        && let Ok(mut guard) = lock.lock()
+        && let Ok(mut guard) = lock.try_lock()
         && let Some(tok) = guard.take()
     {
         tok.cancel();
-        eprintln!("\nCancelling active MinPack operation (press Ctrl+C again to force exit)...");
         return windows::Win32::Foundation::BOOL(1);
     }
     windows::Win32::Foundation::BOOL(0)
 }
 
 #[cfg(windows)]
-fn init_console() {
+fn init_console() -> ConsoleCpGuard {
     use windows::Win32::Foundation::BOOL;
-    use windows::Win32::System::Console::{SetConsoleCtrlHandler, SetConsoleOutputCP};
+    use windows::Win32::System::Console::{
+        GetConsoleOutputCP, SetConsoleCtrlHandler, SetConsoleOutputCP,
+    };
+    let orig_output_cp = unsafe { GetConsoleOutputCP() };
     unsafe {
         let _ = SetConsoleOutputCP(65001);
         let _ = SetConsoleCtrlHandler(Some(console_ctrl_handler), BOOL(1));
     }
+    ConsoleCpGuard { orig_output_cp }
 }
 
 #[cfg(not(windows))]
-fn init_console() {}
+fn init_console() -> ConsoleCpGuard {
+    ConsoleCpGuard
+}
 
 #[derive(Parser)]
 #[command(
@@ -86,12 +124,20 @@ struct PasswordArgs {
     /// Read password from standard input (first line, trailing CR/LF stripped)
     #[arg(long)]
     password_stdin: bool,
-    /// Read password from a UTF-8 file (trailing CR/LF stripped)
+    /// Read password from a UTF-8 file (trailing CR/LF stripped, max 64 KiB)
     #[arg(long)]
     password_file: Option<PathBuf>,
     /// Path to an optional keyfile (for .mpk v2 Vault 2FA)
     #[arg(long)]
     keyfile: Option<PathBuf>,
+}
+
+impl Drop for PasswordArgs {
+    fn drop(&mut self) {
+        if let Some(ref mut p) = self.password {
+            p.zeroize();
+        }
+    }
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -131,12 +177,15 @@ enum CliFormat {
     ZipZstd,
     #[value(name = "7z")]
     SevenZ,
+    Tar,
     #[value(name = "tar.zst")]
     TarZst,
     #[value(name = "tar.gz")]
     TarGz,
     #[value(name = "tar.xz")]
     TarXz,
+    #[value(name = "tar.bz2")]
+    TarBz2,
     Mpk,
 }
 
@@ -146,9 +195,11 @@ impl From<CliFormat> for CreateFormat {
             CliFormat::Zip => Self::Zip,
             CliFormat::ZipZstd => Self::ZipZstd,
             CliFormat::SevenZ => Self::SevenZ,
+            CliFormat::Tar => Self::Tar,
             CliFormat::TarZst => Self::TarZst,
             CliFormat::TarGz => Self::TarGz,
             CliFormat::TarXz => Self::TarXz,
+            CliFormat::TarBz2 => Self::TarBz2,
             CliFormat::Mpk => Self::MpkVault,
         }
     }
@@ -277,7 +328,7 @@ enum Commands {
         auth: PasswordArgs,
     },
 
-    /// Create a new archive (.zip, .7z, .tar.zst, .tar.gz, .tar.xz, or .mpk v2 Vault)
+    /// Create a new archive (.zip, .7z, .tar, .tar.zst, .tar.gz, .tar.xz, .tar.bz2, or .mpk v2 Vault)
     #[command(alias = "create", alias = "pack")]
     A {
         output: PathBuf,
@@ -285,7 +336,7 @@ enum Commands {
         inputs: Vec<PathBuf>,
         #[arg(short, long, value_enum)]
         format: Option<CliFormat>,
-        #[arg(short, long, default_value_t = 5, value_parser = clap::value_parser!(i32).range(1..=9))]
+        #[arg(short, long, default_value_t = 5, value_parser = clap::value_parser!(i32).range(0..=9))]
         level: i32,
         #[arg(long, value_enum)]
         argon2: Option<CliArgon2>,
@@ -317,7 +368,7 @@ enum Commands {
         /// Target subdirectory inside the archive (default: archive root)
         #[arg(long, default_value = "")]
         in_dir: String,
-        #[arg(short, long, default_value_t = 5, value_parser = clap::value_parser!(i32).range(1..=9))]
+        #[arg(short, long, default_value_t = 5, value_parser = clap::value_parser!(i32).range(0..=9))]
         level: i32,
         #[arg(long)]
         no_solid: bool,
@@ -338,6 +389,14 @@ enum Commands {
         archive: PathBuf,
         #[arg(required = true)]
         paths: Vec<String>,
+        #[arg(short, long, default_value_t = 5, value_parser = clap::value_parser!(i32).range(1..=9))]
+        level: i32,
+        #[arg(long)]
+        no_solid: bool,
+        #[arg(long)]
+        keep_os_junk: bool,
+        #[arg(long, value_enum)]
+        argon2: Option<CliArgon2>,
         #[command(flatten)]
         auth: PasswordArgs,
         #[arg(short = 'j', long)]
@@ -351,6 +410,14 @@ enum Commands {
         archive: PathBuf,
         from: String,
         to: String,
+        #[arg(short, long, default_value_t = 5, value_parser = clap::value_parser!(i32).range(1..=9))]
+        level: i32,
+        #[arg(long)]
+        no_solid: bool,
+        #[arg(long)]
+        keep_os_junk: bool,
+        #[arg(long, value_enum)]
+        argon2: Option<CliArgon2>,
         #[command(flatten)]
         auth: PasswordArgs,
         #[arg(short = 'j', long)]
@@ -564,11 +631,15 @@ pub(crate) fn infer_format_from_output(path: &Path) -> Result<CreateFormat, Stri
         Ok(CreateFormat::TarGz)
     } else if lower.ends_with(".tar.xz") || lower.ends_with(".txz") {
         Ok(CreateFormat::TarXz)
+    } else if lower.ends_with(".tar.bz2") || lower.ends_with(".tbz2") {
+        Ok(CreateFormat::TarBz2)
+    } else if lower.ends_with(".tar") {
+        Ok(CreateFormat::Tar)
     } else if lower.ends_with(".zip") {
         Ok(CreateFormat::Zip)
     } else {
         Err(format!(
-            "Unsupported or read-only output archive extension '{}'. Supported output extensions: .zip, .7z, .tar.zst, .tar.gz, .tar.xz, .mpk (or pass `--format` explicitly).",
+            "Unsupported or read-only output archive extension '{}'. Supported output extensions: .zip, .7z, .tar, .tar.zst, .tar.gz, .tar.xz, .tar.bz2, .mpk (or pass `--format` explicitly).",
             path.display()
         ))
     }
@@ -610,17 +681,21 @@ pub(crate) fn parse_split_size(raw: &str) -> Result<u64, String> {
     if !val.is_finite() || val <= 0.0 {
         return Err(format!("Split size must be positive: '{raw}'"));
     }
-    let bytes = (val * mult as f64).round() as u64;
+    let prod = val * mult as f64;
+    if !prod.is_finite() || prod >= u64::MAX as f64 {
+        return Err(format!("Split size overflows maximum limit: '{raw}'"));
+    }
+    let bytes = prod.round() as u64;
     if bytes < 64 * 1024 {
         return Err("Minimum split volume size is 64 KiB".into());
     }
     Ok(bytes)
 }
 
-/// Simple wildcard matcher supporting `*` and `?` (case-insensitive on archive paths).
+/// Simple wildcard matcher supporting `*` and `?` (Unicode case-insensitive on archive paths).
 pub(crate) fn wildcard_match_ci(pattern: &str, text: &str) -> bool {
-    let p: Vec<char> = pattern.to_ascii_lowercase().chars().collect();
-    let t: Vec<char> = text.to_ascii_lowercase().chars().collect();
+    let p: Vec<char> = pattern.to_lowercase().chars().collect();
+    let t: Vec<char> = text.to_lowercase().chars().collect();
     let (mut pi, mut ti) = (0usize, 0usize);
     let mut star_pi: Option<usize> = None;
     let mut star_ti = 0usize;
@@ -655,23 +730,24 @@ fn resolve_selected_archive_paths(
         return Ok(None);
     }
     let mut matched = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
     for raw_pat in patterns {
         let norm = raw_pat.replace('\\', "/").trim_matches('/').to_string();
         if norm.is_empty() {
             continue;
         }
         let has_glob = norm.contains('*') || norm.contains('?');
+        let norm_lower = norm.to_lowercase();
+        let norm_prefix = format!("{norm_lower}/");
         for node in &opened.vfs.nodes {
             let np = node.path.trim_matches('/');
             let hit = if has_glob {
                 wildcard_match_ci(&norm, np)
             } else {
-                np.eq_ignore_ascii_case(&norm)
-                    || np
-                        .to_ascii_lowercase()
-                        .starts_with(&format!("{}/", norm.to_ascii_lowercase()))
+                let np_lower = np.to_lowercase();
+                np_lower == norm_lower || np_lower.starts_with(&norm_prefix)
             };
-            if hit && !matched.iter().any(|m: &String| m == &node.path) {
+            if hit && seen.insert(node.path.clone()) {
                 matched.push(node.path.clone());
             }
         }
@@ -695,18 +771,39 @@ fn read_password_hidden_tty(prompt: &str) -> Result<Zeroizing<String>, Box<dyn s
             CONSOLE_MODE, ENABLE_ECHO_INPUT, GetConsoleMode, GetStdHandle, STD_INPUT_HANDLE,
             SetConsoleMode,
         };
+        struct EchoRestoreGuard {
+            handle: windows::Win32::Foundation::HANDLE,
+            orig_mode: CONSOLE_MODE,
+            active: bool,
+        }
+        impl Drop for EchoRestoreGuard {
+            fn drop(&mut self) {
+                if self.active {
+                    INPUT_MODE_ACTIVE.store(false, Ordering::Release);
+                    let _ = unsafe { SetConsoleMode(self.handle, self.orig_mode) };
+                }
+            }
+        }
+
         let handle = unsafe { GetStdHandle(STD_INPUT_HANDLE)? };
         let mut orig_mode = CONSOLE_MODE(0);
         let toggled = unsafe { GetConsoleMode(handle, &mut orig_mode).is_ok() };
-        if toggled {
+        let _restore = if toggled {
+            ORIG_INPUT_MODE.store(orig_mode.0, Ordering::Release);
+            INPUT_MODE_ACTIVE.store(true, Ordering::Release);
             let _ =
                 unsafe { SetConsoleMode(handle, CONSOLE_MODE(orig_mode.0 & !ENABLE_ECHO_INPUT.0)) };
-        }
+            Some(EchoRestoreGuard {
+                handle,
+                orig_mode,
+                active: true,
+            })
+        } else {
+            None
+        };
         let mut line = Zeroizing::new(String::new());
         let read_res = std::io::stdin().read_line(&mut line);
-        if toggled {
-            let _ = unsafe { SetConsoleMode(handle, orig_mode) };
-        }
+        drop(_restore);
         eprintln!();
         read_res?;
         while line.ends_with('\n') || line.ends_with('\r') {
@@ -730,6 +827,7 @@ fn resolve_password(
     auth: &PasswordArgs,
     prompt_label: &str,
 ) -> Result<Option<Zeroizing<String>>, Box<dyn std::error::Error>> {
+    const MAX_PASSWORD_FILE_BYTES: u64 = 64 * 1024;
     if let Some(ref p) = auth.password {
         return Ok(Some(Zeroizing::new(p.clone())));
     }
@@ -742,7 +840,18 @@ fn resolve_password(
         return Ok(Some(line));
     }
     if let Some(ref pfile) = auth.password_file {
-        let mut text = Zeroizing::new(std::fs::read_to_string(pfile)?);
+        let meta = std::fs::metadata(pfile)?;
+        if meta.len() > MAX_PASSWORD_FILE_BYTES {
+            return Err(format!(
+                "Password file '{}' exceeds 64 KiB safety limit",
+                pfile.display()
+            )
+            .into());
+        }
+        let raw = Zeroizing::new(std::fs::read_to_string(pfile)?);
+        let stripped = raw.strip_prefix('\u{FEFF}').unwrap_or(&raw);
+        let first_line = stripped.lines().next().unwrap_or("");
+        let mut text = Zeroizing::new(first_line.to_string());
         while text.ends_with('\n') || text.ends_with('\r') {
             text.pop();
         }
@@ -820,25 +929,31 @@ fn normalize_abs_ci(p: &Path) -> String {
     });
     let s = resolved.to_string_lossy().replace('/', "\\");
     let trimmed = s.strip_prefix(r"\\?\").unwrap_or(&s).trim_end_matches('\\');
-    trimmed.to_ascii_lowercase()
+    trimmed.to_lowercase()
 }
 
-fn check_no_self_inclusion(output: &Path, inputs: &[PathBuf]) -> Result<(), String> {
-    let out_norm = normalize_abs_ci(output);
-    for inp in inputs {
-        let inp_norm = normalize_abs_ci(inp);
-        if out_norm == inp_norm {
-            return Err(format!(
-                "Refusing to overwrite input path with output archive: '{}'",
-                output.display()
-            ));
-        }
-        if inp.is_dir() && out_norm.starts_with(&format!("{inp_norm}\\")) {
-            return Err(format!(
-                "Output archive '{}' lies inside input directory '{}' (would cause recursive self-inclusion).",
-                output.display(),
-                inp.display()
-            ));
+fn check_no_self_inclusion(output: &Path, inputs: &[PathBuf], split: bool) -> Result<(), String> {
+    let mut outputs_to_check = vec![output.to_path_buf()];
+    if split {
+        outputs_to_check.push(PathBuf::from(format!("{}.001", output.display())));
+    }
+    for out_cand in &outputs_to_check {
+        let out_norm = normalize_abs_ci(out_cand);
+        for inp in inputs {
+            let inp_norm = normalize_abs_ci(inp);
+            if out_norm == inp_norm {
+                return Err(format!(
+                    "Refusing to overwrite input path with output archive: '{}'",
+                    out_cand.display()
+                ));
+            }
+            if inp.is_dir() && out_norm.starts_with(&format!("{inp_norm}\\")) {
+                return Err(format!(
+                    "Output archive '{}' lies inside input directory '{}' (would cause recursive self-inclusion).",
+                    out_cand.display(),
+                    inp.display()
+                ));
+            }
         }
     }
     Ok(())
@@ -854,10 +969,11 @@ fn format_unix_time(ts: Option<i64>) -> String {
 }
 
 fn main() {
-    init_console();
+    let _cp_guard = init_console();
     let cli = Cli::parse();
     if let Err(err) = run(cli) {
         eprintln!("\n[MinPack Error] {err}");
+        drop(_cp_guard);
         std::process::exit(1);
     }
 }
@@ -1086,12 +1202,12 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         } => {
             let (opened, mut pw) =
                 open_archive_with_optional_prompt(&archive, &auth, encoding.into(), true)?;
-            let norm = entry.replace('\\', "/").trim_matches('/').to_string();
+            let norm_lower = entry.replace('\\', "/").trim_matches('/').to_lowercase();
             let node = opened
                 .vfs
                 .nodes
                 .iter()
-                .find(|n| !n.is_dir && n.path.trim_matches('/').eq_ignore_ascii_case(&norm))
+                .find(|n| !n.is_dir && n.path.trim_matches('/').to_lowercase() == norm_lower)
                 .ok_or_else(|| format!("Entry '{entry}' not found in '{}'", archive.display()))?;
             let entry_id = node
                 .entry_id
@@ -1143,15 +1259,16 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 Some(f) => CreateFormat::from(f),
                 None => infer_format_from_output(&output)?,
             };
-            check_no_self_inclusion(&output, &inputs)?;
+            check_no_self_inclusion(&output, &inputs, split.is_some())?;
             let pw = resolve_password(&auth, "Enter new archive password: ")?;
+            let has_non_empty_pw = pw.as_deref().is_some_and(|s| !s.is_empty());
 
             // Enforce format-specific crypto argument validation instead of silently ignoring flags!
             let is_tar = matches!(
                 fmt,
                 CreateFormat::TarZst | CreateFormat::TarGz | CreateFormat::TarXz
             );
-            if is_tar && (pw.is_some() || auth.keyfile.is_some() || argon2.is_some()) {
+            if is_tar && (has_non_empty_pw || auth.keyfile.is_some() || argon2.is_some()) {
                 return Err(format!(
                     "Format {:?} does not support encryption (-p/--keyfile/--argon2). Use .mpk, .7z, or .zip instead.",
                     fmt
@@ -1166,8 +1283,8 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             if fmt != CreateFormat::MpkVault && argon2.is_some() {
                 return Err("--argon2 is only supported for MinPack Vault (.mpk) archives.".into());
             }
-            if fmt == CreateFormat::MpkVault && pw.is_none() && auth.keyfile.is_none() {
-                return Err("MinPack Vault (.mpk) requires a password or --keyfile.".into());
+            if fmt == CreateFormat::MpkVault && !has_non_empty_pw {
+                return Err("MinPack Vault (.mpk) requires a non-empty password.".into());
             }
 
             let split_size_bytes = match split {
@@ -1180,7 +1297,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 level,
                 threads: threads.unwrap_or_else(num_threads_default),
                 password: pw,
-                keyfile_path: auth.keyfile,
+                keyfile_path: auth.keyfile.clone(),
                 encrypt_headers: !no_encrypt_headers,
                 argon2_preset: match argon2.unwrap_or(CliArgon2::Balanced) {
                     CliArgon2::Fast => Argon2Preset::Fast,
@@ -1225,13 +1342,12 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             threads,
             json,
         } => {
-            check_no_self_inclusion(&archive, &inputs)?;
-            let pw = resolve_password(&auth, "Enter archive password: ")?;
-            let opts = ModifyOptions {
+            check_no_self_inclusion(&archive, &inputs, false)?;
+            let mut opts = ModifyOptions {
                 level,
                 threads: threads.unwrap_or_else(num_threads_default),
-                password: pw,
-                keyfile_path: auth.keyfile,
+                password: resolve_password(&auth, "Enter archive password: ")?,
+                keyfile_path: auth.keyfile.clone(),
                 argon2_preset: match argon2 {
                     CliArgon2::Fast => Argon2Preset::Fast,
                     CliArgon2::Balanced => Argon2Preset::Balanced,
@@ -1243,17 +1359,23 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let cancel = CancelToken::new();
             let _guard = ActiveCancelGuard::register(&cancel);
             let sink = TerminalProgress::new(json);
-            let rep = modify_archive(
-                &archive,
-                &[ArchiveMutation::AddFiles {
-                    inputs,
-                    target_dir: in_dir,
-                }],
-                &opts,
-                "cli-add",
-                &sink,
-                &cancel,
-            )?;
+            let mutations = [ArchiveMutation::AddFiles {
+                inputs,
+                target_dir: in_dir,
+            }];
+            let rep = match modify_archive(&archive, &mutations, &opts, "cli-add", &sink, &cancel) {
+                Ok(r) => r,
+                Err(CoreError::PasswordRequired { .. })
+                    if !json && opts.password.is_none() && std::io::stdin().is_terminal() =>
+                {
+                    opts.password = Some(read_password_hidden_tty(&format!(
+                        "Password required to modify '{}': ",
+                        archive.display()
+                    ))?);
+                    modify_archive(&archive, &mutations, &opts, "cli-add", &sink, &cancel)?
+                }
+                Err(e) => return Err(Box::new(e)),
+            };
             sink.finish_line();
             if json {
                 println!("{}", serde_json::to_string_pretty(&rep)?);
@@ -1268,28 +1390,44 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         Commands::Rm {
             archive,
             paths,
+            level,
+            no_solid,
+            keep_os_junk,
+            argon2,
             auth,
             threads,
             json,
         } => {
-            let pw = resolve_password(&auth, "Enter archive password: ")?;
-            let opts = ModifyOptions {
+            let mut opts = ModifyOptions {
+                level,
                 threads: threads.unwrap_or_else(num_threads_default),
-                password: pw,
-                keyfile_path: auth.keyfile,
-                ..Default::default()
+                password: resolve_password(&auth, "Enter archive password: ")?,
+                keyfile_path: auth.keyfile.clone(),
+                argon2_preset: match argon2.unwrap_or(CliArgon2::Balanced) {
+                    CliArgon2::Fast => Argon2Preset::Fast,
+                    CliArgon2::Balanced => Argon2Preset::Balanced,
+                    CliArgon2::Paranoid => Argon2Preset::Paranoid,
+                },
+                skip_os_junk: !keep_os_junk,
+                solid: !no_solid,
             };
             let cancel = CancelToken::new();
             let _guard = ActiveCancelGuard::register(&cancel);
             let sink = TerminalProgress::new(json);
-            let rep = modify_archive(
-                &archive,
-                &[ArchiveMutation::DeletePaths(paths)],
-                &opts,
-                "cli-rm",
-                &sink,
-                &cancel,
-            )?;
+            let mutations = [ArchiveMutation::DeletePaths(paths)];
+            let rep = match modify_archive(&archive, &mutations, &opts, "cli-rm", &sink, &cancel) {
+                Ok(r) => r,
+                Err(CoreError::PasswordRequired { .. })
+                    if !json && opts.password.is_none() && std::io::stdin().is_terminal() =>
+                {
+                    opts.password = Some(read_password_hidden_tty(&format!(
+                        "Password required to modify '{}': ",
+                        archive.display()
+                    ))?);
+                    modify_archive(&archive, &mutations, &opts, "cli-rm", &sink, &cancel)?
+                }
+                Err(e) => return Err(Box::new(e)),
+            };
             sink.finish_line();
             if json {
                 println!("{}", serde_json::to_string_pretty(&rep)?);
@@ -1305,28 +1443,44 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             archive,
             from,
             to,
+            level,
+            no_solid,
+            keep_os_junk,
+            argon2,
             auth,
             threads,
             json,
         } => {
-            let pw = resolve_password(&auth, "Enter archive password: ")?;
-            let opts = ModifyOptions {
+            let mut opts = ModifyOptions {
+                level,
                 threads: threads.unwrap_or_else(num_threads_default),
-                password: pw,
-                keyfile_path: auth.keyfile,
-                ..Default::default()
+                password: resolve_password(&auth, "Enter archive password: ")?,
+                keyfile_path: auth.keyfile.clone(),
+                argon2_preset: match argon2.unwrap_or(CliArgon2::Balanced) {
+                    CliArgon2::Fast => Argon2Preset::Fast,
+                    CliArgon2::Balanced => Argon2Preset::Balanced,
+                    CliArgon2::Paranoid => Argon2Preset::Paranoid,
+                },
+                skip_os_junk: !keep_os_junk,
+                solid: !no_solid,
             };
             let cancel = CancelToken::new();
             let _guard = ActiveCancelGuard::register(&cancel);
             let sink = TerminalProgress::new(json);
-            let rep = modify_archive(
-                &archive,
-                &[ArchiveMutation::RenamePath { from, to }],
-                &opts,
-                "cli-rn",
-                &sink,
-                &cancel,
-            )?;
+            let mutations = [ArchiveMutation::RenamePath { from, to }];
+            let rep = match modify_archive(&archive, &mutations, &opts, "cli-rn", &sink, &cancel) {
+                Ok(r) => r,
+                Err(CoreError::PasswordRequired { .. })
+                    if !json && opts.password.is_none() && std::io::stdin().is_terminal() =>
+                {
+                    opts.password = Some(read_password_hidden_tty(&format!(
+                        "Password required to modify '{}': ",
+                        archive.display()
+                    ))?);
+                    modify_archive(&archive, &mutations, &opts, "cli-rn", &sink, &cancel)?
+                }
+                Err(e) => return Err(Box::new(e)),
+            };
             sink.finish_line();
             if json {
                 println!("{}", serde_json::to_string_pretty(&rep)?);
@@ -1411,6 +1565,13 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             encoding,
             json,
         } => {
+            if detect_split_volumes(&input_zip).is_some() {
+                return Err(
+                    "`fix-utf8` does not support split multi-volume archives (.zip.001).".into(),
+                );
+            }
+            let cancel = CancelToken::new();
+            let _guard = ActiveCancelGuard::register(&cancel);
             let opened = OpenedArchive::open(&input_zip, None, None, encoding.into())?;
             if !opened.driver.format().supports_rewrite_utf8() {
                 return Err(format!(
@@ -1444,7 +1605,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         Commands::Hash { files, json } => {
             let mut results = Vec::with_capacity(files.len());
             for path in &files {
-                let (sha256, blake3_hex, size_bytes) = hash_file_dual(path)?;
+                let (sha256, blake3_hex, size_bytes) = minpack_updater::compute_dual_hashes(path)?;
                 results.push(serde_json::json!({
                     "file": path.display().to_string(),
                     "sizeBytes": size_bytes,
@@ -1666,34 +1827,15 @@ fn handle_extract(
     Ok(())
 }
 
-fn hash_file_dual(path: &Path) -> Result<(String, String, u64), Box<dyn std::error::Error>> {
-    let mut file = std::fs::File::open(path)?;
-    let mut sha = Sha256::new();
-    let mut b3 = blake3::Hasher::new();
-    let mut buf = vec![0u8; 256 * 1024];
-    let mut total = 0u64;
-    loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        sha.update(&buf[..n]);
-        b3.update(&buf[..n]);
-        total += n as u64;
-    }
-    let sha_bytes = sha.finalize();
-    let sha_hex: String = sha_bytes.iter().map(|b| format!("{b:02x}")).collect();
-    let b3_hex = b3.finalize().to_hex().to_string();
-    Ok((sha_hex, b3_hex, total))
-}
-
 fn handle_update_command(
     check_only: bool,
     auto_yes: bool,
     json: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let current_exe = std::env::current_exe()?;
-    minpack_updater::cleanup_old_update_files(&current_exe);
+    if let Some(dir) = current_exe.parent() {
+        minpack_updater::cleanup_old_update_files(dir);
+    }
 
     let mode = minpack_updater::detect_install_mode(&current_exe);
     let current_ver = env!("CARGO_PKG_VERSION");
@@ -1723,21 +1865,7 @@ fn handle_update_command(
             }
             Ok(())
         }
-        minpack_updater::CheckOutcome::Skipped { version } => {
-            if json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
-                        "status": "skipped",
-                        "currentVersion": current_ver,
-                        "skippedVersion": version,
-                    }))?
-                );
-            } else {
-                println!("Version v{version} is skipped.");
-            }
-            Ok(())
-        }
+        minpack_updater::CheckOutcome::Skipped { .. } => Ok(()),
         minpack_updater::CheckOutcome::UpdateAvailable(offer) => {
             let info = offer.selected.info();
             if check_only {
@@ -2123,12 +2251,19 @@ mod tests {
             CreateFormat::MpkVault
         );
         assert_eq!(
+            infer_format_from_output(Path::new("out.tar")).unwrap(),
+            CreateFormat::Tar
+        );
+        assert_eq!(
             infer_format_from_output(Path::new("out.tar.zst")).unwrap(),
             CreateFormat::TarZst
         );
+        assert_eq!(
+            infer_format_from_output(Path::new("out.tar.bz2")).unwrap(),
+            CreateFormat::TarBz2
+        );
         assert!(infer_format_from_output(Path::new("out.rar")).is_err());
         assert!(infer_format_from_output(Path::new("out.iso")).is_err());
-        assert!(infer_format_from_output(Path::new("out.tar.bz2")).is_err());
         assert!(infer_format_from_output(Path::new("no_ext")).is_err());
     }
 

@@ -1,7 +1,7 @@
 use crate::error::{CoreError, CoreResult};
 use crate::security::to_windows_long_path;
 use aes_gcm::aead::{Aead, KeyInit, Payload};
-use aes_gcm::{Aes256Gcm, Key, Nonce};
+use aes_gcm::{Aes256Gcm, Nonce};
 use argon2::{Algorithm, Argon2, Params, Version};
 use hkdf::Hkdf;
 use rand::Rng;
@@ -129,9 +129,8 @@ pub fn encrypt_aead(
     aad: &[u8],
     plaintext: &[u8],
 ) -> CoreResult<Vec<u8>> {
-    let key_copy = Zeroizing::new(*key_bytes);
-    let key = Key::<Aes256Gcm>::from(*key_copy);
-    let cipher = Aes256Gcm::new(&key);
+    let cipher = Aes256Gcm::new_from_slice(key_bytes)
+        .map_err(|_| CoreError::Crypto("Invalid AES-256-GCM key length".to_string()))?;
     let nonce = Nonce::from(*nonce_bytes);
     cipher
         .encrypt(
@@ -149,19 +148,8 @@ pub fn decrypt_aead(
     nonce_bytes: &[u8; 12],
     aad: &[u8],
     ciphertext: &[u8],
-) -> CoreResult<Vec<u8>> {
-    let key_copy = Zeroizing::new(*key_bytes);
-    let key = Key::<Aes256Gcm>::from(*key_copy);
-    let cipher = Aes256Gcm::new(&key);
-    let nonce = Nonce::from(*nonce_bytes);
-    cipher
-        .decrypt(
-            &nonce,
-            Payload {
-                msg: ciphertext,
-                aad,
-            },
-        )
+) -> CoreResult<Zeroizing<Vec<u8>>> {
+    decrypt_aead_inner(key_bytes, nonce_bytes, aad, ciphertext)
         .map_err(|_| CoreError::WrongPassword)
 }
 
@@ -172,24 +160,30 @@ pub fn decrypt_aead_chunk(
     nonce_bytes: &[u8; 12],
     aad: &[u8],
     ciphertext: &[u8],
-) -> CoreResult<Vec<u8>> {
-    let key_copy = Zeroizing::new(*key_bytes);
-    let key = Key::<Aes256Gcm>::from(*key_copy);
-    let cipher = Aes256Gcm::new(&key);
-    let nonce = Nonce::from(*nonce_bytes);
-    cipher
-        .decrypt(
-            &nonce,
-            Payload {
-                msg: ciphertext,
-                aad,
-            },
+) -> CoreResult<Zeroizing<Vec<u8>>> {
+    decrypt_aead_inner(key_bytes, nonce_bytes, aad, ciphertext).map_err(|_| {
+        CoreError::CorruptedArchive(
+            "AEAD authentication tag verification failed on vault data chunk".to_string(),
         )
-        .map_err(|_| {
-            CoreError::CorruptedArchive(
-                "AEAD authentication tag verification failed on vault data chunk".to_string(),
-            )
-        })
+    })
+}
+
+fn decrypt_aead_inner(
+    key_bytes: &[u8; 32],
+    nonce_bytes: &[u8; 12],
+    aad: &[u8],
+    ciphertext: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, aes_gcm::Error> {
+    let cipher = Aes256Gcm::new_from_slice(key_bytes).map_err(|_| aes_gcm::Error)?;
+    let nonce = Nonce::from(*nonce_bytes);
+    let plain = cipher.decrypt(
+        &nonce,
+        Payload {
+            msg: ciphertext,
+            aad,
+        },
+    )?;
+    Ok(Zeroizing::new(plain))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

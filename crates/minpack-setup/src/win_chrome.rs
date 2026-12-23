@@ -1,24 +1,23 @@
 //! Windows 11 Native DWM Rounded Corners + Dark Mode Frameless Chrome.
 //!
-//! Note: Because `minpack-setup` renders via `tiny-skia` CPU + `softbuffer` GDI BitBlt (which does
-//! not composite per-pixel DWM alpha), `apply_frameless_chrome` enables Windows 11 native
-//! `DWMWCP_ROUND` rounded corners and `DWMWA_USE_IMMERSIVE_DARK_MODE` cleanly while keeping
-//! crisp opaque Aurora/Porcelain rendering (no muddied alpha wash-out and no Win11 21H2 drag lag).
+//! Because `minpack-setup` renders via `tiny-skia` CPU + `softbuffer` GDI BitBlt,
+//! `apply_frameless_chrome` enables Windows 11 native `DWMWCP_ROUND` rounded corners and
+//! `DWMWA_USE_IMMERSIVE_DARK_MODE` cleanly while keeping crisp opaque Aurora/Porcelain rendering.
 
 use iced::{Task, window};
 
-pub fn apply_frameless_chrome<M: Send + 'static>(is_dark: bool, on_done: fn(bool) -> M) -> Task<M> {
+pub fn apply_frameless_chrome<M: Send + 'static>(is_dark: bool, on_done: fn() -> M) -> Task<M> {
     window::oldest().then(move |maybe_id| match maybe_id {
         Some(id) => window::run(id, move |win| {
-            let translucent = apply_to_window(win, is_dark);
-            on_done(translucent)
+            apply_to_window(win, is_dark);
+            on_done()
         }),
         None => Task::none(),
     })
 }
 
 #[cfg(target_os = "windows")]
-fn apply_to_window(win: &dyn iced::window::Window, is_dark: bool) -> bool {
+fn apply_to_window(win: &dyn iced::window::Window, is_dark: bool) {
     use raw_window_handle::RawWindowHandle;
     use std::ffi::c_void;
     use windows::Win32::Foundation::{BOOL, HWND};
@@ -27,7 +26,7 @@ fn apply_to_window(win: &dyn iced::window::Window, is_dark: bool) -> bool {
         DwmSetWindowAttribute,
     };
 
-    let build = crate::engine::windows_build_number();
+    let build = minpack_shared::windows_build_number();
     let win11 = build >= 22000;
 
     if let Ok(handle) = win.window_handle()
@@ -35,7 +34,6 @@ fn apply_to_window(win: &dyn iced::window::Window, is_dark: bool) -> bool {
     {
         let hwnd = HWND(h.hwnd.get() as *mut c_void);
         unsafe {
-            // DWMWA_USE_IMMERSIVE_DARK_MODE (20) is supported on Windows 10 >= 19041 & Windows 11
             if build >= 19041 {
                 let dark_val = BOOL(if is_dark { 1 } else { 0 });
                 let _ = DwmSetWindowAttribute(
@@ -56,12 +54,7 @@ fn apply_to_window(win: &dyn iced::window::Window, is_dark: bool) -> bool {
             }
         }
     }
-
-    // `tiny-skia` software surface presents opaque RGBX via BitBlt; keep opaque palette for sharp contrast
-    false
 }
 
 #[cfg(not(target_os = "windows"))]
-fn apply_to_window(_win: &dyn iced::window::Window, _is_dark: bool) -> bool {
-    false
-}
+fn apply_to_window(_win: &dyn iced::window::Window, _is_dark: bool) {}

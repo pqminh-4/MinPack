@@ -271,7 +271,7 @@ impl Lang {
 
     pub fn pill_shortcuts(self) -> &'static str {
         match self {
-            Self::Vi => "✓ Start Menu & Desktop",
+            Self::Vi => "✓ Phím tắt Start & Desktop",
             Self::En => "✓ Start Menu & Desktop",
         }
     }
@@ -301,6 +301,13 @@ impl Lang {
         match self {
             Self::Vi => "✓ Menu chuột phải Explorer",
             Self::En => "✓ Explorer Context Menu",
+        }
+    }
+
+    pub fn pill_file_assoc(self) -> &'static str {
+        match self {
+            Self::Vi => "✓ Định dạng tệp (.mpk/.zip)",
+            Self::En => "✓ File Associations",
         }
     }
 

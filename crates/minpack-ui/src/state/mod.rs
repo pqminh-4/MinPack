@@ -5,21 +5,24 @@ pub mod tabs;
 pub mod update;
 
 pub use modals::{
-    ActiveModal, CreateArchiveForm, ExtractOptionsForm, PendingProtectedAction, SplitPreset,
+    ActiveModal, ContextMenuState, ContextMenuTarget, CreateArchiveForm, ExtractOptionsForm,
+    PendingProtectedAction, PropertiesState, PropertiesTarget, SplitPreset,
 };
 pub use tabs::{ArchiveTab, LocalDirState, SecondaryPane};
 pub use update::UpdateState;
 
 use crate::i18n::Language;
+use crate::message::PaneSlot;
 use crate::telemetry::cpu_win32::CpuTelemetrySampler;
 use crate::theme::{LayoutMode, Palette, ThemePreset};
+use iced::Point;
 use iced::keyboard::Modifiers;
 use iced::widget::{Id, image, markdown, text_editor};
 use minpack_core::vfs::natural_cmp_ci;
 use minpack_core::{CancelToken, FileCategory, ProgressEvent, ProgressSink, VfsItem};
 use minpack_updater::{AppSettings, DownloadProgress};
 use parking_lot::Mutex;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use zeroize::Zeroizing;
@@ -28,6 +31,30 @@ pub const PALETTE_INPUT_ID: &str = "minpack_palette_input";
 pub const UNLOCK_INPUT_ID: &str = "minpack_unlock_input";
 pub const SEARCH_INPUT_ID: &str = "minpack_search_input";
 pub const RENAME_INPUT_ID: &str = "minpack_rename_input";
+pub const FILE_LIST_SCROLL_ID: &str = "minpack_file_list_scroll";
+
+#[derive(Clone)]
+pub enum ThumbEntry {
+    Ready(image::Handle),
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DualDiffCacheKey {
+    pub left_ptr: usize,
+    pub right_ptr: usize,
+    pub hide_junk: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DualDiffSnapshot {
+    pub key: Option<DualDiffCacheKey>,
+    pub left_entries: HashMap<String, (u64, Option<u32>)>,
+    pub only_left: usize,
+    pub only_right: usize,
+    pub modified: usize,
+    pub identical: usize,
+}
 
 pub fn widget_id(name: &'static str) -> Id {
     Id::new(name)
@@ -192,15 +219,15 @@ pub struct MinPackApp {
     pub lang: Language,
     pub hide_junk: bool,
     pub thread_count: usize,
-    pub backdrop_translucent: bool,
     pub glass_mode: minstudio_ui::ThemeMode,
     pub backdrop_status: minstudio_ui::BackdropStatus,
     pub glass: minstudio_ui::GlassSettings,
     pub layout_preset: minstudio_ui::LayoutPreset,
     pub dock: minstudio_ui::FloatingDockState,
     pub inspector_open: bool,
-    pub glass_panel_open: bool,
     pub cursor_norm: [f32; 2],
+    pub cursor_pos: Point,
+    pub context_menu: Option<ContextMenuState>,
     pub window_focused: bool,
     pub window_size: (u32, u32),
     pub modifiers: Modifiers,
@@ -208,6 +235,7 @@ pub struct MinPackApp {
     pub tabs: Vec<ArchiveTab>,
     pub active_tab: usize,
     pub secondary: SecondaryPane,
+    pub dual_diff_cache: DualDiffSnapshot,
 
     pub category_filter: Option<FileCategory>,
     pub search_query: String,
@@ -218,12 +246,14 @@ pub struct MinPackApp {
     pub file_list_viewport_h: f32,
 
     pub preview: PreviewState,
+    pub preview_source: PaneSlot,
     pub preview_pdf_page: usize,
     pub preview_pdf_zoom: f32,
     pub preview_request_id: u64,
 
-    /// RAM-cached thumbnails for Swiss Porcelain Filmstrip (`(archive_path, entry_path) -> Handle`)
-    pub thumbnails: HashMap<(PathBuf, String), image::Handle>,
+    /// LRU RAM-cached thumbnails for Swiss Porcelain Filmstrip (`(archive_path, entry_path) -> ThumbEntry`)
+    pub thumbnails: HashMap<(PathBuf, String), ThumbEntry>,
+    pub thumb_lru: VecDeque<(PathBuf, String)>,
     pub thumb_inflight: HashSet<(PathBuf, String)>,
 
     pub modal: ActiveModal,
@@ -331,6 +361,89 @@ impl MinPackApp {
 
     pub fn invalidate_file_list_cache(&mut self) {
         self.file_list_cache.key = None;
+    }
+
+    pub fn refresh_dual_diff_cache(&mut self) {
+        let (Some(left), Some(right)) =
+            (self.tabs.get(self.active_tab), self.secondary.as_archive())
+        else {
+            self.dual_diff_cache.key = None;
+            self.dual_diff_cache.left_entries.clear();
+            return;
+        };
+        let key = DualDiffCacheKey {
+            left_ptr: Arc::as_ptr(&left.archive) as usize,
+            right_ptr: Arc::as_ptr(&right.archive) as usize,
+            hide_junk: self.hide_junk,
+        };
+        if self.dual_diff_cache.key.as_ref() == Some(&key) {
+            return;
+        }
+        let left_entries: HashMap<String, (u64, Option<u32>)> = left
+            .archive
+            .vfs
+            .nodes
+            .iter()
+            .filter(|n| !n.is_dir && !(self.hide_junk && n.is_junk))
+            .map(|n| (n.path.clone(), (n.size, n.crc32)))
+            .collect();
+        let mut only_right = 0usize;
+        let mut modified = 0usize;
+        let mut identical = 0usize;
+        let mut seen_right = HashSet::new();
+        for n in right
+            .archive
+            .vfs
+            .nodes
+            .iter()
+            .filter(|n| !n.is_dir && !(self.hide_junk && n.is_junk))
+        {
+            seen_right.insert(n.path.as_str());
+            match left_entries.get(&n.path) {
+                None => only_right += 1,
+                Some(&(lsz, lcrc)) => {
+                    if lsz == n.size && (lcrc.is_none() || n.crc32.is_none() || lcrc == n.crc32) {
+                        identical += 1;
+                    } else {
+                        modified += 1;
+                    }
+                }
+            }
+        }
+        let only_left = left_entries
+            .keys()
+            .filter(|k| !seen_right.contains(k.as_str()))
+            .count();
+        self.dual_diff_cache = DualDiffSnapshot {
+            key: Some(key),
+            left_entries,
+            only_left,
+            only_right,
+            modified,
+            identical,
+        };
+    }
+
+    pub fn insert_thumbnail_lru(&mut self, key: (PathBuf, String), entry: ThumbEntry) {
+        const MAX_THUMBS: usize = 64;
+        self.thumb_lru.retain(|k| k != &key);
+        self.thumb_lru.push_back(key.clone());
+        self.thumbnails.insert(key, entry);
+        while self.thumbnails.len() > MAX_THUMBS {
+            if let Some(evicted) = self.thumb_lru.pop_front() {
+                self.thumbnails.remove(&evicted);
+            } else {
+                break;
+            }
+        }
+    }
+
+    pub fn evict_thumbnails_for_archive(&mut self, archive_path: &std::path::Path) {
+        let needle = archive_path.to_string_lossy().to_string();
+        self.thumbnails
+            .retain(|(p, _), _| !p.to_string_lossy().eq_ignore_ascii_case(&needle));
+        self.thumb_lru
+            .retain(|(p, _)| !p.to_string_lossy().eq_ignore_ascii_case(&needle));
     }
 
     pub fn reset_progress(&mut self) {

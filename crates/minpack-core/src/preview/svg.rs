@@ -1,4 +1,7 @@
 use crate::error::{CoreError, CoreResult};
+use std::sync::OnceLock;
+
+static SYSTEM_FONT_RESOLVER: OnceLock<resvg::usvg::FontdbResolver> = OnceLock::new();
 
 #[derive(Debug, Clone)]
 pub struct RenderedRgba {
@@ -11,11 +14,15 @@ pub struct RenderedRgba {
 }
 
 /// Renders an SVG document strictly inside RAM using pure-Rust `resvg` (0 temp files written).
-/// External `<image href="...">` string resolution is strictly disabled to prevent local file
+/// Uses a process-wide lazy `FontdbResolver::system()` so SVG `<text>` elements render accurately
+/// while strictly disabling external `<image href="...">` string resolution to prevent local file
 /// reads and Windows SMB Net-NTLMv2 credential leaks.
 pub fn render_svg_rgba(svg_bytes: &[u8], max_dim: u32) -> CoreResult<RenderedRgba> {
     let opts = resvg::usvg::Options::default();
-    let mut resolvers = resvg::usvg::Resolvers::default();
+    let mut resolvers = resvg::usvg::Resolvers {
+        font: SYSTEM_FONT_RESOLVER.get_or_init(resvg::usvg::FontdbResolver::system),
+        ..Default::default()
+    };
     // SECURITY: Block all external file/UNC/SMB path reads via <image href="...">
     resolvers.image_href.resolve_string = Box::new(|_, _, _| None);
 

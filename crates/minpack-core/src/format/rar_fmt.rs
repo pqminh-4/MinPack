@@ -2,7 +2,7 @@ use crate::error::{CoreError, CoreResult};
 use crate::format::split::BackingSource;
 use crate::format::zip_fmt::emit_progress;
 use crate::format::{
-    ArchiveDriver, ArchiveFormat, PartialFileGuard, RawEntry, system_time_to_unix_i64,
+    ArchiveDriver, ArchiveFormat, CancelSink, PartialFileGuard, RawEntry, system_time_to_unix_i64,
 };
 use crate::progress::{CancelToken, ExtractOptions, ExtractReport, ProgressSink, VerifyReport};
 use crate::security::{
@@ -182,7 +182,7 @@ impl ArchiveDriver for RarDriver {
 
         if sink.overflowed {
             return Err(CoreError::PreviewTooLarge {
-                size: meta.uncompressed_size,
+                size: meta.uncompressed_size.max(max_bytes as u64 + 1),
                 limit: max_bytes,
             });
         }
@@ -247,6 +247,7 @@ impl ArchiveDriver for RarDriver {
         let mut files_extracted = 0u64;
         let mut dirs_created = 0u64;
         let mut bytes_written = 0u64;
+        let mut bytes_progress = 0u64;
         let mut skipped_files = 0u64;
 
         for eid in sorted_ids {
@@ -276,24 +277,42 @@ impl ArchiveDriver for RarDriver {
             }
 
             let target = safe_join_file(&plan.effective_dest, dec_path, opts.flat_extract)?;
-            let Some((file, final_path)) = open_output_file_atomic(&target, opts.overwrite)? else {
-                skipped_files += 1;
-                bytes_written = bytes_written.saturating_add(raw.uncompressed_size);
-                emit_progress(
-                    progress,
-                    task_id,
-                    "extracting",
-                    dec_path,
-                    files_extracted + skipped_files,
-                    files_total,
-                    bytes_written,
-                    bytes_total,
-                    started,
-                );
-                continue;
+            // Under Overwrite, when the target already exists, extract into a sibling temp file
+            // and atomically swap ONLY after decryption/CRC succeeds so wrong passwords never
+            // truncate or destroy the pre-existing file on disk!
+            let staged_overwrite =
+                opts.overwrite == crate::progress::OverwritePolicy::Overwrite && target.exists();
+            let (file, final_path, swap_dest) = if staged_overwrite {
+                if let Ok(meta) = fs::symlink_metadata(&target)
+                    && meta.file_type().is_symlink()
+                {
+                    return Err(CoreError::ZipSlipBlocked(dec_path.to_string()));
+                }
+                let tmp =
+                    to_windows_long_path(&crate::format::modify::sibling_temp_path(&target, "rar"));
+                let f = File::create(&tmp)?;
+                (f, tmp, Some(target.clone()))
+            } else {
+                let Some((f, fp)) = open_output_file_atomic(&target, opts.overwrite)? else {
+                    skipped_files += 1;
+                    bytes_progress = bytes_progress.saturating_add(raw.uncompressed_size);
+                    emit_progress(
+                        progress,
+                        task_id,
+                        "extracting",
+                        dec_path,
+                        files_extracted + skipped_files,
+                        files_total,
+                        bytes_progress,
+                        bytes_total,
+                        started,
+                    );
+                    continue;
+                };
+                (f, fp, None)
             };
 
-            let mut guard = PartialFileGuard::new(final_path);
+            let mut guard = PartialFileGuard::new(final_path.clone());
             let mut guarded = GuardedWriter {
                 inner: BufWriter::with_capacity(256 * 1024, file),
                 guard: &bomb_guard,
@@ -321,9 +340,13 @@ impl ArchiveDriver for RarDriver {
                 apply_mtime(&inner_file, raw.modified_ts);
             }
             drop(inner_file);
+            if let Some(dest_real) = swap_dest {
+                crate::format::modify::replace_file_atomic(&final_path, &dest_real)?;
+            }
             guard.defuse();
 
             bytes_written += guarded.written;
+            bytes_progress += guarded.written;
             files_extracted += 1;
             emit_progress(
                 progress,
@@ -332,7 +355,7 @@ impl ArchiveDriver for RarDriver {
                 dec_path,
                 files_extracted + skipped_files,
                 files_total,
-                bytes_written,
+                bytes_progress,
                 bytes_total,
                 started,
             );
@@ -382,10 +405,7 @@ impl ArchiveDriver for RarDriver {
             if entry.is_dir || entry.is_symlink {
                 continue;
             }
-            let mut sink = CancelSink {
-                cancel,
-                cancelled: false,
-            };
+            let mut sink = CancelSink::new(cancel);
             match archive
                 .by_index(entry.id as usize)
                 .and_then(|e| e.copy_to(&mut sink))
@@ -479,27 +499,6 @@ impl<W: Write> Write for GuardedWriter<'_, W> {
 
     fn flush(&mut self) -> std::io::Result<()> {
         self.inner.flush()
-    }
-}
-
-struct CancelSink<'a> {
-    cancel: &'a CancelToken,
-    cancelled: bool,
-}
-
-impl Write for CancelSink<'_> {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        if self.cancel.is_cancelled() {
-            self.cancelled = true;
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::Interrupted,
-                "cancelled",
-            ));
-        }
-        Ok(buf.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
     }
 }
 

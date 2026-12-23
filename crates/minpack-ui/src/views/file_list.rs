@@ -6,13 +6,13 @@
 use crate::canvas::category_color;
 use crate::i18n::tr;
 use crate::message::{Message, PaneSlot};
-use crate::state::{MinPackApp, SortColumn};
+use crate::state::{ContextMenuTarget, FILE_LIST_SCROLL_ID, MinPackApp, SortColumn, widget_id};
 use crate::theme::{
     format_bytes, format_ratio, format_short_time, seg_button, slim_scrollable, surface_style,
     workstation_row_button,
 };
 use crate::views::icons;
-use iced::widget::{button, column, container, row, scrollable, space, text};
+use iced::widget::{button, column, container, mouse_area, row, scrollable, space, text};
 use iced::{Alignment, Element, Length, Padding};
 use minstudio_ui::fonts::{MONO_BOLD, MONO_MEDIUM, UI_MEDIUM, UI_SEMIBOLD};
 
@@ -74,9 +74,16 @@ pub fn view_sortable_file_list<'a>(
 
     let items = app.cached_items();
     let total = items.len();
+    let has_parent_row =
+        !tab.current_dir.is_empty() && app.search_query.is_empty() && app.category_filter.is_none();
 
-    // Virtual window calculation: materialize ONLY visible rows + buffer!
-    let first_vis = ((app.file_list_scroll_y / ROW_STRIDE_PX).floor() as usize)
+    // Virtual window calculation: account for `..` parent row offset so scroll math stays exact!
+    let effective_scroll_y = if has_parent_row {
+        (app.file_list_scroll_y - ROW_STRIDE_PX).max(0.0)
+    } else {
+        app.file_list_scroll_y
+    };
+    let first_vis = ((effective_scroll_y / ROW_STRIDE_PX).floor() as usize)
         .saturating_sub(VIRTUAL_BUFFER_ROWS)
         .min(total);
     let visible_count = ((app.file_list_viewport_h / ROW_STRIDE_PX).ceil() as usize
@@ -88,7 +95,7 @@ pub fn view_sortable_file_list<'a>(
     let bottom_spacer = (total.saturating_sub(end_vis) as f32) * ROW_STRIDE_PX;
 
     let mut list_col = column![].spacing(2);
-    if !tab.current_dir.is_empty() && app.search_query.is_empty() && app.category_filter.is_none() {
+    if has_parent_row {
         list_col = list_col.push(
             button(
                 row![
@@ -102,7 +109,8 @@ pub fn view_sortable_file_list<'a>(
                 .align_y(Alignment::Center),
             )
             .width(Length::Fill)
-            .padding(Padding::from([6, 8]))
+            .height(Length::Fixed(ROW_STRIDE_PX - 2.0))
+            .padding(Padding::from([5, 8]))
             .style(workstation_row_button(st, false, false, false, 9.0))
             .on_press(Message::NavigateParent(PaneSlot::Primary)),
         );
@@ -202,20 +210,26 @@ pub fn view_sortable_file_list<'a>(
             Message::SelectEntry(PaneSlot::Primary, item.path.clone())
         };
 
-        list_col = list_col.push(
-            button(row_content)
-                .width(Length::Fill)
-                .height(Length::Fixed(ROW_STRIDE_PX - 2.0))
-                .padding(Padding::from([5, 8]))
-                .style(workstation_row_button(
-                    st,
-                    selected,
-                    !item.is_dir,
-                    false,
-                    9.0,
-                ))
-                .on_press(msg),
-        );
+        let row_btn = button(row_content)
+            .width(Length::Fill)
+            .height(Length::Fixed(ROW_STRIDE_PX - 2.0))
+            .padding(Padding::from([5, 8]))
+            .style(workstation_row_button(
+                st,
+                selected,
+                !item.is_dir,
+                false,
+                9.0,
+            ))
+            .on_press(msg);
+
+        list_col = list_col.push(mouse_area(row_btn).on_right_press(Message::OpenContextMenu(
+            ContextMenuTarget::Entry {
+                slot: PaneSlot::Primary,
+                path: item.path.clone(),
+                is_dir: item.is_dir,
+            },
+        )));
     }
 
     if bottom_spacer > 0.0 {
@@ -228,6 +242,7 @@ pub fn view_sortable_file_list<'a>(
             .width(Length::Fill)
             .style(surface_style(p.input_bg, st.border_hairline, 9.0)),
         scrollable(list_col)
+            .id(widget_id(FILE_LIST_SCROLL_ID))
             .height(Length::Fill)
             .on_scroll(Message::FileListScrolled)
             .style(slim_scrollable(p)),

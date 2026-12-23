@@ -108,7 +108,11 @@ pub fn window_attributes(
 
         let using_tiny_skia = std::env::var("ICED_BACKEND")
             .is_ok_and(|v| v.eq_ignore_ascii_case("tiny-skia"));
-        if settings.transparent && !using_tiny_skia {
+        let non_dx12_wgpu = std::env::var("WGPU_BACKEND").is_ok_and(|v| {
+            let lv = v.trim().to_ascii_lowercase();
+            !lv.is_empty() && lv != "dx12" && lv != "primary" && lv != "all"
+        });
+        if settings.transparent && !using_tiny_skia && !non_dx12_wgpu {
             attributes = attributes.with_no_redirection_bitmap(true);
         }
 

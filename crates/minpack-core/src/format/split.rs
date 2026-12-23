@@ -73,16 +73,17 @@ pub enum BackingSource {
 
 impl BackingSource {
     pub fn from_path(path: &Path) -> CoreResult<Self> {
-        if let Some(vols) = detect_split_volumes(path) {
+        if let Some(vols) = detect_split_volumes_checked(path)? {
             let mut entries = Vec::with_capacity(vols.len());
             let mut total = 0u64;
+            let first_volume = vols[0].clone();
             for v in vols {
                 let len = fs::metadata(to_windows_long_path(&v))?.len();
                 total = total.saturating_add(len);
                 entries.push((v, len));
             }
             return Ok(Self::Split {
-                first_volume: path.to_path_buf(),
+                first_volume,
                 volumes: entries,
                 total_len: total,
             });
@@ -139,6 +140,7 @@ pub struct SplitVolumeReader {
     pos: u64,
     current_idx: Option<usize>,
     current_file: Option<File>,
+    current_local_pos: u64,
 }
 
 impl SplitVolumeReader {
@@ -156,6 +158,7 @@ impl SplitVolumeReader {
             pos: 0,
             current_idx: None,
             current_file: None,
+            current_local_pos: 0,
         }
     }
 
@@ -184,12 +187,17 @@ impl Read for SplitVolumeReader {
             let f = File::open(to_windows_long_path(&self.volumes[idx].0))?;
             self.current_file = Some(f);
             self.current_idx = Some(idx);
+            self.current_local_pos = 0;
         }
         let file = self.current_file.as_mut().unwrap();
-        file.seek(SeekFrom::Start(local_offset))?;
-        let remaining_in_vol = self.volumes[idx].1.saturating_sub(local_offset) as usize;
-        let to_read = buf.len().min(remaining_in_vol);
+        if self.current_local_pos != local_offset {
+            file.seek(SeekFrom::Start(local_offset))?;
+            self.current_local_pos = local_offset;
+        }
+        let remaining_in_vol = self.volumes[idx].1.saturating_sub(local_offset);
+        let to_read = (buf.len() as u64).min(remaining_in_vol) as usize;
         let n = file.read(&mut buf[..to_read])?;
+        self.current_local_pos = self.current_local_pos.saturating_add(n as u64);
         self.pos = self.pos.saturating_add(n as u64);
         Ok(n)
     }
@@ -202,10 +210,10 @@ impl Seek for SplitVolumeReader {
             SeekFrom::Current(d) => self.pos as i128 + d as i128,
             SeekFrom::End(d) => self.total_len as i128 + d as i128,
         };
-        if next < 0 {
+        if next < 0 || next > u64::MAX as i128 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "invalid seek to negative offset in split volume",
+                "invalid seek offset in split volume",
             ));
         }
         self.pos = next as u64;
@@ -213,38 +221,90 @@ impl Seek for SplitVolumeReader {
     }
 }
 
-/// Detects whether `path` is part of a numeric split archive (`.001`, `.002`, ...) and
-/// returns all consecutive sibling volume paths starting at `.001`.
-pub fn detect_split_volumes(path: &Path) -> Option<Vec<PathBuf>> {
-    let fname = path.file_name()?.to_str()?;
-    let (base, ext) = fname.rsplit_once('.')?;
+fn detect_split_volumes_checked(path: &Path) -> CoreResult<Option<Vec<PathBuf>>> {
+    let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
+        return Ok(None);
+    };
+    let Some((base, ext)) = fname.rsplit_once('.') else {
+        return Ok(None);
+    };
     if ext.len() != 3 || !ext.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
+        return Ok(None);
     }
-    let part_num: usize = ext.parse().ok()?;
+    let Ok(part_num) = ext.parse::<usize>() else {
+        return Ok(None);
+    };
     if part_num == 0 {
-        return None;
+        return Ok(None);
     }
     let parent = path.parent().unwrap_or_else(|| Path::new(""));
     let first = parent.join(format!("{base}.001"));
-    if !first.exists() {
-        return None;
+    if !to_windows_long_path(&first).exists() {
+        if part_num > 1 {
+            return Err(CoreError::CorruptedArchive(format!(
+                "Missing first split volume '{}'",
+                first.display()
+            )));
+        }
+        return Ok(None);
     }
 
     let mut vols = Vec::new();
     for i in 1..=999usize {
         let cand = parent.join(format!("{base}.{i:03}"));
-        if !cand.exists() {
+        if !to_windows_long_path(&cand).exists() {
+            if i <= part_num {
+                return Err(CoreError::CorruptedArchive(format!(
+                    "Missing intermediate split volume '{}'",
+                    cand.display()
+                )));
+            }
+            // Check if a later volume exists past a gap (up to 4 parts ahead)
+            for probe in (i + 1)..=(i + 4).min(999) {
+                let next_cand = parent.join(format!("{base}.{probe:03}"));
+                if to_windows_long_path(&next_cand).exists() {
+                    return Err(CoreError::CorruptedArchive(format!(
+                        "Missing split volume '{}' before '{}'",
+                        cand.display(),
+                        next_cand.display()
+                    )));
+                }
+            }
             break;
         }
         vols.push(cand);
     }
-    if vols.is_empty() { None } else { Some(vols) }
+    if vols.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(vols))
+    }
+}
+
+/// Detects whether `path` is part of a numeric split archive (`.001`, `.002`, ...) and
+/// returns all consecutive sibling volume paths starting at `.001`.
+pub fn detect_split_volumes(path: &Path) -> Option<Vec<PathBuf>> {
+    detect_split_volumes_checked(path).ok().flatten()
 }
 
 /// Splits an already-created archive file into consecutive `.001`, `.002`, ... volumes
 /// of at most `volume_size_bytes` each, removing the temporary unsplit source on success.
 pub fn split_archive_file(source_path: &Path, volume_size_bytes: u64) -> CoreResult<Vec<PathBuf>> {
+    split_archive_file_with_cancel(
+        source_path,
+        volume_size_bytes,
+        &crate::progress::CancelToken::new(),
+    )
+}
+
+pub fn split_archive_file_with_cancel(
+    source_path: &Path,
+    volume_size_bytes: u64,
+    cancel: &crate::progress::CancelToken,
+) -> CoreResult<Vec<PathBuf>> {
+    if cancel.is_cancelled() {
+        return Err(CoreError::Cancelled);
+    }
     if volume_size_bytes < MIN_SPLIT_VOLUME_BYTES {
         return Err(CoreError::Other(format!(
             "Split volume size must be at least {MIN_SPLIT_VOLUME_BYTES} bytes"
@@ -283,6 +343,9 @@ pub fn split_archive_file(source_path: &Path, volume_size_bytes: u64) -> CoreRes
 
             let mut remaining_part = volume_size_bytes.min(remaining_total);
             while remaining_part > 0 {
+                if cancel.is_cancelled() {
+                    return Err(CoreError::Cancelled);
+                }
                 let to_read = (remaining_part as usize).min(buf.len());
                 let n = src.read(&mut buf[..to_read])?;
                 if n == 0 {

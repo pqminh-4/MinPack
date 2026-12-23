@@ -121,10 +121,10 @@ pub fn score_text(text: &str) -> f64 {
         }
 
         // Penalize classic double-UTF8 mojibake bigrams (`Ã¡`, `Â `, `Ä‘`, `Äƒ`, `áº`, `á»`)
+        // Only trigger when followed by a non-ASCII char (continuation byte decoded via CP1252/Latin-1),
+        // so valid uppercase Vietnamese/German words like `ÂM_NHẠC`, `MÃ-SỐ`, `Ä_file` are never penalized.
         let next = chars.get(idx + 1).copied();
-        if matches!(c, 'Ã' | 'Â' | 'Ä')
-            && next.is_some_and(|n| !n.is_ascii_alphanumeric() && n != ' ')
-        {
+        if matches!(c, 'Ã' | 'Â' | 'Ä') && next.is_some_and(|n| !n.is_ascii()) {
             score -= 9.0;
             continue;
         }

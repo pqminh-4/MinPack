@@ -1,4 +1,3 @@
-use serde::Serialize;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -20,9 +19,6 @@ pub enum CoreError {
 
     #[error("Encryption is not supported for archive format: {0}")]
     EncryptionUnsupportedForFormat(String),
-
-    #[error("Source and destination archive paths must be different: {0}")]
-    SameSourceAndDestination(String),
 
     #[error("Archive entry not found: {0}")]
     EntryNotFound(u32),
@@ -53,106 +49,6 @@ pub enum CoreError {
 
     #[error("Internal error: {0}")]
     Other(String),
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ErrorPayload {
-    pub code: &'static str,
-    pub message: String,
-    pub headers_encrypted: Option<bool>,
-}
-
-impl From<&CoreError> for ErrorPayload {
-    fn from(err: &CoreError) -> Self {
-        match err {
-            CoreError::UnsupportedFormat(_) => Self {
-                code: "UNSUPPORTED_FORMAT",
-                message: err.to_string(),
-                headers_encrypted: None,
-            },
-            CoreError::PasswordRequired { headers_encrypted } => Self {
-                code: "PASSWORD_REQUIRED",
-                message: err.to_string(),
-                headers_encrypted: Some(*headers_encrypted),
-            },
-            CoreError::WrongPassword => Self {
-                code: "WRONG_PASSWORD",
-                message: err.to_string(),
-                headers_encrypted: None,
-            },
-            CoreError::KeyfileRequired => Self {
-                code: "KEYFILE_REQUIRED",
-                message: err.to_string(),
-                headers_encrypted: Some(true),
-            },
-            CoreError::UnsupportedVaultVersion(_) => Self {
-                code: "UNSUPPORTED_VAULT_VERSION",
-                message: err.to_string(),
-                headers_encrypted: None,
-            },
-            CoreError::EncryptionUnsupportedForFormat(_) => Self {
-                code: "ENCRYPTION_UNSUPPORTED",
-                message: err.to_string(),
-                headers_encrypted: None,
-            },
-            CoreError::SameSourceAndDestination(_) => Self {
-                code: "SAME_SOURCE_AND_DEST",
-                message: err.to_string(),
-                headers_encrypted: None,
-            },
-            CoreError::EntryNotFound(_) => Self {
-                code: "ENTRY_NOT_FOUND",
-                message: err.to_string(),
-                headers_encrypted: None,
-            },
-            CoreError::ZipSlipBlocked(_) => Self {
-                code: "ZIP_SLIP_BLOCKED",
-                message: err.to_string(),
-                headers_encrypted: None,
-            },
-            CoreError::ZipBombDetected { .. } => Self {
-                code: "ZIP_BOMB_DETECTED",
-                message: err.to_string(),
-                headers_encrypted: None,
-            },
-            CoreError::PreviewTooLarge { .. } => Self {
-                code: "PREVIEW_TOO_LARGE",
-                message: err.to_string(),
-                headers_encrypted: None,
-            },
-            CoreError::Cancelled => Self {
-                code: "CANCELLED",
-                message: err.to_string(),
-                headers_encrypted: None,
-            },
-            CoreError::ReadOnlyFormat(_) => Self {
-                code: "READ_ONLY_FORMAT",
-                message: err.to_string(),
-                headers_encrypted: None,
-            },
-            CoreError::CorruptedArchive(_) => Self {
-                code: "CORRUPTED_ARCHIVE",
-                message: err.to_string(),
-                headers_encrypted: None,
-            },
-            CoreError::Crypto(_) => Self {
-                code: "CRYPTO_ERROR",
-                message: err.to_string(),
-                headers_encrypted: None,
-            },
-            CoreError::Io(_) => Self {
-                code: "IO_ERROR",
-                message: err.to_string(),
-                headers_encrypted: None,
-            },
-            CoreError::Other(_) => Self {
-                code: "INTERNAL_ERROR",
-                message: err.to_string(),
-                headers_encrypted: None,
-            },
-        }
-    }
 }
 
 pub type CoreResult<T> = Result<T, CoreError>;

@@ -12,22 +12,23 @@
 use crate::i18n::{Language, tr};
 use crate::message::{Message, PaneSlot};
 use crate::state::{
-    ActiveModal, MinPackApp, PALETTE_INPUT_ID, RENAME_INPUT_ID, SplitPreset, UNLOCK_INPUT_ID,
-    UpdateState, widget_id,
+    ActiveModal, MinPackApp, PALETTE_INPUT_ID, PropertiesState, PropertiesTarget, RENAME_INPUT_ID,
+    SplitPreset, UNLOCK_INPUT_ID, UpdateState, widget_id,
 };
 use crate::theme::{
-    LayoutMode, ThemePreset, format_bytes, ghost_button, modal_card_style, primary_button,
-    row_button, search_input_style, seg_button, slim_scrollable, surface_style, with_alpha,
+    LayoutMode, ThemePreset, danger_button, format_bytes, format_ratio, format_short_time,
+    ghost_button, modal_card_style, primary_button, row_button, search_input_style, seg_button,
+    slim_scrollable, surface_style, with_alpha,
 };
 use crate::views::icons;
 use iced::widget::{
-    button, checkbox, column, container, markdown, mouse_area, opaque, progress_bar, row,
+    button, checkbox, column, container, image, markdown, mouse_area, opaque, progress_bar, row,
     scrollable, slider, space, text, text_input,
 };
-use iced::{Alignment, Color, Element, Font, Length};
+use iced::{Alignment, Color, ContentFit, Element, Font, Length};
 use minpack_core::{
     Argon2Preset, CreateFormat, OverwritePolicy, SmartExtractMode, VerifyReport,
-    evaluate_password_strength,
+    evaluate_password_strength, num_threads_default,
 };
 use minstudio_ui::theme::glass_slider_style;
 use minstudio_ui::{BackdropBlurMode, GlassSettings, ThemeMode};
@@ -40,6 +41,31 @@ pub fn view_modal_overlay<'a>(app: &'a MinPackApp) -> Option<Element<'a, Message
         ActiveModal::CreateArchive => view_create_modal(app),
         ActiveModal::ExtractOptions => view_extract_options_modal(app),
         ActiveModal::Settings => view_settings_modal(app),
+        ActiveModal::About => view_about_modal(app),
+        ActiveModal::Properties(st) => view_properties_modal(app, st),
+        ActiveModal::ImageLightbox {
+            entry_name,
+            handle,
+            original_width,
+            original_height,
+            mime,
+            raw_size,
+            zoom,
+        } => view_image_lightbox_modal(
+            app,
+            entry_name,
+            handle,
+            *original_width,
+            *original_height,
+            mime,
+            *raw_size,
+            *zoom,
+        ),
+        ActiveModal::ConfirmDelete {
+            archive_name,
+            paths,
+            ..
+        } => view_confirm_delete_modal(app, archive_name, paths),
         ActiveModal::UnlockArchive { .. } => view_unlock_modal(app),
         ActiveModal::VerifyReport(rep) => view_verify_report_modal(app, rep),
         ActiveModal::RenameEntry { .. } => view_rename_modal(app),
@@ -73,28 +99,47 @@ pub struct PaletteCommand {
 pub fn build_palette_commands(app: &MinPackApp) -> Vec<PaletteCommand> {
     let t = tr(app.lang);
     let q = app.cmd_query.trim().to_lowercase();
-    #[allow(unused_mut)]
-    let mut all = vec![
-        PaletteCommand {
-            label: format!(
-                "{} (.zip / .7z / .rar / .tar.* / .gz / .zst / .iso / .mpk)",
-                t.open_archive
-            ),
-            shortcut: "Ctrl+O",
-            message: Message::PickOpenArchive(PaneSlot::Primary),
-        },
-        PaletteCommand {
+    let has_tab = !app.tabs.is_empty();
+    let mut all = vec![PaletteCommand {
+        label: format!(
+            "{} (.zip / .7z / .rar / .tar.* / .gz / .zst / .iso / .mpk)",
+            t.open_archive
+        ),
+        shortcut: "Ctrl+O",
+        message: Message::PickOpenArchive(PaneSlot::Primary),
+    }];
+
+    if has_tab {
+        all.push(PaletteCommand {
             label: format!("{} (Multi-Core Rust)", t.smart_extract),
             shortcut: "Ctrl+E",
             message: Message::PickSmartExtractAll,
-        },
-        PaletteCommand {
+        });
+        all.push(PaletteCommand {
             label: t.extract_options.to_string(),
             shortcut: "Extract",
             message: Message::OpenExtractOptionsModal {
                 selected_only: false,
             },
-        },
+        });
+        all.push(PaletteCommand {
+            label: format!("{} (CP1258 / SJIS → UTF-8 NFC)", t.rewrite_utf8_zip),
+            shortcut: "Ctrl+U",
+            message: Message::RewriteUtf8Zip,
+        });
+        all.push(PaletteCommand {
+            label: format!("{} (CRC32 / BLAKE3 / AEAD)", t.verify_integrity),
+            shortcut: "Ctrl+T",
+            message: Message::VerifyIntegrity,
+        });
+        all.push(PaletteCommand {
+            label: format!("{} (BLAKE3 / SHA-256)", t.properties_title),
+            shortcut: "Info",
+            message: Message::OpenPropertiesForArchive,
+        });
+    }
+
+    all.extend([
         PaletteCommand {
             label: format!("{} (.mpk v2 Argon2id + AES-256-GCM)", t.lock_vault_now),
             shortcut: "Ctrl+L",
@@ -102,26 +147,21 @@ pub fn build_palette_commands(app: &MinPackApp) -> Vec<PaletteCommand> {
         },
         PaletteCommand {
             label: format!(
-                "{} (ZIP / 7z / TAR.ZST / TAR.GZ / TAR.XZ)",
+                "{} (ZIP / 7z / TAR / TAR.ZST / TAR.GZ / TAR.XZ / TAR.BZ2)",
                 t.create_archive
             ),
             shortcut: "Ctrl+N",
             message: Message::OpenCreateModal(CreateFormat::ZipZstd),
         },
         PaletteCommand {
-            label: format!("{} (CP1258 / SJIS → UTF-8 NFC)", t.rewrite_utf8_zip),
-            shortcut: "Ctrl+U",
-            message: Message::RewriteUtf8Zip,
-        },
-        PaletteCommand {
-            label: format!("{} (CRC32 / BLAKE3 / AEAD)", t.verify_integrity),
-            shortcut: "Ctrl+T",
-            message: Message::VerifyIntegrity,
-        },
-        PaletteCommand {
             label: t.settings_title.to_string(),
             shortcut: "Ctrl+,",
             message: Message::OpenSettingsModal,
+        },
+        PaletteCommand {
+            label: t.about_title.to_string(),
+            shortcut: "About",
+            message: Message::OpenAboutModal,
         },
         PaletteCommand {
             label: format!("{} → {}", t.theme_label, app.theme.next().name()),
@@ -171,7 +211,7 @@ pub fn build_palette_commands(app: &MinPackApp) -> Vec<PaletteCommand> {
             shortcut: "VI/EN",
             message: Message::ToggleLanguage,
         },
-    ];
+    ]);
 
     #[cfg(debug_assertions)]
     all.push(PaletteCommand {
@@ -276,9 +316,11 @@ fn view_create_modal<'a>(app: &'a MinPackApp) -> Element<'a, Message> {
         (CreateFormat::Zip, "ZIP"),
         (CreateFormat::ZipZstd, "ZIP+Zstd"),
         (CreateFormat::SevenZ, "7z"),
+        (CreateFormat::Tar, "tar"),
         (CreateFormat::TarZst, "tar.zst"),
         (CreateFormat::TarGz, "tar.gz"),
         (CreateFormat::TarXz, "tar.xz"),
+        (CreateFormat::TarBz2, "tar.bz2"),
         (CreateFormat::MpkVault, "Vault .mpk"),
     ];
 
@@ -424,10 +466,27 @@ fn view_create_modal<'a>(app: &'a MinPackApp) -> Element<'a, Message> {
         .push(fmt_row)
         .push(
             row![
-                text(format!("{}: {}", t.compression_level, form.level))
-                    .size(11.5)
-                    .color(p.text_secondary),
-                slider(1..=9, form.level, Message::CreateLevelChanged).width(Length::Fill),
+                text(
+                    if form.level == 0
+                        && matches!(form.format, CreateFormat::Zip | CreateFormat::ZipZstd)
+                    {
+                        format!("{}: 0 (Store)", t.compression_level)
+                    } else {
+                        format!("{}: {}", t.compression_level, form.level)
+                    }
+                )
+                .size(11.5)
+                .color(p.text_secondary),
+                slider(
+                    if matches!(form.format, CreateFormat::Zip | CreateFormat::ZipZstd) {
+                        0..=9
+                    } else {
+                        1..=9
+                    },
+                    form.level,
+                    Message::CreateLevelChanged
+                )
+                .width(Length::Fill),
             ]
             .spacing(12)
             .align_y(Alignment::Center),
@@ -685,9 +744,11 @@ fn view_extract_options_modal<'a>(app: &'a MinPackApp) -> Element<'a, Message> {
             text(format!("{}: {}", t.threads_label, f.threads))
                 .size(11.5)
                 .color(p.text_secondary),
-            slider(1..=32, f.threads as u32, |v| {
-                Message::ExtractModalThreadsChanged(v as usize)
-            })
+            slider(
+                1..=(num_threads_default().clamp(1, 64).max(32) as u32),
+                f.threads as u32,
+                |v| Message::ExtractModalThreadsChanged(v as usize)
+            )
             .width(Length::Fill),
         ]
         .spacing(12)
@@ -809,10 +870,22 @@ fn view_settings_modal<'a>(app: &'a MinPackApp) -> Element<'a, Message> {
                 })
                 .color(p.text_primary),
                 space::horizontal(),
-                text(app.backdrop_status.label())
-                    .size(10.5)
-                    .font(Font::MONOSPACE)
-                    .color(p.accent),
+                text(format!(
+                    "{} • {}",
+                    if is_vi {
+                        app.layout_preset.label_vi()
+                    } else {
+                        app.layout_preset.label_en()
+                    },
+                    if is_vi {
+                        app.backdrop_status.label_vi()
+                    } else {
+                        app.backdrop_status.label_en()
+                    }
+                ))
+                .size(10.5)
+                .font(Font::MONOSPACE)
+                .color(p.accent),
             ]
             .align_y(Alignment::Center),
             glass_modes_row,
@@ -922,24 +995,8 @@ fn view_settings_modal<'a>(app: &'a MinPackApp) -> Element<'a, Message> {
         );
     }
 
-    let body = column![
-        row![
-            icons::settings_icon(18.0, p.accent),
-            text(t.settings_title)
-                .size(15)
-                .font(Font {
-                    weight: iced::font::Weight::Bold,
-                    ..Font::DEFAULT
-                })
-                .color(p.text_primary),
-            space::horizontal(),
-            button(text("✕").size(12))
-                .padding([4, 9])
-                .style(ghost_button(p, 7.0))
-                .on_press(Message::CloseModal),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center),
+    let max_threads = num_threads_default().clamp(1, 64).max(32) as u32;
+    let scrollable_content = column![
         text(t.theme_label).size(11.5).color(p.text_muted),
         themes,
         glass_section,
@@ -972,22 +1029,51 @@ fn view_settings_modal<'a>(app: &'a MinPackApp) -> Element<'a, Message> {
             text(format!("{}: {}", t.threads_label, app.thread_count))
                 .size(11.5)
                 .color(p.text_secondary),
-            slider(1..=32, app.thread_count as u32, |v| {
+            slider(1..=max_threads, app.thread_count as u32, |v| {
                 Message::SettingsThreadsChanged(v as usize)
             })
             .width(Length::Fill),
         ]
         .spacing(12)
         .align_y(Alignment::Center),
+    ]
+    .spacing(10);
+
+    let max_body_h = ((app.window_size.1 as f32) - 210.0).clamp(280.0, 540.0);
+    let body = column![
+        row![
+            icons::settings_icon(18.0, p.accent),
+            text(t.settings_title)
+                .size(15)
+                .font(Font {
+                    weight: iced::font::Weight::Bold,
+                    ..Font::DEFAULT
+                })
+                .color(p.text_primary),
+            space::horizontal(),
+            button(text("✕").size(12))
+                .padding([4, 9])
+                .style(ghost_button(p, 7.0))
+                .on_press(Message::CloseModal),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
+        scrollable(scrollable_content)
+            .height(Length::Fixed(max_body_h))
+            .style(slim_scrollable(p)),
         row![
             button(text(t.check_updates_cmd).size(11))
-                .padding([6, 12])
+                .padding([6, 11])
                 .style(ghost_button(p, 8.0))
                 .on_press(Message::CheckForUpdates(true)),
             button(text(t.clear_recent_btn).size(11))
-                .padding([6, 12])
+                .padding([6, 11])
                 .style(ghost_button(p, 8.0))
                 .on_press(Message::ClearRecentArchives),
+            button(text(t.about_btn).size(11))
+                .padding([6, 11])
+                .style(ghost_button(p, 8.0))
+                .on_press(Message::OpenAboutModal),
             space::horizontal(),
             button(text(t.close_btn).size(12))
                 .padding([7, 16])
@@ -1000,7 +1086,7 @@ fn view_settings_modal<'a>(app: &'a MinPackApp) -> Element<'a, Message> {
     .spacing(10);
 
     container(body)
-        .width(Length::Fixed(580.0))
+        .width(Length::Fixed(590.0))
         .padding(18)
         .style(modal_card_style(p))
         .into()
@@ -1024,6 +1110,11 @@ fn view_unlock_modal<'a>(app: &'a MinPackApp) -> Element<'a, Message> {
                     ..Font::DEFAULT
                 })
                 .color(p.text_primary),
+            space::horizontal(),
+            button(text("✕").size(12))
+                .padding([4, 9])
+                .style(ghost_button(p, 7.0))
+                .on_press(Message::CloseModal),
         ]
         .spacing(8)
         .align_y(Alignment::Center),
@@ -1054,8 +1145,18 @@ fn view_unlock_modal<'a>(app: &'a MinPackApp) -> Element<'a, Message> {
             .size(11)
             .font(Font::MONOSPACE)
             .color(p.warning),
+            if app.unlock_keyfile.is_some() {
+                Element::from(
+                    button(text("×").size(11))
+                        .padding([2, 6])
+                        .style(ghost_button(p, 6.0))
+                        .on_press(Message::UnlockClearKeyfile),
+                )
+            } else {
+                Element::from(space::horizontal().width(0))
+            },
         ]
-        .spacing(10)
+        .spacing(8)
         .align_y(Alignment::Center),
     ]
     .spacing(11);
@@ -1519,6 +1620,577 @@ fn view_update_modal<'a>(app: &'a MinPackApp) -> Element<'a, Message> {
     container(body)
         .width(Length::Fixed(610.0))
         .padding(18)
+        .style(modal_card_style(p))
+        .into()
+}
+
+fn view_confirm_delete_modal<'a>(
+    app: &'a MinPackApp,
+    archive_name: &'a str,
+    paths: &'a [String],
+) -> Element<'a, Message> {
+    let p = app.palette();
+    let t = tr(app.lang);
+
+    let mut list_col = column![].spacing(3);
+    for path in paths.iter().take(25) {
+        list_col = list_col.push(
+            text(format!("• {path}"))
+                .size(11.0)
+                .font(Font::MONOSPACE)
+                .color(p.text_secondary),
+        );
+    }
+    if paths.len() > 25 {
+        list_col = list_col.push(
+            text(format!("… +{}", paths.len() - 25))
+                .size(10.5)
+                .font(Font::MONOSPACE)
+                .color(p.text_muted),
+        );
+    }
+
+    let body = column![
+        row![
+            icons::trash_icon(18.0, p.danger),
+            text(format!("{} ({})", t.confirm_delete_title, paths.len()))
+                .size(14.5)
+                .font(Font {
+                    weight: iced::font::Weight::Bold,
+                    ..Font::DEFAULT
+                })
+                .color(p.text_primary),
+            space::horizontal(),
+            button(text("✕").size(12))
+                .padding([4, 9])
+                .style(ghost_button(p, 7.0))
+                .on_press(Message::CloseModal),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
+        text(archive_name)
+            .size(11.5)
+            .font(Font::MONOSPACE)
+            .color(p.accent),
+        text(t.confirm_delete_body)
+            .size(11.5)
+            .color(p.text_secondary),
+        container(
+            scrollable(list_col)
+                .height(Length::Fixed(150.0))
+                .style(slim_scrollable(p)),
+        )
+        .padding(10)
+        .width(Length::Fill)
+        .style(surface_style(p.input_bg, with_alpha(p.danger, 0.35), 9.0)),
+        row![
+            space::horizontal(),
+            button(text(t.cancel_btn).size(12))
+                .padding([8, 16])
+                .style(ghost_button(p, 9.0))
+                .on_press(Message::CloseModal),
+            button(text(t.confirm_delete_btn).size(12).font(Font {
+                weight: iced::font::Weight::Bold,
+                ..Font::DEFAULT
+            }))
+            .padding([8, 18])
+            .style(danger_button(p, 9.0))
+            .on_press(Message::ConfirmDeleteSubmit),
+        ]
+        .spacing(10),
+    ]
+    .spacing(11);
+
+    container(body)
+        .width(Length::Fixed(500.0))
+        .padding(18)
+        .style(modal_card_style(p))
+        .into()
+}
+
+fn view_about_modal<'a>(app: &'a MinPackApp) -> Element<'a, Message> {
+    let p = app.palette();
+    let t = tr(app.lang);
+    let is_vi = app.lang == Language::Vi;
+
+    let info_row = |k: &'static str, v: &'static str, col: Color| {
+        row![
+            text(k).size(11.5).color(p.text_muted),
+            space::horizontal(),
+            text(v).size(11.0).font(Font::MONOSPACE).color(col),
+        ]
+        .align_y(Alignment::Center)
+    };
+
+    let body = column![
+        row![
+            icons::logo_icon(26.0, p.accent),
+            column![
+                text(format!("MinPack v{}", env!("CARGO_PKG_VERSION")))
+                    .size(16.0)
+                    .font(Font {
+                        weight: iced::font::Weight::Bold,
+                        ..Font::DEFAULT
+                    })
+                    .color(p.text_primary),
+                text(if is_vi {
+                    "Trạm Nén Đa nhân 100% Rust Native DirectX 12 • Zero WebView2"
+                } else {
+                    "100% Pure Rust Multi-Core DirectX 12 Archiver • Zero WebView2"
+                })
+                .size(11.2)
+                .color(p.text_secondary),
+            ]
+            .spacing(2),
+            space::horizontal(),
+            button(text("✕").size(12))
+                .padding([4, 9])
+                .style(ghost_button(p, 7.0))
+                .on_press(Message::CloseModal),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center),
+        container(
+            column![
+                info_row("Engine", "Rust + Iced 0.14 (DX12 / wgpu)", p.accent),
+                info_row(
+                    "Vault",
+                    ".mpk v2 (Argon2id + AES-256-GCM 1 MiB AEAD)",
+                    p.warning
+                ),
+                info_row(
+                    "Formats",
+                    "ZIP/Zstd, 7z, RAR4/5, TAR.*, GZ/ZST/XZ/BZ2, ISO",
+                    p.text_primary
+                ),
+                info_row(
+                    "Encoding",
+                    "Auto Mojibake Repair (CP1258/SJIS/GB18030/EUC-KR/TCVN3)",
+                    p.success
+                ),
+                info_row("Updates", "Ed25519 v2 Signed + SHA-256 & BLAKE3", p.success),
+                info_row(
+                    "Security",
+                    "Zero-Disk RAM Preview • Zip-Slip & Zip-Bomb Guard",
+                    p.success
+                ),
+            ]
+            .spacing(7),
+        )
+        .padding(12)
+        .width(Length::Fill)
+        .style(surface_style(p.input_bg, p.border_subtle, 10.0)),
+        row![
+            button(text(t.check_updates_cmd).size(11.5))
+                .padding([7, 12])
+                .style(ghost_button(p, 8.0))
+                .on_press(Message::CheckForUpdates(true)),
+            button(text(t.update_open_github).size(11.5))
+                .padding([7, 12])
+                .style(ghost_button(p, 8.0))
+                .on_press(Message::OpenReleasePage(
+                    "https://github.com/pqminh-4/MinPack/releases".to_string()
+                )),
+            space::horizontal(),
+            button(text(t.close_btn).size(12))
+                .padding([7, 16])
+                .style(primary_button(p, 8.0))
+                .on_press(Message::CloseModal),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
+    ]
+    .spacing(12);
+
+    container(body)
+        .width(Length::Fixed(540.0))
+        .padding(18)
+        .style(modal_card_style(p))
+        .into()
+}
+
+fn view_properties_modal<'a>(app: &'a MinPackApp, st: &'a PropertiesState) -> Element<'a, Message> {
+    let p = app.palette();
+    let t = tr(app.lang);
+    let is_vi = app.lang == Language::Vi;
+
+    let prop_row = |label: &'static str, value: String, col: Color| {
+        row![
+            text(label).size(11.2).color(p.text_muted),
+            space::horizontal(),
+            text(value).size(10.8).font(Font::MONOSPACE).color(col),
+        ]
+        .align_y(Alignment::Center)
+    };
+
+    let (title_text, copy_path_val, can_hash, mut meta_col) = match &st.target {
+        PropertiesTarget::Archive {
+            path,
+            title,
+            format,
+            total_files,
+            total_dirs,
+            uncompressed,
+            compressed,
+            ratio,
+            encryption,
+            encoding,
+            is_solid,
+            aead_chunks,
+            is_in_memory,
+        } => {
+            let mut col = column![
+                prop_row(
+                    if is_vi { "Định dạng" } else { "Format" },
+                    format.clone(),
+                    p.accent
+                ),
+                prop_row(
+                    if is_vi { "Đường dẫn" } else { "Path" },
+                    path.display().to_string(),
+                    p.text_secondary
+                ),
+                prop_row(
+                    if is_vi { "Số mục" } else { "Contents" },
+                    format!("{total_files} {} • {total_dirs} dirs", t.files_unit),
+                    p.text_primary
+                ),
+                prop_row(t.original_size, format_bytes(*uncompressed), p.text_primary),
+                prop_row(
+                    t.compressed_size,
+                    format!("{} (−{ratio:.1}%)", format_bytes(*compressed)),
+                    p.success
+                ),
+                prop_row(
+                    if is_vi { "Bảng mã" } else { "Encoding" },
+                    encoding.clone(),
+                    p.success
+                ),
+                prop_row(
+                    if is_vi { "Mã hóa" } else { "Encryption" },
+                    encryption.clone().unwrap_or_else(|| if is_vi {
+                        "Không".into()
+                    } else {
+                        "None".into()
+                    }),
+                    if encryption.is_some() {
+                        p.warning
+                    } else {
+                        p.text_muted
+                    }
+                ),
+            ]
+            .spacing(6);
+            if *is_solid {
+                col = col.push(prop_row("Solid", "Yes".to_string(), p.warning));
+            }
+            if *aead_chunks > 0 {
+                col = col.push(prop_row(
+                    "AEAD 1 MiB",
+                    format!("{aead_chunks} chunks"),
+                    p.warning,
+                ));
+            }
+            (
+                title.clone(),
+                path.display().to_string(),
+                !*is_in_memory,
+                col,
+            )
+        }
+        PropertiesTarget::Entry {
+            name,
+            path,
+            is_dir,
+            size,
+            compressed_size,
+            modified_ts,
+            crc32,
+            method,
+            encrypted,
+            child_count,
+            ..
+        } => {
+            let mut col = column![
+                prop_row(
+                    if is_vi { "Đường dẫn" } else { "Path" },
+                    path.clone(),
+                    p.text_secondary
+                ),
+                prop_row(
+                    t.col_raw_size,
+                    if *is_dir {
+                        format!("{child_count} {}", t.files_unit)
+                    } else {
+                        format_bytes(*size)
+                    },
+                    p.text_primary
+                ),
+                prop_row(
+                    t.col_packed_size,
+                    if *is_dir {
+                        "—".to_string()
+                    } else {
+                        format!(
+                            "{} ({})",
+                            format_bytes(*compressed_size),
+                            format_ratio(*size, *compressed_size)
+                        )
+                    },
+                    p.success
+                ),
+                prop_row(
+                    t.col_modified,
+                    format_short_time(*modified_ts),
+                    p.text_secondary
+                ),
+                prop_row(
+                    t.col_status,
+                    if *encrypted {
+                        format!("🔒 {method}")
+                    } else if method.is_empty() {
+                        "—".to_string()
+                    } else {
+                        method.clone()
+                    },
+                    if *encrypted { p.warning } else { p.accent }
+                ),
+            ]
+            .spacing(6);
+            if let Some(crc) = crc32 {
+                col = col.push(prop_row("CRC32", format!("{crc:08X}"), p.success));
+            }
+            (name.clone(), path.clone(), !*is_dir, col)
+        }
+    };
+
+    // Cryptographic Hash Section (on-demand BLAKE3 + SHA-256)
+    if let Some(ref b3) = st.blake3 {
+        meta_col = meta_col.push(
+            row![
+                text("BLAKE3")
+                    .size(10.5)
+                    .font(Font::MONOSPACE)
+                    .color(p.text_muted),
+                space::horizontal(),
+                button(text(t.ws_copy_hash).size(9.8))
+                    .padding([2, 7])
+                    .style(ghost_button(p, 6.0))
+                    .on_press(Message::CopyHashToClipboard(b3.clone())),
+            ]
+            .align_y(Alignment::Center),
+        );
+        meta_col = meta_col.push(text(b3).size(10.0).font(Font::MONOSPACE).color(p.success));
+    }
+    if let Some(ref sha) = st.sha256 {
+        meta_col = meta_col.push(
+            row![
+                text("SHA-256")
+                    .size(10.5)
+                    .font(Font::MONOSPACE)
+                    .color(p.text_muted),
+                space::horizontal(),
+                button(text(t.ws_copy_hash).size(9.8))
+                    .padding([2, 7])
+                    .style(ghost_button(p, 6.0))
+                    .on_press(Message::CopyHashToClipboard(sha.clone())),
+            ]
+            .align_y(Alignment::Center),
+        );
+        meta_col = meta_col.push(text(sha).size(10.0).font(Font::MONOSPACE).color(p.accent));
+    }
+    if let Some(ref err) = st.hash_error {
+        meta_col = meta_col.push(text(err).size(11.0).color(p.danger));
+    }
+
+    let hash_btn: Element<'a, Message> = if can_hash {
+        button(
+            text(if st.computing_hashes {
+                t.computing_hashes_label
+            } else {
+                t.compute_hashes_btn
+            })
+            .size(11.2),
+        )
+        .padding([7, 12])
+        .style(ghost_button(p, 8.0))
+        .on_press_maybe((!st.computing_hashes).then_some(Message::ComputePropertiesHashes))
+        .into()
+    } else {
+        space::horizontal().width(0).into()
+    };
+
+    let body = column![
+        row![
+            icons::shield_icon(18.0, p.accent),
+            column![
+                text(t.properties_title)
+                    .size(14.5)
+                    .font(Font {
+                        weight: iced::font::Weight::Bold,
+                        ..Font::DEFAULT
+                    })
+                    .color(p.text_primary),
+                text(title_text)
+                    .size(11.5)
+                    .font(Font::MONOSPACE)
+                    .color(p.accent),
+            ]
+            .spacing(2),
+            space::horizontal(),
+            button(text("✕").size(12))
+                .padding([4, 9])
+                .style(ghost_button(p, 7.0))
+                .on_press(Message::CloseModal),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
+        container(
+            scrollable(meta_col)
+                .height(Length::Fixed(270.0))
+                .style(slim_scrollable(p)),
+        )
+        .padding(12)
+        .width(Length::Fill)
+        .style(surface_style(p.input_bg, p.border_subtle, 10.0)),
+        row![
+            hash_btn,
+            button(text(t.copy_path_btn).size(11.2))
+                .padding([7, 12])
+                .style(ghost_button(p, 8.0))
+                .on_press(Message::CopyTextToClipboard(copy_path_val)),
+            space::horizontal(),
+            button(text(t.close_btn).size(12))
+                .padding([7, 16])
+                .style(primary_button(p, 8.0))
+                .on_press(Message::CloseModal),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
+    ]
+    .spacing(11);
+
+    container(body)
+        .width(Length::Fixed(580.0))
+        .padding(18)
+        .style(modal_card_style(p))
+        .into()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn view_image_lightbox_modal<'a>(
+    app: &'a MinPackApp,
+    entry_name: &'a str,
+    handle: &'a image::Handle,
+    original_width: u32,
+    original_height: u32,
+    mime: &'a str,
+    raw_size: u64,
+    zoom: f32,
+) -> Element<'a, Message> {
+    let p = app.palette();
+    let t = tr(app.lang);
+
+    let modal_w = ((app.window_size.0 as f32) * 0.84).clamp(620.0, 1240.0);
+    let modal_h = ((app.window_size.1 as f32) * 0.82).clamp(440.0, 860.0);
+    let stage_w = (modal_w - 44.0).max(400.0);
+    let stage_h = (modal_h - 110.0).max(280.0);
+
+    let img_widget: Element<'a, Message> = if (zoom - 1.0).abs() < 0.01 {
+        container(
+            image(handle.clone())
+                .width(Length::Fill)
+                .height(Length::Fixed(stage_h - 16.0))
+                .content_fit(ContentFit::Contain),
+        )
+        .width(Length::Fill)
+        .height(Length::Fixed(stage_h))
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center)
+        .into()
+    } else {
+        let render_w = (stage_w * zoom).clamp(180.0, 4096.0);
+        scrollable(
+            container(
+                image(handle.clone())
+                    .width(Length::Fixed(render_w))
+                    .content_fit(ContentFit::Contain),
+            )
+            .padding(10)
+            .align_x(Alignment::Center),
+        )
+        .direction(scrollable::Direction::Both {
+            vertical: scrollable::Scrollbar::new().width(5).scroller_width(5),
+            horizontal: scrollable::Scrollbar::new().width(5).scroller_width(5),
+        })
+        .width(Length::Fill)
+        .height(Length::Fixed(stage_h))
+        .style(slim_scrollable(p))
+        .into()
+    };
+
+    let body = column![
+        row![
+            icons::eye_icon(17.0, p.accent),
+            text(entry_name)
+                .size(14.0)
+                .font(Font {
+                    weight: iced::font::Weight::Bold,
+                    ..Font::DEFAULT
+                })
+                .color(p.text_primary),
+            space::horizontal(),
+            button(text("−").size(12))
+                .padding([4, 9])
+                .style(ghost_button(p, 7.0))
+                .on_press(Message::LightboxZoom(zoom - 0.25)),
+            text(format!("{:.0}%", zoom * 100.0))
+                .size(11.0)
+                .font(Font::MONOSPACE)
+                .color(p.accent),
+            button(text("+").size(12))
+                .padding([4, 9])
+                .style(ghost_button(p, 7.0))
+                .on_press(Message::LightboxZoom(zoom + 0.25)),
+            button(text(t.lightbox_fit).size(11.0))
+                .padding([4, 9])
+                .style(seg_button(p, (zoom - 1.0).abs() < 0.01, 7.0))
+                .on_press(Message::LightboxFit),
+            button(text("200%").size(10.5))
+                .padding([4, 8])
+                .style(seg_button(p, (zoom - 2.0).abs() < 0.01, 7.0))
+                .on_press(Message::LightboxZoom(2.0)),
+            button(text("✕").size(12))
+                .padding([4, 9])
+                .style(ghost_button(p, 7.0))
+                .on_press(Message::CloseModal),
+        ]
+        .spacing(7)
+        .align_y(Alignment::Center),
+        container(img_widget)
+            .width(Length::Fill)
+            .style(surface_style(p.input_bg, p.border, 10.0)),
+        row![
+            text(format!(
+                "{original_width} × {original_height} px • {mime} • {}",
+                format_bytes(raw_size)
+            ))
+            .size(11.0)
+            .font(Font::MONOSPACE)
+            .color(p.text_secondary),
+            space::horizontal(),
+            text("ZERO-DISK RAM GPU TEXTURE")
+                .size(10.0)
+                .font(Font::MONOSPACE)
+                .color(p.success),
+        ]
+        .align_y(Alignment::Center),
+    ]
+    .spacing(10);
+
+    container(body)
+        .width(Length::Fixed(modal_w))
+        .padding(16)
         .style(modal_card_style(p))
         .into()
 }

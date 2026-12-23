@@ -3,9 +3,10 @@
 //! Full Syntect Language Mapping, and Swiss Porcelain RAM Thumbnail Cache.
 
 use crate::handlers::archive::{classify_core_err, is_auth_failure, open_unlock_modal};
-use crate::message::{LoadedPreviewPayload, Message, OpenFailureKind};
+use crate::i18n::{Language, tr};
+use crate::message::{LoadedPreviewPayload, Message, OpenFailureKind, PaneSlot};
 use crate::platform::win_shell;
-use crate::state::{MinPackApp, PendingProtectedAction, PreviewState};
+use crate::state::{MinPackApp, PendingProtectedAction, PreviewState, ThumbEntry};
 use crate::theme::LayoutMode;
 use iced::Task;
 use iced::widget::{image, markdown, text_editor};
@@ -21,8 +22,20 @@ const MAX_PREVIEW_BYTES: usize = 20 * 1024 * 1024;
 const MAX_TEXT_PREVIEW_CHARS: usize = 65_536;
 
 pub fn reload_selected_preview(app: &mut MinPackApp) -> Task<Message> {
+    let page = app.preview_pdf_page;
+    match app.preview_source {
+        PaneSlot::Secondary => {
+            if let Some(sel) = app
+                .secondary
+                .as_archive()
+                .and_then(|tb| tb.selection.primary.clone())
+            {
+                return spawn_preview_for_secondary(app, &sel, page);
+            }
+        }
+        PaneSlot::Primary => {}
+    }
     if let Some(sel) = app.active_tab().and_then(|tb| tb.selection.primary.clone()) {
-        let page = app.preview_pdf_page;
         spawn_preview_for_path(app, &sel, page)
     } else {
         app.preview = PreviewState::Empty;
@@ -41,7 +54,16 @@ pub fn spawn_preview_for_path(
     let archive = tab.archive.clone();
     let password = tab.password.clone();
     let zoom = app.preview_pdf_zoom;
-    spawn_preview_from_archive(app, archive, password, entry_path, pdf_page, zoom)
+    app.preview_source = PaneSlot::Primary;
+    spawn_preview_from_archive(
+        app,
+        PaneSlot::Primary,
+        archive,
+        password,
+        entry_path,
+        pdf_page,
+        zoom,
+    )
 }
 
 pub fn spawn_preview_for_secondary(
@@ -55,24 +77,28 @@ pub fn spawn_preview_for_secondary(
     let archive = sec.archive.clone();
     let password = sec.password.clone();
     let zoom = app.preview_pdf_zoom;
-    spawn_preview_from_archive(app, archive, password, entry_path, pdf_page, zoom)
+    app.preview_source = PaneSlot::Secondary;
+    spawn_preview_from_archive(
+        app,
+        PaneSlot::Secondary,
+        archive,
+        password,
+        entry_path,
+        pdf_page,
+        zoom,
+    )
 }
 
 fn spawn_preview_from_archive(
     app: &mut MinPackApp,
+    source: PaneSlot,
     archive: Arc<OpenedArchive>,
     password: Option<Zeroizing<String>>,
     entry_path: &str,
     pdf_page: usize,
     pdf_zoom: f32,
 ) -> Task<Message> {
-    let Some(item) = archive
-        .vfs
-        .nodes
-        .iter()
-        .find(|n| n.path == entry_path)
-        .cloned()
-    else {
+    let Some(item) = archive.vfs.get_by_path(entry_path).cloned() else {
         return Task::none();
     };
 
@@ -81,10 +107,15 @@ fn spawn_preview_from_archive(
 
     if item.is_dir {
         let child_count = archive.vfs.list_dir(&item.path, app.hide_junk).len();
+        let t = tr(app.lang);
+        let detail = match app.lang {
+            Language::Vi => format!("{child_count} mục bên trong '{}'", item.path),
+            Language::En => format!("{child_count} items inside '{}'", item.path),
+        };
         app.preview = PreviewState::Info {
             entry_name: item.name,
-            title: "Folder".to_string(),
-            detail: format!("{child_count} items inside '{}'", item.path),
+            title: t.folder_label.to_string(),
+            detail,
         };
         return Task::none();
     }
@@ -208,17 +239,18 @@ fn spawn_preview_from_archive(
             })
             .await
             .unwrap_or_else(|e| Err((e.to_string(), OpenFailureKind::Other)));
-            (req_id, ep_clone, res)
+            (req_id, source, ep_clone, res)
         },
-        |(request_id, entry_path, result)| Message::PreviewLoaded {
+        |(request_id, source, entry_path, result)| Message::PreviewLoaded {
             request_id,
+            source,
             entry_path,
             result,
         },
     )
 }
 
-/// Spawns async RAM thumbnail decoding for up to 8 image/SVG files in the current folder
+/// Spawns async RAM thumbnail decoding for up to 10 image/SVG/PDF files in the current folder
 /// when Swiss Porcelain Editorial layout is active (0 temp files on disk!).
 pub fn maybe_spawn_filmstrip_thumbnails(app: &mut MinPackApp) -> Task<Message> {
     if app.layout != LayoutMode::SwissEditorial {
@@ -243,7 +275,7 @@ pub fn maybe_spawn_filmstrip_thumbnails(app: &mut MinPackApp) -> Task<Message> {
                     PreviewKind::Image | PreviewKind::Pdf
                 )
         })
-        .take(8)
+        .take(10)
         .filter_map(|n| Some((n.path.clone(), n.name.clone(), n.entry_id?)))
         .collect();
 
@@ -307,6 +339,7 @@ pub fn handle_preview_message(app: &mut MinPackApp, msg: Message) -> Task<Messag
     match msg {
         Message::PreviewLoaded {
             request_id,
+            source,
             entry_path,
             result,
         } => {
@@ -428,6 +461,7 @@ pub fn handle_preview_message(app: &mut MinPackApp, msg: Message) -> Task<Messag
                             app,
                             entry_name,
                             PendingProtectedAction::PreviewEntry {
+                                source,
                                 entry_path,
                                 pdf_page: app.preview_pdf_page,
                             },
@@ -454,18 +488,13 @@ pub fn handle_preview_message(app: &mut MinPackApp, msg: Message) -> Task<Messag
         } => {
             let key = (tab_path, entry_path);
             app.thumb_inflight.remove(&key);
-            if let Some(img) = rgba {
-                // Keep thumbnail cache bounded to 48 entries in RAM
-                if app.thumbnails.len() >= 48
-                    && let Some(oldest) = app.thumbnails.keys().next().cloned()
-                {
-                    app.thumbnails.remove(&oldest);
+            let entry = match rgba {
+                Some(img) => {
+                    ThumbEntry::Ready(image::Handle::from_rgba(img.width, img.height, img.rgba))
                 }
-                app.thumbnails.insert(
-                    key,
-                    image::Handle::from_rgba(img.width, img.height, img.rgba),
-                );
-            }
+                None => ThumbEntry::Failed,
+            };
+            app.insert_thumbnail_lru(key, entry);
             Task::none()
         }
 

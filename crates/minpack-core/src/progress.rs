@@ -23,10 +23,6 @@ impl CancelToken {
     pub fn is_cancelled(&self) -> bool {
         self.inner.load(Ordering::Relaxed)
     }
-
-    pub fn raw(&self) -> &AtomicBool {
-        &self.inner
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -113,9 +109,11 @@ pub enum CreateFormat {
     Zip,
     ZipZstd,
     SevenZ,
+    Tar,
     TarZst,
     TarGz,
     TarXz,
+    TarBz2,
     MpkVault,
 }
 

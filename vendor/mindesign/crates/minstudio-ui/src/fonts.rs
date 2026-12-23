@@ -37,6 +37,19 @@ pub const ALL_FONT_BYTES: &[&[u8]] = &[
     JETBRAINS_MONO_BOLD,
 ];
 
+/// Trimmed workstation font set omitting 3 unused weights (`BeVietnamPro-Regular`,
+/// `BeVietnamPro-Medium`, `JetBrainsMono-Regular`, ~540 KiB saved from final binary).
+pub const WORKSTATION_FONT_BYTES: &[&[u8]] = &[
+    BE_VIETNAM_PRO_SEMIBOLD,
+    BE_VIETNAM_PRO_BOLD,
+    INTER_REGULAR,
+    INTER_MEDIUM,
+    INTER_SEMIBOLD,
+    INTER_BOLD,
+    JETBRAINS_MONO_MEDIUM,
+    JETBRAINS_MONO_BOLD,
+];
+
 pub const DISPLAY_SEMIBOLD: Font = Font {
     family: Family::Name("Be Vietnam Pro"),
     weight: Weight::Semibold,

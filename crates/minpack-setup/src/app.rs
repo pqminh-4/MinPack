@@ -60,6 +60,7 @@ enum Screen {
         created_desktop: bool,
         added_to_path: bool,
         registered_context_menu: bool,
+        registered_file_associations: bool,
         needs_self_cleanup_worker: bool,
     },
     Error {
@@ -70,7 +71,7 @@ enum Screen {
 
 #[derive(Debug, Clone)]
 pub enum Message {
-    ChromeReady(bool),
+    ChromeReady,
     DragWindow,
     MinimizeWindow,
     CloseWindow,
@@ -109,7 +110,7 @@ pub struct SetupApp {
     screen: Screen,
     lang: Lang,
     theme: SetupTheme,
-    translucent: bool,
+    backdrop_cache: canvas::Cache,
     hero_handle: image::Handle,
 
     existing: Option<ExistingInstall>,
@@ -128,6 +129,7 @@ pub struct SetupApp {
     // Uninstall & Completion options
     remove_user_data: bool,
     launch_after_finish: bool,
+    return_to_uninstall_on_error: bool,
 
     // Running state
     progress: f32,
@@ -168,16 +170,26 @@ impl SetupApp {
 
         let saved_manifest = load_install_manifest(&initial_target);
         let free_space_bytes = available_disk_space(&initial_target);
-        let mut lang = saved_manifest
-            .as_ref()
-            .map(|m| {
-                if m.language.eq_ignore_ascii_case("en") {
-                    Lang::En
-                } else {
-                    Lang::Vi
-                }
-            })
-            .unwrap_or_else(Lang::detect);
+        let mut lang = if let Some(ref ov) = args.lang_override {
+            if ov.eq_ignore_ascii_case("en") {
+                Lang::En
+            } else {
+                Lang::Vi
+            }
+        } else {
+            saved_manifest
+                .as_ref()
+                .and_then(|m| {
+                    if m.language.eq_ignore_ascii_case("en") {
+                        Some(Lang::En)
+                    } else if m.language.eq_ignore_ascii_case("vi") {
+                        Some(Lang::Vi)
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or_else(Lang::detect)
+        };
         let mut theme = if detect_system_prefers_light_theme() {
             SetupTheme::SwissPorcelain
         } else {
@@ -191,7 +203,12 @@ impl SetupApp {
         let mut speed_bps = 0.0f64;
         let mut steps = Vec::new();
 
-        let screen = if let Some(ref p) = args.preview {
+        #[cfg(debug_assertions)]
+        let preview_arg = args.preview.clone();
+        #[cfg(not(debug_assertions))]
+        let preview_arg: Option<String> = None;
+
+        let screen = if let Some(ref p) = preview_arg {
             preview_mode = true;
             lang = Lang::Vi;
             match p.as_str() {
@@ -233,6 +250,7 @@ impl SetupApp {
                     created_desktop: true,
                     added_to_path: true,
                     registered_context_menu: true,
+                    registered_file_associations: true,
                     needs_self_cleanup_worker: false,
                 },
                 "uninstall" => {
@@ -264,12 +282,13 @@ impl SetupApp {
             ),
         };
 
+        let remove_user_data = args.remove_data;
         let app = Self {
             args,
             screen,
             lang,
             theme,
-            translucent: false,
+            backdrop_cache: canvas::Cache::default(),
             hero_handle: decode_hero_icon(),
             existing,
             action,
@@ -281,8 +300,9 @@ impl SetupApp {
             add_to_path: c_path,
             register_context_menu: c_ctx,
             register_file_associations: c_assoc,
-            remove_user_data: false,
+            remove_user_data,
             launch_after_finish: true,
+            return_to_uninstall_on_error: false,
             progress,
             current_file,
             current_file_size,
@@ -296,7 +316,7 @@ impl SetupApp {
         let is_dark = app.theme.is_dark();
         let target_h = app.desired_height();
         let boot_task = Task::batch([
-            win_chrome::apply_frameless_chrome(is_dark, Message::ChromeReady),
+            win_chrome::apply_frameless_chrome(is_dark, || Message::ChromeReady),
             resize_window(target_h),
         ]);
         (app, boot_task)
@@ -352,10 +372,7 @@ impl SetupApp {
 
     pub fn update(&mut self, msg: Message) -> Task<Message> {
         match msg {
-            Message::ChromeReady(translucent) => {
-                self.translucent = translucent;
-                Task::none()
-            }
+            Message::ChromeReady => Task::none(),
             Message::DragWindow => window::oldest().then(|id| match id {
                 Some(id) => window::drag(id),
                 None => Task::none(),
@@ -404,7 +421,8 @@ impl SetupApp {
             }
             Message::ToggleTheme => {
                 self.theme = self.theme.toggle();
-                win_chrome::apply_frameless_chrome(self.theme.is_dark(), Message::ChromeReady)
+                self.backdrop_cache.clear();
+                win_chrome::apply_frameless_chrome(self.theme.is_dark(), || Message::ChromeReady)
             }
             Message::ToggleCustomize => {
                 self.customize_expanded = !self.customize_expanded;
@@ -480,7 +498,15 @@ impl SetupApp {
                 if self.preview_mode {
                     return Task::none();
                 }
-                let target = PathBuf::from(self.target_dir_input.trim());
+                let from_uninstall_screen = matches!(self.screen, Screen::UninstallConfirm);
+                let target = if from_uninstall_screen {
+                    self.existing
+                        .as_ref()
+                        .map(|e| e.install_dir.clone())
+                        .unwrap_or_else(|| PathBuf::from(self.target_dir_input.trim()))
+                } else {
+                    PathBuf::from(self.target_dir_input.trim())
+                };
                 let resolved_target = if target.as_os_str().is_empty() {
                     crate::engine::default_install_dir()
                 } else {
@@ -495,7 +521,7 @@ impl SetupApp {
                         message: self
                             .lang
                             .insufficient_space_err(&format_bytes(req), &format_bytes(free)),
-                        was_uninstall: false,
+                        was_uninstall: from_uninstall_screen,
                     };
                     return resize_window(self.desired_height());
                 }
@@ -506,18 +532,23 @@ impl SetupApp {
                     add_to_path: self.add_to_path,
                     register_context_menu: self.register_context_menu,
                     register_file_associations: self.register_file_associations,
+                    skip_os_integration: self.args.no_system_integration,
                     language: match self.lang {
                         Lang::Vi => "vi".to_string(),
                         Lang::En => "en".to_string(),
                     },
                 };
-                self.begin_worker(false, Some(opts), None)
+                self.begin_worker(false, from_uninstall_screen, Some(opts), None)
             }
             Message::StartUninstall => {
                 if self.preview_mode {
                     return Task::none();
                 }
-                let target = PathBuf::from(self.target_dir_input.trim());
+                let target = self
+                    .existing
+                    .as_ref()
+                    .map(|e| e.install_dir.clone())
+                    .unwrap_or_else(|| PathBuf::from(self.target_dir_input.trim()));
                 let opts = UninstallOptions {
                     target_dir: if target.as_os_str().is_empty() {
                         crate::engine::default_install_dir()
@@ -525,26 +556,37 @@ impl SetupApp {
                         target
                     },
                     remove_user_data: self.remove_user_data,
+                    skip_os_integration: self.args.no_system_integration,
                 };
-                self.begin_worker(true, None, Some(opts))
+                self.begin_worker(true, true, None, Some(opts))
             }
             Message::Tick => {
-                self.anim_phase += 0.033;
+                self.anim_phase += 0.05;
                 let mut resize_needed = false;
+                let mut worker_disconnected = false;
                 let drained: Vec<ProgressEvent> = if let Some(ref rx_arc) = self.rx {
                     if let Ok(rx) = rx_arc.lock() {
                         let mut out = Vec::new();
-                        while let Ok(ev) = rx.try_recv() {
-                            out.push(ev);
+                        loop {
+                            match rx.try_recv() {
+                                Ok(ev) => out.push(ev),
+                                Err(mpsc::TryRecvError::Empty) => break,
+                                Err(mpsc::TryRecvError::Disconnected) => {
+                                    worker_disconnected = true;
+                                    break;
+                                }
+                            }
                         }
                         out
                     } else {
+                        worker_disconnected = true;
                         Vec::new()
                     }
                 } else {
                     Vec::new()
                 };
 
+                let mut terminal_reached = false;
                 for ev in drained {
                     match ev {
                         ProgressEvent::StepStarted { step, detail } => {
@@ -583,6 +625,7 @@ impl SetupApp {
                             created_desktop,
                             added_to_path,
                             registered_context_menu,
+                            registered_file_associations,
                             needs_self_cleanup_worker,
                         } => {
                             self.progress = 1.0;
@@ -594,21 +637,50 @@ impl SetupApp {
                                 created_desktop,
                                 added_to_path,
                                 registered_context_menu,
+                                registered_file_associations,
                                 needs_self_cleanup_worker,
                             };
+                            terminal_reached = true;
                             resize_needed = true;
                         }
                         ProgressEvent::Failed(err) => {
                             let was_uninstall =
-                                matches!(self.screen, Screen::Running { is_uninstall: true });
+                                matches!(self.screen, Screen::Running { is_uninstall: true })
+                                    || self.return_to_uninstall_on_error;
                             self.rx = None;
                             self.screen = Screen::Error {
                                 message: err,
                                 was_uninstall,
                             };
+                            terminal_reached = true;
                             resize_needed = true;
                         }
                     }
+                }
+
+                // Prevent permanent UI deadlock if worker thread panics unexpectedly
+                if worker_disconnected
+                    && !terminal_reached
+                    && matches!(self.screen, Screen::Running { .. })
+                {
+                    let was_uninstall =
+                        matches!(self.screen, Screen::Running { is_uninstall: true })
+                            || self.return_to_uninstall_on_error;
+                    self.rx = None;
+                    self.screen = Screen::Error {
+                        message: match self.lang {
+                            Lang::Vi => {
+                                "Tiến trình cài đặt dừng đột ngột (worker panic). Vui lòng thử lại."
+                                    .to_string()
+                            }
+                            Lang::En => {
+                                "Installer worker terminated unexpectedly. Please try again."
+                                    .to_string()
+                            }
+                        },
+                        was_uninstall,
+                    };
+                    resize_needed = true;
                 }
 
                 if resize_needed {
@@ -645,9 +717,11 @@ impl SetupApp {
     fn begin_worker(
         &mut self,
         is_uninstall: bool,
+        return_to_uninstall_on_error: bool,
         install_opts: Option<InstallOptions>,
         uninstall_opts: Option<UninstallOptions>,
     ) -> Task<Message> {
+        self.return_to_uninstall_on_error = return_to_uninstall_on_error;
         let step_count = if is_uninstall { 3 } else { 4 };
         self.steps = (0..step_count)
             .map(|_| StepItem {
@@ -706,11 +780,11 @@ impl SetupApp {
     }
 
     pub fn view(&self) -> Element<'_, Message> {
-        let p = self.theme.palette(self.translucent);
+        let p = self.theme.palette();
 
         let bg = canvas(AuroraBackdrop {
             palette: p,
-            accent_phase: self.anim_phase,
+            cache: &self.backdrop_cache,
         })
         .width(Length::Fill)
         .height(Length::Fill);
@@ -726,6 +800,7 @@ impl SetupApp {
                 created_desktop,
                 added_to_path,
                 registered_context_menu,
+                registered_file_associations,
                 ..
             } => self.view_finished(
                 p,
@@ -735,6 +810,7 @@ impl SetupApp {
                 *created_desktop,
                 *added_to_path,
                 *registered_context_menu,
+                *registered_file_associations,
             ),
             Screen::Error { message, .. } => self.view_error(p, message),
         };
@@ -1266,6 +1342,7 @@ impl SetupApp {
         created_desktop: bool,
         added_to_path: bool,
         registered_context_menu: bool,
+        registered_file_associations: bool,
     ) -> Element<'_, Message> {
         let badge = canvas(SuccessHeroBadge { is_error: false })
             .width(82)
@@ -1310,6 +1387,9 @@ impl SetupApp {
             }
             if registered_context_menu {
                 pills = pills.push(done_pill(p, self.lang.pill_explorer()));
+            }
+            if registered_file_associations {
+                pills = pills.push(done_pill(p, self.lang.pill_file_assoc()));
             }
             col = col.push(Space::new().height(4)).push(pills);
 
@@ -1377,6 +1457,11 @@ impl SetupApp {
             .map(|e| e.version.as_str())
             .unwrap_or(APP_VERSION);
 
+        let installed_dir_display = self
+            .existing
+            .as_ref()
+            .map(|e| e.install_dir.display().to_string())
+            .unwrap_or_else(|| self.target_dir_input.clone());
         let header = row![
             image(self.hero_handle.clone()).width(50).height(50),
             column![
@@ -1384,7 +1469,7 @@ impl SetupApp {
                     .size(19)
                     .font(FONT_BOLD)
                     .color(p.text_primary),
-                text(self.lang.manage_sub(installed_ver, &self.target_dir_input))
+                text(self.lang.manage_sub(installed_ver, &installed_dir_display))
                     .size(12)
                     .color(p.text_secondary),
             ]

@@ -1,11 +1,15 @@
-//! Tab, Multi-Selection, Nested RAM Stack, and Dual-Pane Local Filesystem state.
+//! Tab, Multi-Selection, Cached Archive Analytics, Nested RAM Stack, and
+//! Dual-Pane Local Filesystem Multi-Select state.
 
 use minpack_core::vfs::natural_cmp_ci;
-use minpack_core::{OpenedArchive, VerifyReport};
-use std::collections::BTreeSet;
+use minpack_core::{ArchiveFormat, CategoryStat, OpenedArchive, TreemapNode, VerifyReport};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use zeroize::Zeroizing;
+
+static NEXT_TAB_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Default)]
 pub struct SelectionState {
@@ -101,6 +105,76 @@ impl SelectionState {
     }
 }
 
+/// Precomputed per-tab archive analytics so 60fps UI draws never scan VFS nodes on every frame.
+#[derive(Debug, Clone, Default)]
+pub struct TabAnalyticsCache {
+    pub categories_clean: Vec<CategoryStat>,
+    pub categories_all: Vec<CategoryStat>,
+    pub codecs: Vec<(String, usize)>,
+    pub treemap_dir: String,
+    pub treemap_hide_junk: bool,
+    pub treemap_nodes: Vec<TreemapNode>,
+}
+
+impl TabAnalyticsCache {
+    pub fn build(archive: &OpenedArchive, current_dir: &str, hide_junk: bool) -> Self {
+        let categories_clean = archive.vfs.category_breakdown(true);
+        let categories_all = archive.vfs.category_breakdown(false);
+        let codecs = compute_codec_summary(archive);
+        let treemap_nodes = archive.vfs.treemap_nodes(current_dir, hide_junk, 24);
+        Self {
+            categories_clean,
+            categories_all,
+            codecs,
+            treemap_dir: current_dir.to_string(),
+            treemap_hide_junk: hide_junk,
+            treemap_nodes,
+        }
+    }
+
+    pub fn categories(&self, hide_junk: bool) -> &[CategoryStat] {
+        if hide_junk {
+            &self.categories_clean
+        } else {
+            &self.categories_all
+        }
+    }
+
+    pub fn refresh_treemap(&mut self, archive: &OpenedArchive, current_dir: &str, hide_junk: bool) {
+        if self.treemap_dir == current_dir && self.treemap_hide_junk == hide_junk {
+            return;
+        }
+        self.treemap_dir = current_dir.to_string();
+        self.treemap_hide_junk = hide_junk;
+        self.treemap_nodes = archive.vfs.treemap_nodes(current_dir, hide_junk, 24);
+    }
+}
+
+fn compute_codec_summary(archive: &OpenedArchive) -> Vec<(String, usize)> {
+    let format = archive.driver.format();
+    let mut map: BTreeMap<String, usize> = BTreeMap::new();
+    for n in archive.vfs.nodes.iter().filter(|n| !n.is_dir) {
+        let key = if n.method.trim().is_empty() {
+            match format {
+                ArchiveFormat::MpkVault => "AEAD+Zstd".to_string(),
+                ArchiveFormat::SevenZ => "LZMA2".to_string(),
+                ArchiveFormat::TarZst | ArchiveFormat::Zstd => "ZSTD".to_string(),
+                ArchiveFormat::TarXz | ArchiveFormat::Xz => "XZ/LZMA".to_string(),
+                ArchiveFormat::TarGz | ArchiveFormat::Gzip => "Deflate".to_string(),
+                ArchiveFormat::TarBz2 | ArchiveFormat::Bzip2 => "BZip2".to_string(),
+                ArchiveFormat::Rar => "RAR".to_string(),
+                _ => format.display_name().to_string(),
+            }
+        } else {
+            n.method.trim().to_string()
+        };
+        *map.entry(key).or_insert(0) += 1;
+    }
+    let mut list: Vec<(String, usize)> = map.into_iter().collect();
+    list.sort_by_key(|a| std::cmp::Reverse(a.1));
+    list
+}
+
 pub struct NestedFrame {
     pub title: String,
     pub archive: Arc<OpenedArchive>,
@@ -111,9 +185,11 @@ pub struct NestedFrame {
     pub selection: SelectionState,
     pub verified_report: Option<VerifyReport>,
     pub is_in_memory: bool,
+    pub analytics: TabAnalyticsCache,
 }
 
 pub struct ArchiveTab {
+    pub id: u64,
     pub path: PathBuf,
     pub title: String,
     pub archive: Arc<OpenedArchive>,
@@ -125,6 +201,7 @@ pub struct ArchiveTab {
     pub verified_report: Option<VerifyReport>,
     pub nested_stack: Vec<NestedFrame>,
     pub is_in_memory: bool,
+    pub analytics: TabAnalyticsCache,
 }
 
 impl ArchiveTab {
@@ -138,7 +215,9 @@ impl ArchiveTab {
             .file_name()
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_else(|| path.display().to_string());
+        let analytics = TabAnalyticsCache::build(&archive, "", true);
         Self {
+            id: NEXT_TAB_ID.fetch_add(1, Ordering::Relaxed),
             path,
             title,
             archive,
@@ -150,11 +229,21 @@ impl ArchiveTab {
             verified_report: None,
             nested_stack: Vec::new(),
             is_in_memory: false,
+            analytics,
         }
     }
 
     pub fn is_editable(&self) -> bool {
         !self.is_in_memory && self.archive.driver.format().supports_modify()
+    }
+
+    pub fn rebuild_analytics(&mut self, hide_junk: bool) {
+        self.analytics = TabAnalyticsCache::build(&self.archive, &self.current_dir, hide_junk);
+    }
+
+    pub fn refresh_treemap(&mut self, hide_junk: bool) {
+        self.analytics
+            .refresh_treemap(&self.archive, &self.current_dir, hide_junk);
     }
 
     pub fn push_nested_ram(
@@ -163,6 +252,7 @@ impl ArchiveTab {
         nested: Arc<OpenedArchive>,
         password: Option<Zeroizing<String>>,
     ) {
+        let new_analytics = TabAnalyticsCache::build(&nested, "", self.analytics.treemap_hide_junk);
         let frame = NestedFrame {
             title: std::mem::replace(&mut self.title, virtual_name),
             archive: std::mem::replace(&mut self.archive, nested),
@@ -173,6 +263,7 @@ impl ArchiveTab {
             selection: std::mem::take(&mut self.selection),
             verified_report: self.verified_report.take(),
             is_in_memory: self.is_in_memory,
+            analytics: std::mem::replace(&mut self.analytics, new_analytics),
         };
         self.nested_stack.push(frame);
         self.is_in_memory = true;
@@ -191,6 +282,7 @@ impl ArchiveTab {
         self.selection = frame.selection;
         self.verified_report = frame.verified_report;
         self.is_in_memory = frame.is_in_memory;
+        self.analytics = frame.analytics;
         true
     }
 }
@@ -209,6 +301,8 @@ pub struct LocalDirState {
     pub dir: PathBuf,
     pub entries: Vec<LocalEntry>,
     pub selected: Option<PathBuf>,
+    pub selected_set: BTreeSet<PathBuf>,
+    pub anchor: Option<PathBuf>,
     pub error: Option<String>,
 }
 
@@ -255,17 +349,65 @@ impl LocalDirState {
             dir,
             entries,
             selected: None,
+            selected_set: BTreeSet::new(),
+            anchor: None,
             error,
         }
     }
 
-    pub fn refresh(&mut self) {
-        let prev_sel = self.selected.clone();
-        *self = Self::read(self.dir.clone());
-        if let Some(p) = prev_sel
-            && self.entries.iter().any(|e| e.path == p)
-        {
-            self.selected = Some(p);
+    pub fn select_single(&mut self, path: PathBuf) {
+        self.selected_set.clear();
+        self.selected_set.insert(path.clone());
+        self.selected = Some(path.clone());
+        self.anchor = Some(path);
+    }
+
+    pub fn toggle_select(&mut self, path: PathBuf) {
+        if self.selected_set.contains(&path) {
+            self.selected_set.remove(&path);
+            if self.selected.as_ref() == Some(&path) {
+                self.selected = self.selected_set.iter().next().cloned();
+            }
+        } else {
+            self.selected_set.insert(path.clone());
+            self.selected = Some(path.clone());
+            self.anchor = Some(path);
+        }
+    }
+
+    pub fn select_range(&mut self, target: &Path) {
+        let Some(target_idx) = self.entries.iter().position(|e| e.path == target) else {
+            self.select_single(target.to_path_buf());
+            return;
+        };
+        let anchor_idx = self
+            .anchor
+            .as_deref()
+            .and_then(|a| self.entries.iter().position(|e| e.path == a))
+            .unwrap_or(target_idx);
+        let (lo, hi) = if anchor_idx <= target_idx {
+            (anchor_idx, target_idx)
+        } else {
+            (target_idx, anchor_idx)
+        };
+        self.selected_set.clear();
+        for e in &self.entries[lo..=hi] {
+            self.selected_set.insert(e.path.clone());
+        }
+        self.selected = Some(target.to_path_buf());
+    }
+
+    pub fn is_selected(&self, path: &Path) -> bool {
+        self.selected_set.contains(path) || self.selected.as_deref() == Some(path)
+    }
+
+    pub fn selected_paths(&self) -> Vec<PathBuf> {
+        if !self.selected_set.is_empty() {
+            self.selected_set.iter().cloned().collect()
+        } else if let Some(ref p) = self.selected {
+            vec![p.clone()]
+        } else {
+            Vec::new()
         }
     }
 
@@ -349,6 +491,7 @@ pub fn looks_like_archive_path(path: &Path) -> bool {
             | "xz"
             | "bz2"
             | "iso"
+            | "udf"
             | "jar"
             | "apk"
             | "cbz"

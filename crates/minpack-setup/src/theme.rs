@@ -33,24 +33,12 @@ impl SetupTheme {
         }
     }
 
-    pub fn palette(self, translucent: bool) -> Palette {
+    pub fn palette(self) -> Palette {
         match self {
             Self::CosmicAurora => Palette {
-                base_bg: if translucent {
-                    rgba(11, 15, 24, 0.78)
-                } else {
-                    hex(0x0B0F18)
-                },
-                card_bg: if translucent {
-                    rgba(20, 28, 43, 0.74)
-                } else {
-                    hex(0x141C2B)
-                },
-                card_elevated: if translucent {
-                    rgba(26, 36, 56, 0.80)
-                } else {
-                    hex(0x1A2438)
-                },
+                base_bg: hex(0x0B0F18),
+                card_bg: hex(0x141C2B),
+                card_elevated: hex(0x1A2438),
                 pill_bg: rgba(255, 255, 255, 0.065),
                 input_bg: rgba(9, 13, 21, 0.84),
                 warning_bg: rgba(251, 113, 133, 0.09),
@@ -73,16 +61,8 @@ impl SetupTheme {
                 is_dark: true,
             },
             Self::SwissPorcelain => Palette {
-                base_bg: if translucent {
-                    rgba(244, 246, 250, 0.88)
-                } else {
-                    hex(0xF4F6FA)
-                },
-                card_bg: if translucent {
-                    rgba(255, 255, 255, 0.90)
-                } else {
-                    hex(0xFFFFFF)
-                },
+                base_bg: hex(0xF4F6FA),
+                card_bg: hex(0xFFFFFF),
                 card_elevated: hex(0xFFFFFF),
                 pill_bg: rgba(15, 19, 26, 0.055),
                 input_bg: hex(0xF2F5FA),

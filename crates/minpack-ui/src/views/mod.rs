@@ -27,14 +27,14 @@ pub mod topbar;
 pub mod welcome;
 
 use crate::i18n::{Language, tr};
-use crate::message::Message;
-use crate::state::MinPackApp;
+use crate::message::{Message, PaneSlot};
+use crate::state::{ContextMenuState, ContextMenuTarget, MinPackApp};
 use crate::theme::{
-    LayoutMode, dock_icon_orb_style, format_bytes, surface_style, with_alpha,
+    LayoutMode, dock_icon_orb_style, format_bytes, modal_card_style, surface_style, with_alpha,
     workstation_subcard_style,
 };
 use iced::widget::{
-    button, column, container, mouse_area, opaque, row, scrollable, slider, space, stack, text,
+    button, column, container, mouse_area, opaque, row, scrollable, space, stack, text,
 };
 use iced::{Alignment, Color, Element, Length, Padding};
 use minpack_core::{ArchiveFormat, CreateFormat};
@@ -43,12 +43,10 @@ use minstudio_ui::fonts::{DISPLAY_SEMIBOLD, MONO_BOLD, MONO_MEDIUM, UI_MEDIUM, U
 use minstudio_ui::shaders::vision_backdrop;
 use minstudio_ui::theme::{
     badge_pill_style, dock_item_style, floating_dock_style_expanded, ghost_btn_style,
-    glass_elevated_style, glass_scrollable_style, glass_slider_style, workstation_dense_dock_style,
+    glass_elevated_style, glass_scrollable_style, workstation_dense_dock_style,
 };
-use minstudio_ui::widgets::{h_divider, keycap, v_divider};
-use minstudio_ui::{
-    BackdropBlurMode, DOCK_METRICS, GlassSettings, StudioTheme, workstation_split_frame,
-};
+use minstudio_ui::widgets::{h_divider, v_divider};
+use minstudio_ui::{DOCK_METRICS, StudioTheme, workstation_split_frame};
 
 pub fn view_root<'a>(app: &'a MinPackApp) -> Element<'a, Message> {
     let p = app.palette();
@@ -213,6 +211,11 @@ pub fn view_root<'a>(app: &'a MinPackApp) -> Element<'a, Message> {
         .width(Length::Fill)
         .height(Length::Fill);
         layers.push(toast_anchor.into());
+    }
+
+    // Floating internal Right-Click Context Menu overlay
+    if let Some(ref ctx_menu) = app.context_menu {
+        layers.push(view_context_menu_overlay(app, ctx_menu, st));
     }
 
     // Modal overlay on top of everything
@@ -458,7 +461,7 @@ fn view_workstation_left_dock<'a>(
                         } else {
                             "Integrity Alert"
                         },
-                        "Check report",
+                        t.report_btn,
                         st.danger,
                     )
                 }
@@ -675,6 +678,8 @@ fn view_bottom_workstation_dock<'a>(
             format_bytes(tab.archive.archive_size),
             s.ratio_percent.max(0.0)
         )
+    } else if is_vi {
+        "MinStudio · Trạm nén .mpk v2 Vault".to_string()
     } else {
         "Crafted by MinStudio · .mpk v2 Vault".to_string()
     };
@@ -705,205 +710,144 @@ fn view_bottom_workstation_dock<'a>(
         );
     }
 
-    // ThemeMode & Glass Clarity controls live exclusively inside Settings Modal
-    let _ = is_vi;
     bottom_action_dock(st, bottom_row)
 }
 
-#[allow(dead_code)]
-fn view_glass_settings_popover<'a>(
+fn view_context_menu_overlay<'a>(
     app: &'a MinPackApp,
-    t: StudioTheme,
-    is_vi: bool,
+    ctx: &'a ContextMenuState,
+    st: StudioTheme,
 ) -> Element<'a, Message> {
-    let frost_pct = (app.glass.backdrop_frost * 100.0).round() as u32;
-    let menu_pct = (app.glass.menu_expanded_frost * 100.0).round() as u32;
-    let clear_p = GlassSettings::clear();
-    let bal_p = GlassSettings::balanced().with_menu_expanded_frost(0.92);
-    let frost_p = GlassSettings::frosted();
+    let p = app.palette();
+    let t = tr(app.lang);
+    let busy = app.is_busy();
 
-    let card = opaque(
-        mouse_area(
-            container(
-                column![
-                    row![
-                        text(if is_vi {
-                            "Cài đặt Kính mờ & Độ xuyên thấu"
-                        } else {
-                            "Glass Clarity & Dense Frost Inspector"
-                        })
-                        .font(DISPLAY_SEMIBOLD)
-                        .size(14.5)
-                        .color(t.text_primary),
-                        space::horizontal(),
-                        keycap(
-                            t,
-                            if is_vi {
-                                app.layout_preset.label_vi()
-                            } else {
-                                app.layout_preset.label_en()
-                            }
-                        ),
-                        keycap(t, app.backdrop_status.label()),
-                        button(text("✕").font(MONO_MEDIUM).size(11.0))
-                            .padding(Padding::from([4, 9]))
-                            .style(ghost_btn_style(t, false, 999.0))
-                            .on_press(Message::ToggleGlassPanel),
-                    ]
-                    .spacing(8)
-                    .align_y(Alignment::Center),
-                    h_divider(t),
-                    row![
-                        button(
-                            text(if is_vi { "Siêu trong" } else { "Ultra Clear" })
-                                .font(UI_SEMIBOLD)
-                                .size(11.5)
-                        )
-                        .padding(Padding::from([6, 12]))
-                        .style(ghost_btn_style(
-                            t,
-                            (app.glass.backdrop_frost - clear_p.backdrop_frost).abs() < 0.03
-                                && app.glass.blur_mode == clear_p.blur_mode,
-                            999.0
-                        ))
-                        .on_press(Message::SetGlassPreset(clear_p)),
-                        button(
-                            text(if is_vi { "Cân bằng" } else { "Balanced" })
-                                .font(UI_SEMIBOLD)
-                                .size(11.5)
-                        )
-                        .padding(Padding::from([6, 12]))
-                        .style(ghost_btn_style(
-                            t,
-                            (app.glass.backdrop_frost - bal_p.backdrop_frost).abs() < 0.03
-                                && app.glass.blur_mode == bal_p.blur_mode,
-                            999.0
-                        ))
-                        .on_press(Message::SetGlassPreset(bal_p)),
-                        button(
-                            text(if is_vi { "Mờ sâu" } else { "Deep Frosted" })
-                                .font(UI_SEMIBOLD)
-                                .size(11.5)
-                        )
-                        .padding(Padding::from([6, 12]))
-                        .style(ghost_btn_style(
-                            t,
-                            (app.glass.backdrop_frost - frost_p.backdrop_frost).abs() < 0.03
-                                && app.glass.blur_mode == frost_p.blur_mode,
-                            999.0
-                        ))
-                        .on_press(Message::SetGlassPreset(frost_p)),
-                    ]
-                    .spacing(8),
-                    row![
-                        button(
-                            text(if is_vi {
-                                BackdropBlurMode::Win11Acrylic.label_vi()
-                            } else {
-                                BackdropBlurMode::Win11Acrylic.label_en()
-                            })
-                            .font(UI_MEDIUM)
-                            .size(11.5)
-                        )
-                        .padding(Padding::from([6, 12]))
-                        .style(ghost_btn_style(
-                            t,
-                            app.glass.blur_mode == BackdropBlurMode::Win11Acrylic,
-                            999.0
-                        ))
-                        .on_press(Message::SetBlurMode(BackdropBlurMode::Win11Acrylic)),
-                        button(
-                            text(if is_vi {
-                                BackdropBlurMode::ClearGlass.label_vi()
-                            } else {
-                                BackdropBlurMode::ClearGlass.label_en()
-                            })
-                            .font(UI_MEDIUM)
-                            .size(11.5)
-                        )
-                        .padding(Padding::from([6, 12]))
-                        .style(ghost_btn_style(
-                            t,
-                            app.glass.blur_mode == BackdropBlurMode::ClearGlass,
-                            999.0
-                        ))
-                        .on_press(Message::SetBlurMode(BackdropBlurMode::ClearGlass)),
-                    ]
-                    .spacing(8),
-                    column![
-                        row![
-                            text(if is_vi {
-                                "Độ mờ nền (thấp = nhìn rõ desktop & app sau)"
-                            } else {
-                                "Backdrop Frost (lower = clearer desktop behind)"
-                            })
-                            .font(UI_MEDIUM)
-                            .size(11.5)
-                            .color(t.text_primary),
-                            space::horizontal(),
-                            text(format!("{frost_pct}%"))
-                                .font(MONO_MEDIUM)
-                                .size(11.5)
-                                .color(t.accent_text),
-                        ],
-                        slider(
-                            0.0..=1.0,
-                            app.glass.backdrop_frost,
-                            Message::SetBackdropFrost
-                        )
-                        .step(0.01_f32)
-                        .style(glass_slider_style(t)),
-                    ]
-                    .spacing(5),
-                    column![
-                        row![
-                            text(if is_vi {
-                                "Độ mờ đặc Dock & Inspector (cao = chữ sắc nét)"
-                            } else {
-                                "Dense Dock & Inspector Frost (higher = crisper text)"
-                            })
-                            .font(UI_MEDIUM)
-                            .size(11.5)
-                            .color(t.text_primary),
-                            space::horizontal(),
-                            text(format!("{menu_pct}%"))
-                                .font(MONO_MEDIUM)
-                                .size(11.5)
-                                .color(t.accent_text),
-                        ],
-                        slider(
-                            0.65..=0.98,
-                            app.glass.menu_expanded_frost,
-                            Message::SetMenuExpandedFrost
-                        )
-                        .step(0.01_f32)
-                        .style(glass_slider_style(t)),
-                    ]
-                    .spacing(5),
-                ]
-                .spacing(11),
-            )
-            .width(Length::Fixed(520.0))
-            .padding(18)
-            .style(glass_elevated_style(t)),
-        )
-        .on_press(Message::DismissToast),
+    let item_btn =
+        |label: &'a str, danger: bool, on_press: Option<Message>| -> Element<'a, Message> {
+            button(text(label).font(UI_MEDIUM).size(11.5).color(if danger {
+                st.danger_text
+            } else {
+                st.text_primary
+            }))
+            .width(Length::Fill)
+            .padding(Padding::from([6, 10]))
+            .style(ghost_btn_style(st, false, 7.0))
+            .on_press_maybe(on_press)
+            .into()
+        };
+
+    let mut items = column![].spacing(2);
+    match &ctx.target {
+        ContextMenuTarget::Entry { slot, path, is_dir } => {
+            let open_msg = if *is_dir {
+                Message::NavigateDir(*slot, path.clone())
+            } else {
+                Message::SelectEntry(*slot, path.clone())
+            };
+            items = items.push(item_btn(t.ctx_open_preview, false, Some(open_msg)));
+
+            if *slot == PaneSlot::Primary {
+                items = items.push(item_btn(
+                    t.ctx_extract_selected,
+                    false,
+                    (!busy).then_some(Message::OpenExtractOptionsModal {
+                        selected_only: true,
+                    }),
+                ));
+                items = items.push(item_btn(
+                    t.copy_explorer_btn,
+                    false,
+                    (!busy).then_some(Message::StartDragOutSelected),
+                ));
+                if app.active_tab().map(|tb| tb.is_editable()).unwrap_or(false) {
+                    items = items.push(h_divider(st));
+                    items = items.push(item_btn(
+                        t.rename_entry,
+                        false,
+                        (!busy).then_some(Message::OpenRenameModal),
+                    ));
+                    items = items.push(item_btn(
+                        t.delete_entry,
+                        true,
+                        (!busy).then_some(Message::EditDeleteSelected),
+                    ));
+                }
+            }
+
+            items = items.push(h_divider(st));
+            items = items.push(item_btn(
+                t.copy_path_btn,
+                false,
+                Some(Message::CopyTextToClipboard(path.clone())),
+            ));
+            items = items.push(item_btn(
+                t.properties_btn,
+                false,
+                Some(Message::OpenPropertiesForEntry {
+                    slot: *slot,
+                    path: path.clone(),
+                }),
+            ));
+        }
+        ContextMenuTarget::Tab { index } => {
+            if let Some(tab) = app.tabs.get(*index) {
+                items = items.push(item_btn(
+                    t.ctx_open_preview,
+                    false,
+                    Some(Message::SwitchTab(*index)),
+                ));
+                if !tab.is_in_memory
+                    && let Some(parent) = tab.path.parent()
+                {
+                    items = items.push(item_btn(
+                        t.ctx_open_folder,
+                        false,
+                        Some(Message::OpenFolderInExplorer(parent.to_path_buf())),
+                    ));
+                }
+                if *index == app.active_tab {
+                    items = items.push(item_btn(
+                        t.properties_btn,
+                        false,
+                        Some(Message::OpenPropertiesForArchive),
+                    ));
+                }
+                items = items.push(h_divider(st));
+                items = items.push(item_btn(
+                    t.ctx_close_tab,
+                    true,
+                    Some(Message::CloseTab(*index)),
+                ));
+            }
+        }
+    }
+
+    let menu_w = 224.0_f32;
+    let menu_h = 220.0_f32;
+    let win_w = (app.window_size.0 as f32).max(400.0);
+    let win_h = (app.window_size.1 as f32).max(300.0);
+    let left = ctx.position.x.clamp(8.0, (win_w - menu_w - 12.0).max(8.0));
+    let top = ctx.position.y.clamp(8.0, (win_h - menu_h - 12.0).max(8.0));
+
+    let menu_card = opaque(
+        container(items)
+            .width(Length::Fixed(menu_w))
+            .padding(6)
+            .style(modal_card_style(p)),
     );
 
-    opaque(
-        mouse_area(
-            container(card)
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .align_x(Alignment::Center)
-                .align_y(Alignment::End)
-                .padding(Padding {
-                    top: 0.0,
-                    right: 16.0,
-                    bottom: 78.0,
-                    left: 16.0,
-                }),
-        )
-        .on_press(Message::ToggleGlassPanel),
+    mouse_area(
+        container(menu_card)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .padding(Padding {
+                top,
+                right: 0.0,
+                bottom: 0.0,
+                left,
+            }),
     )
+    .on_press(Message::CloseContextMenu)
+    .on_right_press(Message::CloseContextMenu)
+    .into()
 }

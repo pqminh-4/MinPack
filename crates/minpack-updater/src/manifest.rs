@@ -12,7 +12,7 @@ pub const DEFAULT_MANIFEST_URL: &str =
     "https://github.com/pqminh-4/MinPack/releases/latest/download/latest.json";
 pub const DEFAULT_SIGNATURE_URL: &str =
     "https://github.com/pqminh-4/MinPack/releases/latest/download/latest.json.sig";
-pub const INSTALLED_MARKER_FILE: &str = ".minpack-installed";
+pub use minpack_shared::INSTALLED_MARKER_FILE;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -154,30 +154,60 @@ pub fn detect_install_mode(current_exe: &Path) -> InstallMode {
         }
     }
 
+    let is_shared_user_dir = is_shared_download_or_desktop_dir(dir);
+    let has_suite_marker = dir.join("minpack_shell_win.dll").exists()
+        || dir.join("AppxManifest.xml").exists()
+        || dir.join(".minpack-portable").exists();
+
     if is_cli_binary {
-        // Standalone `mpk.exe` must NOT trigger PortableSuite just because `mpk.exe` exists!
-        if dir.join("MinPack.exe").exists() || dir.join("minpack_shell_win.dll").exists() {
+        // Standalone `mpk.exe` must NOT trigger PortableSuite in shared dirs like Downloads\
+        // just because `MinPack.exe` was also downloaded there!
+        if has_suite_marker || (!is_shared_user_dir && dir.join("MinPack.exe").exists()) {
             InstallMode::PortableSuite
         } else {
             InstallMode::PortableSingleCli
         }
-    } else if dir.join("mpk.exe").exists() || dir.join("minpack_shell_win.dll").exists() {
+    } else if has_suite_marker || (!is_shared_user_dir && dir.join("mpk.exe").exists()) {
         InstallMode::PortableSuite
     } else {
         InstallMode::PortableSingleExe
     }
 }
 
+fn is_shared_download_or_desktop_dir(dir: &Path) -> bool {
+    let dir_key = normalize_canonical_key(dir);
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        let base = Path::new(&profile);
+        for sub in ["Downloads", "Desktop", "Documents"] {
+            if dir_key == normalize_canonical_key(&base.join(sub)) {
+                return true;
+            }
+        }
+    }
+    if dir_key == normalize_canonical_key(&std::env::temp_dir()) {
+        return true;
+    }
+    // Also protect relocated user folders like `D:\Downloads` or `D:\Desktop`
+    if let Some(name) = dir.file_name().and_then(|n| n.to_str())
+        && (name.eq_ignore_ascii_case("downloads") || name.eq_ignore_ascii_case("desktop"))
+    {
+        return true;
+    }
+    false
+}
+
+fn normalize_canonical_key(p: &Path) -> String {
+    let resolved = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let s = resolved.to_string_lossy();
+    let stripped = s.strip_prefix(r"\\?\").unwrap_or(&s);
+    stripped
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase()
+}
+
 fn paths_match_normalized(a: &Path, b: &Path) -> bool {
-    let norm = |p: &Path| -> String {
-        let s = p.to_string_lossy();
-        let stripped = s.strip_prefix(r"\\?\").unwrap_or(&s);
-        stripped
-            .replace('/', "\\")
-            .trim_end_matches('\\')
-            .to_ascii_lowercase()
-    };
-    norm(a) == norm(b)
+    normalize_canonical_key(a) == normalize_canonical_key(b)
 }
 
 /// Strictly selects the exact compatible artifact for `mode` — zero cross-format fallbacks.
@@ -269,17 +299,34 @@ pub fn parse_manifest_at(bytes: &[u8], now: DateTime<Utc>) -> UpdateResult<Updat
         let _ = parse_semver(min_v, "minSupportedVersion")?;
     }
 
-    // Validate published_at and mandatory expires_at (anti-freeze check)
-    let _ = DateTime::parse_from_rfc3339(manifest.published_at.trim()).map_err(|e| {
-        UpdateError::InvalidManifest(format!(
-            "Invalid publishedAt '{}': {e}",
-            manifest.published_at
-        ))
-    })?;
-    let expires = DateTime::parse_from_rfc3339(manifest.expires_at.trim()).map_err(|e| {
-        UpdateError::InvalidManifest(format!("Invalid expiresAt '{}': {e}", manifest.expires_at))
-    })?;
-    if expires.with_timezone(&Utc) < now {
+    // Validate published_at and mandatory expires_at (anti-freeze check + sane TTL cap)
+    let published = DateTime::parse_from_rfc3339(manifest.published_at.trim())
+        .map_err(|e| {
+            UpdateError::InvalidManifest(format!(
+                "Invalid publishedAt '{}': {e}",
+                manifest.published_at
+            ))
+        })?
+        .with_timezone(&Utc);
+    let expires = DateTime::parse_from_rfc3339(manifest.expires_at.trim())
+        .map_err(|e| {
+            UpdateError::InvalidManifest(format!(
+                "Invalid expiresAt '{}': {e}",
+                manifest.expires_at
+            ))
+        })?
+        .with_timezone(&Utc);
+    if expires <= published {
+        return Err(UpdateError::InvalidManifest(
+            "expiresAt must be strictly after publishedAt".to_string(),
+        ));
+    }
+    if (expires - published) > chrono::Duration::days(366) {
+        return Err(UpdateError::InvalidManifest(
+            "Manifest validity window exceeds 366-day anti-freeze cap".to_string(),
+        ));
+    }
+    if expires < now {
         return Err(UpdateError::ManifestExpired(manifest.expires_at.clone()));
     }
 

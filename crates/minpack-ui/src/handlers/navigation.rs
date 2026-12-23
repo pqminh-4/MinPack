@@ -7,29 +7,61 @@ use crate::i18n::{Language, tr};
 use crate::message::{Message, PaneSlot};
 use crate::platform::win_dragout;
 use crate::state::{
-    ActiveModal, LocalDirState, MinPackApp, PALETTE_INPUT_ID, PreviewState, SecondaryPane, SortDir,
-    widget_id,
+    ActiveModal, FILE_LIST_SCROLL_ID, LocalDirState, MinPackApp, PALETTE_INPUT_ID, PreviewState,
+    SecondaryPane, SortDir, widget_id,
 };
 use crate::views::modals::build_palette_commands;
 use iced::Task;
 use iced::widget::operation;
-use minpack_core::{CancelToken, ExtractOptions, NoopProgress, SmartExtractMode};
+use minpack_core::{CancelToken, ExtractOptions, NoopProgress, OpenedArchive, SmartExtractMode};
 use std::path::PathBuf;
 use std::sync::Arc;
+
+fn snap_file_list_top() -> Task<Message> {
+    operation::snap_to(
+        widget_id(FILE_LIST_SCROLL_ID),
+        operation::RelativeOffset::START,
+    )
+}
+
+fn spawn_read_local_dir(slot: PaneSlot, dir: PathBuf) -> Task<Message> {
+    Task::perform(
+        async move {
+            let fallback_dir = dir.clone();
+            let state = tokio::task::spawn_blocking(move || LocalDirState::read(dir))
+                .await
+                .unwrap_or_else(|e| LocalDirState {
+                    dir: fallback_dir,
+                    entries: Vec::new(),
+                    selected: None,
+                    selected_set: Default::default(),
+                    anchor: None,
+                    error: Some(e.to_string()),
+                });
+            (slot, state)
+        },
+        |(slot, state)| Message::LocalDirLoaded { slot, state },
+    )
+}
 
 pub fn handle_navigation_message(app: &mut MinPackApp, msg: Message) -> Task<Message> {
     match msg {
         Message::NavigateDir(slot, dir) => match slot {
             PaneSlot::Primary => {
+                let hide_junk = app.hide_junk;
                 if let Some(tab) = app.active_tab_mut() {
                     tab.current_dir = dir;
                     tab.selection.clear();
+                    tab.refresh_treemap(hide_junk);
                 }
                 app.category_filter = None;
                 app.file_list_scroll_y = 0.0;
                 app.invalidate_file_list_cache();
                 app.refresh_file_list_cache();
-                preview::maybe_spawn_filmstrip_thumbnails(app)
+                Task::batch([
+                    snap_file_list_top(),
+                    preview::maybe_spawn_filmstrip_thumbnails(app),
+                ])
             }
             PaneSlot::Secondary => {
                 if let Some(sec) = app.secondary.as_archive_mut() {
@@ -54,26 +86,32 @@ pub fn handle_navigation_message(app: &mut MinPackApp, msg: Message) -> Task<Mes
         }
 
         Message::SelectMillerRootDir(dir) => {
+            let hide_junk = app.hide_junk;
             if let Some(tab) = app.active_tab_mut() {
                 tab.miller_root_dir = Some(dir.clone());
                 tab.current_dir = dir;
                 tab.selection.clear();
+                tab.refresh_treemap(hide_junk);
             }
             app.category_filter = None;
+            app.file_list_scroll_y = 0.0;
             app.invalidate_file_list_cache();
             app.refresh_file_list_cache();
-            Task::none()
+            snap_file_list_top()
         }
 
         Message::SelectMillerSubDir(dir) => {
+            let hide_junk = app.hide_junk;
             if let Some(tab) = app.active_tab_mut() {
                 tab.current_dir = dir;
                 tab.selection.clear();
+                tab.refresh_treemap(hide_junk);
             }
             app.category_filter = None;
+            app.file_list_scroll_y = 0.0;
             app.invalidate_file_list_cache();
             app.refresh_file_list_cache();
-            Task::none()
+            snap_file_list_top()
         }
 
         Message::SelectEntry(slot, path) => {
@@ -98,8 +136,20 @@ pub fn handle_navigation_message(app: &mut MinPackApp, msg: Message) -> Task<Mes
                     preview::spawn_preview_for_path(app, &path, 0)
                 }
                 PaneSlot::Secondary => {
+                    let ctrl = app.modifiers.command();
+                    let shift = app.modifiers.shift();
+                    let hide_junk = app.hide_junk;
                     if let Some(sec) = app.secondary.as_archive_mut() {
-                        if app.modifiers.command() {
+                        if shift {
+                            let ordered: Vec<String> = sec
+                                .archive
+                                .vfs
+                                .list_dir(&sec.current_dir, hide_junk)
+                                .into_iter()
+                                .map(|n| n.path)
+                                .collect();
+                            sec.selection.select_range(&ordered, &path);
+                        } else if ctrl {
                             sec.selection.toggle(&path);
                         } else {
                             sec.selection.select_single(&path);
@@ -129,9 +179,10 @@ pub fn handle_navigation_message(app: &mut MinPackApp, msg: Message) -> Task<Mes
                 app.sort_col = col;
                 app.sort_dir = SortDir::Asc;
             }
+            app.file_list_scroll_y = 0.0;
             app.invalidate_file_list_cache();
             app.refresh_file_list_cache();
-            Task::none()
+            snap_file_list_top()
         }
 
         Message::FileListScrolled(vp) => {
@@ -148,7 +199,7 @@ pub fn handle_navigation_message(app: &mut MinPackApp, msg: Message) -> Task<Mes
             app.file_list_scroll_y = 0.0;
             app.invalidate_file_list_cache();
             app.refresh_file_list_cache();
-            Task::none()
+            snap_file_list_top()
         }
 
         Message::SearchChanged(q) => {
@@ -156,13 +207,13 @@ pub fn handle_navigation_message(app: &mut MinPackApp, msg: Message) -> Task<Mes
             app.file_list_scroll_y = 0.0;
             app.invalidate_file_list_cache();
             app.refresh_file_list_cache();
-            Task::none()
+            snap_file_list_top()
         }
 
         Message::TreemapClicked(path) => {
             let is_dir = app
                 .active_tab()
-                .and_then(|tb| tb.archive.vfs.nodes.iter().find(|n| n.path == path))
+                .and_then(|tb| tb.archive.vfs.get_by_path(&path))
                 .map(|n| n.is_dir)
                 .unwrap_or(false);
             if is_dir {
@@ -172,23 +223,48 @@ pub fn handle_navigation_message(app: &mut MinPackApp, msg: Message) -> Task<Mes
             }
         }
 
-        // Instant In-RAM encoding override (ZERO disk re-read!)
+        // Instant In-RAM encoding override (falls back to async reopen if an inflight preview holds an Arc clone)
         Message::SetEncoding(choice) => {
             if app.is_busy() {
                 app.toast = Some((tr(app.lang).busy_wait_toast.to_string(), true));
                 return Task::none();
             }
-            let Some(tab) = app.active_tab_mut() else {
+            let Some(tab_meta) = app.active_tab().map(|t| {
+                (
+                    t.id,
+                    t.path.clone(),
+                    t.password.clone(),
+                    t.keyfile.clone(),
+                    t.is_in_memory,
+                )
+            }) else {
                 return Task::none();
             };
-            if let Some(opened_mut) = Arc::get_mut(&mut tab.archive) {
-                opened_mut.set_encoding(choice);
-                let applied = opened_mut.encoding_report.applied_encoding.clone();
-                tab.current_dir.clear();
-                tab.miller_root_dir = None;
-                tab.selection.clear();
+            let (tab_id, tab_path, tab_pw, tab_kf, is_in_memory) = tab_meta;
+            app.evict_thumbnails_for_archive(&tab_path);
+            app.thumb_inflight.retain(|(p, _)| p != &tab_path);
+
+            let hide_junk = app.hide_junk;
+            let in_place = if let Some(tab) = app.active_tab_mut() {
+                if let Some(opened_mut) = Arc::get_mut(&mut tab.archive) {
+                    opened_mut.set_encoding(choice);
+                    let applied = opened_mut.encoding_report.applied_encoding.clone();
+                    tab.current_dir.clear();
+                    tab.miller_root_dir = None;
+                    tab.selection.clear();
+                    tab.rebuild_analytics(hide_junk);
+                    Some(applied)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            if let Some(applied) = in_place {
                 app.preview = PreviewState::Empty;
                 app.file_list_scroll_y = 0.0;
+                app.refresh_dual_diff_cache();
                 app.invalidate_file_list_cache();
                 app.refresh_file_list_cache();
                 let msg = match app.lang {
@@ -196,14 +272,68 @@ pub fn handle_navigation_message(app: &mut MinPackApp, msg: Message) -> Task<Mes
                     Language::En => format!("Switched encoding in RAM → {applied} ✓"),
                 };
                 app.toast = Some((msg, false));
-                preview::maybe_spawn_filmstrip_thumbnails(app)
+                Task::batch([
+                    snap_file_list_top(),
+                    preview::maybe_spawn_filmstrip_thumbnails(app),
+                ])
+            } else if !is_in_memory {
+                Task::perform(
+                    async move {
+                        let res = tokio::task::spawn_blocking(move || {
+                            OpenedArchive::open(
+                                &tab_path,
+                                tab_pw.as_deref().map(|s| s.as_bytes()),
+                                tab_kf.as_deref(),
+                                choice,
+                            )
+                            .map(Arc::new)
+                            .map_err(|e| e.to_string())
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(e.to_string()));
+                        (tab_id, res)
+                    },
+                    |(tab_id, result)| Message::EncodingReopened { tab_id, result },
+                )
             } else {
                 app.toast = Some((tr(app.lang).busy_wait_toast.to_string(), true));
                 Task::none()
             }
         }
 
-        // Local Filesystem Dual-Pane
+        Message::EncodingReopened { tab_id, result } => match result {
+            Ok(opened) => {
+                let applied = opened.encoding_report.applied_encoding.clone();
+                let hide_junk = app.hide_junk;
+                if let Some(tab) = app.tabs.iter_mut().find(|t| t.id == tab_id) {
+                    tab.archive = opened;
+                    tab.current_dir.clear();
+                    tab.miller_root_dir = None;
+                    tab.selection.clear();
+                    tab.rebuild_analytics(hide_junk);
+                }
+                app.preview = PreviewState::Empty;
+                app.file_list_scroll_y = 0.0;
+                app.refresh_dual_diff_cache();
+                app.invalidate_file_list_cache();
+                app.refresh_file_list_cache();
+                let msg = match app.lang {
+                    Language::Vi => format!("Đã chuyển bảng mã → {applied} ✓"),
+                    Language::En => format!("Switched encoding → {applied} ✓"),
+                };
+                app.toast = Some((msg, false));
+                Task::batch([
+                    snap_file_list_top(),
+                    preview::maybe_spawn_filmstrip_thumbnails(app),
+                ])
+            }
+            Err(e) => {
+                app.toast = Some((e, true));
+                Task::none()
+            }
+        },
+
+        // Local Filesystem Dual-Pane (100% async directory reads, zero UI freeze)
         Message::PickLocalFolder(slot) => {
             let start = app
                 .secondary
@@ -220,14 +350,22 @@ pub fn handle_navigation_message(app: &mut MinPackApp, msg: Message) -> Task<Mes
                 },
                 move |opt| match opt {
                     Some(dir) => Message::NavigateLocalDir(slot, dir),
-                    None => Message::DismissToast,
+                    None => Message::NoOp,
                 },
             )
         }
 
         Message::NavigateLocalDir(slot, dir) => {
             if slot == PaneSlot::Secondary {
-                app.secondary = SecondaryPane::Local(LocalDirState::read(dir));
+                return spawn_read_local_dir(slot, dir);
+            }
+            Task::none()
+        }
+
+        Message::LocalDirLoaded { slot, state } => {
+            if slot == PaneSlot::Secondary {
+                app.secondary = SecondaryPane::Local(state);
+                app.refresh_dual_diff_cache();
             }
             Task::none()
         }
@@ -239,28 +377,37 @@ pub fn handle_navigation_message(app: &mut MinPackApp, msg: Message) -> Task<Mes
                     .as_local()
                     .and_then(|l| l.dir.parent().map(|p| p.to_path_buf()))
             {
-                app.secondary = SecondaryPane::Local(LocalDirState::read(parent));
+                return spawn_read_local_dir(slot, parent);
             }
             Task::none()
         }
 
         Message::SelectLocalEntry(slot, path) => {
             if slot == PaneSlot::Secondary {
-                if path.is_dir()
+                let ctrl = app.modifiers.command();
+                let shift = app.modifiers.shift();
+                if !ctrl
+                    && !shift
+                    && path.is_dir()
                     && app.secondary.as_local().and_then(|l| l.selected.as_ref()) == Some(&path)
                 {
-                    // Second click on selected directory enters it!
-                    app.secondary = SecondaryPane::Local(LocalDirState::read(path));
-                    return Task::none();
+                    // Second plain click on selected directory enters it asynchronously!
+                    return spawn_read_local_dir(slot, path);
                 }
                 if let Some(local) = app.secondary.as_local_mut() {
-                    local.selected = Some(path);
+                    if shift {
+                        local.select_range(&path);
+                    } else if ctrl {
+                        local.toggle_select(path);
+                    } else {
+                        local.select_single(path);
+                    }
                 }
             }
             Task::none()
         }
 
-        // Native Windows OLE Drag-Out to Explorer / Desktop
+        // Native Windows Explorer Clipboard CF_HDROP Copy (reliable Ctrl+V paste in Explorer/Desktop)
         Message::StartDragOutSelected => {
             let Some(tab) = app.active_tab() else {
                 return Task::none();
@@ -309,13 +456,8 @@ pub fn handle_navigation_message(app: &mut MinPackApp, msg: Message) -> Task<Mes
                             .map(|e| e.path())
                             .collect();
 
-                        let drag_res = win_dragout::start_ole_file_drag(staged);
-                        // Give Explorer a brief moment to finish async copy if accepted, then clean temp stage
-                        if matches!(drag_res, Ok(true)) {
-                            std::thread::sleep(std::time::Duration::from_millis(800));
-                        }
-                        let _ = std::fs::remove_dir_all(&stage_root);
-                        drag_res
+                        // Keep staged folder alive for Explorer Ctrl+V; cleaned up on next startup (>5 min old).
+                        win_dragout::copy_files_to_clipboard_hdrop(staged)
                     })
                     .await
                     .unwrap_or_else(|e| Err(e.to_string()))
@@ -327,11 +469,7 @@ pub fn handle_navigation_message(app: &mut MinPackApp, msg: Message) -> Task<Mes
         Message::DragOutFinished(res) => {
             match res {
                 Ok(true) => {
-                    let msg = match app.lang {
-                        Language::Vi => "Đã thả tệp ra Windows Explorer thành công ✓",
-                        Language::En => "Dropped files into Windows Explorer ✓",
-                    };
-                    app.toast = Some((msg.to_string(), false));
+                    app.toast = Some((tr(app.lang).copy_explorer_done.to_string(), false));
                 }
                 Ok(false) => {}
                 Err(e) => {

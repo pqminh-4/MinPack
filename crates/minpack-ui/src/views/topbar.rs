@@ -7,7 +7,7 @@
 
 use crate::i18n::{Language, tr};
 use crate::message::{Message, PaneSlot};
-use crate::state::{MinPackApp, UpdateState};
+use crate::state::{ContextMenuTarget, MinPackApp, UpdateState};
 use crate::theme::{
     dock_icon_orb_style, ghost_button, seg_button, slim_scrollable, surface_style, with_alpha,
     workstation_cta_button,
@@ -38,30 +38,40 @@ pub fn view_topbar<'a>(app: &'a MinPackApp) -> Element<'a, Message> {
         .align_y(Alignment::Center)
         .style(dock_icon_orb_style(st, st.accent_from, true));
 
-    let brand_block = mouse_area(
+    let brand_drag = mouse_area(
         row![
             emblem,
             text("MinPack")
                 .font(DISPLAY_SEMIBOLD)
                 .size(13.5)
                 .color(st.text_primary),
-            container(
-                text(format!("v{}", env!("CARGO_PKG_VERSION")))
-                    .font(MONO_MEDIUM)
-                    .size(9.5)
-                    .color(st.accent_text)
-            )
-            .padding(Padding::from([2, 7]))
-            .style(badge_pill_style(
-                st.accent_soft,
-                st.accent_border,
-                st.accent_text
-            )),
         ]
         .spacing(7)
         .align_y(Alignment::Center),
     )
     .on_press(Message::WindowDrag);
+
+    let version_btn = button(
+        container(
+            text(format!("v{}", env!("CARGO_PKG_VERSION")))
+                .font(MONO_MEDIUM)
+                .size(9.5)
+                .color(st.accent_text),
+        )
+        .padding(Padding::from([2, 7]))
+        .style(badge_pill_style(
+            st.accent_soft,
+            st.accent_border,
+            st.accent_text,
+        )),
+    )
+    .padding(0)
+    .style(ghost_btn_style(st, false, 999.0))
+    .on_press(Message::OpenAboutModal);
+
+    let brand_block = row![brand_drag, version_btn]
+        .spacing(6)
+        .align_y(Alignment::Center);
 
     let mut left_capsule_row = row![brand_block].spacing(8).align_y(Alignment::Center);
 
@@ -118,7 +128,9 @@ pub fn view_topbar<'a>(app: &'a MinPackApp) -> Element<'a, Message> {
                 },
                 999.0,
             ));
-            tabs_row = tabs_row.push(pill);
+            tabs_row = tabs_row.push(mouse_area(pill).on_right_press(Message::OpenContextMenu(
+                ContextMenuTarget::Tab { index: idx },
+            )));
         }
 
         let tabs_scroll = scrollable(tabs_row)
@@ -257,9 +269,7 @@ pub fn view_topbar<'a>(app: &'a MinPackApp) -> Element<'a, Message> {
     let verify_btn = button(
         row![
             icons::shield_icon(13.0, st.ok),
-            text(if is_vi { "Kiểm tra" } else { "Verify" })
-                .font(UI_MEDIUM)
-                .size(10.5),
+            text(t.verify_short_btn).font(UI_MEDIUM).size(10.5),
         ]
         .spacing(4)
         .align_y(Alignment::Center),

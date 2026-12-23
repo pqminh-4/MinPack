@@ -14,6 +14,7 @@ use minpack_core::{FileCategory, TreemapNode};
 pub struct SpaceTreemapCanvas {
     pub nodes: Vec<TreemapNode>,
     pub active_path: Option<String>,
+    pub other_label: &'static str,
     pub palette: Palette,
 }
 
@@ -22,14 +23,14 @@ pub struct TreemapState {
     hovered_idx: Option<usize>,
 }
 
-struct TileRect {
-    node: TreemapNode,
-    is_other_bucket: bool,
-    rect: Rectangle,
+pub(crate) struct TileRect {
+    pub(crate) node: TreemapNode,
+    pub(crate) is_other_bucket: bool,
+    pub(crate) rect: Rectangle,
 }
 
 /// Prepares up to 11 primary nodes + an aggregated `Other` bucket for remaining items.
-fn prepare_display_nodes(nodes: &[TreemapNode]) -> Vec<(TreemapNode, bool)> {
+fn prepare_display_nodes(nodes: &[TreemapNode], other_label: &str) -> Vec<(TreemapNode, bool)> {
     const MAX_PRIMARY: usize = 11;
     if nodes.len() <= MAX_PRIMARY + 1 {
         return nodes.iter().cloned().map(|n| (n, false)).collect();
@@ -51,7 +52,7 @@ fn prepare_display_nodes(nodes: &[TreemapNode]) -> Vec<(TreemapNode, bool)> {
     let file_count_sum: u64 = tail.iter().map(|n| n.file_count).sum();
     out.push((
         TreemapNode {
-            label: format!("Other ({} items)", tail.len()),
+            label: format!("{other_label} ({})", tail.len()),
             path: String::new(),
             is_dir: false,
             file_count: file_count_sum,
@@ -88,11 +89,15 @@ fn worst_aspect_ratio(row_areas: &[f64], side: f64) -> f64 {
     worst
 }
 
-fn layout_squarified(nodes: &[TreemapNode], bounds: Size) -> Vec<TileRect> {
+pub(crate) fn layout_squarified(
+    nodes: &[TreemapNode],
+    bounds: Size,
+    other_label: &str,
+) -> Vec<TileRect> {
     if nodes.is_empty() || bounds.width < 24.0 || bounds.height < 24.0 {
         return Vec::new();
     }
-    let prepared = prepare_display_nodes(nodes);
+    let prepared = prepare_display_nodes(nodes, other_label);
     let total_weight: f64 = prepared
         .iter()
         .map(|(n, _)| (n.uncompressed_bytes.max(1)) as f64)
@@ -102,7 +107,7 @@ fn layout_squarified(nodes: &[TreemapNode], bounds: Size) -> Vec<TileRect> {
     }
 
     let total_area = (bounds.width as f64) * (bounds.height as f64);
-    let mut items: Vec<(TreemapNode, bool, f64)> = prepared
+    let items: Vec<(TreemapNode, bool, f64)> = prepared
         .into_iter()
         .map(|(n, is_other)| {
             let area = ((n.uncompressed_bytes.max(1) as f64) / total_weight) * total_area;
@@ -190,7 +195,6 @@ fn layout_squarified(nodes: &[TreemapNode], bounds: Size) -> Vec<TileRect> {
         cursor = row_end;
     }
 
-    let _ = &mut items;
     out
 }
 
@@ -204,7 +208,7 @@ impl canvas::Program<Message> for SpaceTreemapCanvas {
         bounds: Rectangle,
         cursor: mouse::Cursor,
     ) -> Option<Action<Message>> {
-        let tiles = layout_squarified(&self.nodes, bounds.size());
+        let tiles = layout_squarified(&self.nodes, bounds.size(), self.other_label);
         let hit = cursor.position_in(bounds).and_then(|pt| {
             tiles
                 .iter()
@@ -253,7 +257,7 @@ impl canvas::Program<Message> for SpaceTreemapCanvas {
         _cursor: mouse::Cursor,
     ) -> Vec<Geometry> {
         let mut frame = Frame::new(renderer, bounds.size());
-        let tiles = layout_squarified(&self.nodes, bounds.size());
+        let tiles = layout_squarified(&self.nodes, bounds.size(), self.other_label);
 
         for (idx, t) in tiles.iter().enumerate() {
             let node = &t.node;

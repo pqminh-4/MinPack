@@ -9,7 +9,10 @@ pub mod tar_fmt;
 pub mod zip_fmt;
 
 pub use modify::{ArchiveMutation, ModifyOptions, ModifyReport, modify_archive};
-pub use split::{BackingSource, SourceStream, detect_split_volumes, split_archive_file};
+pub use split::{
+    BackingSource, SourceStream, detect_split_volumes, split_archive_file,
+    split_archive_file_with_cancel,
+};
 
 use crate::encoding::{EncodingChoice, EncodingReport, decode_archive_paths};
 use crate::error::{CoreError, CoreResult};
@@ -144,7 +147,14 @@ pub fn detect_format(path: &Path) -> CoreResult<ArchiveFormat> {
 pub fn detect_format_from_source(source: &BackingSource) -> CoreResult<ArchiveFormat> {
     let mut stream = source.open_stream()?;
     let mut header = [0u8; 512];
-    let n = stream.read(&mut header)?;
+    let mut n = 0usize;
+    while n < header.len() {
+        let got = stream.read(&mut header[n..])?;
+        if got == 0 {
+            break;
+        }
+        n += got;
+    }
     let head = &header[..n];
 
     // MinPack Vault: "MPK2" (v2) or legacy "MPK1" (handled cleanly with UnsupportedVaultVersion)
@@ -366,12 +376,70 @@ impl OpenedArchive {
         Self::open_source(source, password, keyfile_path, encoding)
     }
 
+    pub fn open_with_options(
+        path: &Path,
+        password: Option<&[u8]>,
+        keyfile_path: Option<&Path>,
+        encoding: EncodingChoice,
+        allow_high_ratio: bool,
+    ) -> CoreResult<Self> {
+        let source = BackingSource::from_path(path)?;
+        Self::open_source_with_cancel(
+            source,
+            password,
+            keyfile_path,
+            encoding,
+            allow_high_ratio,
+            &CancelToken::new(),
+        )
+    }
+
+    pub fn open_with_cancel(
+        path: &Path,
+        password: Option<&[u8]>,
+        keyfile_path: Option<&Path>,
+        encoding: EncodingChoice,
+        allow_high_ratio: bool,
+        cancel: &CancelToken,
+    ) -> CoreResult<Self> {
+        let source = BackingSource::from_path(path)?;
+        Self::open_source_with_cancel(
+            source,
+            password,
+            keyfile_path,
+            encoding,
+            allow_high_ratio,
+            cancel,
+        )
+    }
+
     pub fn open_source(
         source: BackingSource,
         password: Option<&[u8]>,
         keyfile_path: Option<&Path>,
         encoding: EncodingChoice,
     ) -> CoreResult<Self> {
+        Self::open_source_with_cancel(
+            source,
+            password,
+            keyfile_path,
+            encoding,
+            false,
+            &CancelToken::new(),
+        )
+    }
+
+    pub fn open_source_with_cancel(
+        source: BackingSource,
+        password: Option<&[u8]>,
+        keyfile_path: Option<&Path>,
+        encoding: EncodingChoice,
+        allow_high_ratio: bool,
+        cancel: &CancelToken,
+    ) -> CoreResult<Self> {
+        if cancel.is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
         let format = detect_format_from_source(&source)?;
         let archive_size = source.total_len();
 
@@ -386,12 +454,22 @@ impl OpenedArchive {
             | ArchiveFormat::TarZst
             | ArchiveFormat::TarGz
             | ArchiveFormat::TarXz
-            | ArchiveFormat::TarBz2 => Box::new(tar_fmt::TarDriver::open_source(source, format)?),
+            | ArchiveFormat::TarBz2 => Box::new(tar_fmt::TarDriver::open_source_with_options(
+                source,
+                format,
+                allow_high_ratio,
+                cancel,
+            )?),
             ArchiveFormat::Gzip
             | ArchiveFormat::Zstd
             | ArchiveFormat::Xz
             | ArchiveFormat::Bzip2 => {
-                Box::new(single_fmt::SingleFileDriver::open_source(source, format)?)
+                Box::new(single_fmt::SingleFileDriver::open_source_with_options(
+                    source,
+                    format,
+                    allow_high_ratio,
+                    cancel,
+                )?)
             }
             ArchiveFormat::MpkVault => Box::new(mpk_fmt::MpkDriver::open_source(
                 source,
@@ -516,6 +594,14 @@ pub fn collect_input_files(
     inputs: &[PathBuf],
     skip_os_junk: bool,
 ) -> CoreResult<Vec<SourceFileItem>> {
+    collect_input_files_with_cancel(inputs, skip_os_junk, &CancelToken::new())
+}
+
+pub fn collect_input_files_with_cancel(
+    inputs: &[PathBuf],
+    skip_os_junk: bool,
+    cancel: &CancelToken,
+) -> CoreResult<Vec<SourceFileItem>> {
     use std::collections::HashSet;
     use std::path::Component;
     use unicode_normalization::UnicodeNormalization;
@@ -524,12 +610,14 @@ pub fn collect_input_files(
     let mut seen_rel: HashSet<String> = HashSet::new();
 
     for root in inputs {
+        if cancel.is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
         let long_root = to_windows_long_path(root);
-        let sym_meta = std::fs::symlink_metadata(&long_root)?;
-        if sym_meta.file_type().is_symlink() {
+        let meta = std::fs::symlink_metadata(&long_root)?;
+        if meta.file_type().is_symlink() {
             continue;
         }
-        let meta = std::fs::metadata(&long_root)?;
 
         if meta.is_file() {
             let base_name = root
@@ -555,6 +643,9 @@ pub fn collect_input_files(
                 root_name_opt.map(|name| disambiguate_rel_path(&name, true, &mut seen_rel));
 
             for entry in WalkDir::new(&long_root).follow_links(false) {
+                if cancel.is_cancelled() {
+                    return Err(CoreError::Cancelled);
+                }
                 let entry = entry.map_err(|e| CoreError::Other(e.to_string()))?;
                 if entry.file_type().is_symlink() {
                     continue;
@@ -694,6 +785,100 @@ pub(crate) fn drain_with_cancel<R: Read + ?Sized>(
     Ok(total)
 }
 
+/// Reader wrapper that aborts mid-stream immediately when `CancelToken` is set.
+pub(crate) struct CancelReader<'a, R: Read> {
+    inner: R,
+    cancel: &'a CancelToken,
+    cancelled: bool,
+}
+
+impl<'a, R: Read> CancelReader<'a, R> {
+    pub(crate) fn new(inner: R, cancel: &'a CancelToken) -> Self {
+        Self {
+            inner,
+            cancel,
+            cancelled: false,
+        }
+    }
+
+    pub(crate) fn was_cancelled(&self) -> bool {
+        self.cancelled
+    }
+}
+
+impl<R: Read> Read for CancelReader<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.cancel.is_cancelled() {
+            self.cancelled = true;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "cancelled",
+            ));
+        }
+        self.inner.read(buf)
+    }
+}
+
+/// Shared discard `Write` sink that aborts immediately when `CancelToken` is triggered
+/// while counting verified bytes.
+pub(crate) struct CancelSink<'a> {
+    pub cancel: &'a CancelToken,
+    pub written: u64,
+    pub cancelled: bool,
+}
+
+impl<'a> CancelSink<'a> {
+    pub(crate) fn new(cancel: &'a CancelToken) -> Self {
+        Self {
+            cancel,
+            written: 0,
+            cancelled: false,
+        }
+    }
+}
+
+impl std::io::Write for CancelSink<'_> {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if self.cancel.is_cancelled() {
+            self.cancelled = true;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "cancelled",
+            ));
+        }
+        self.written = self.written.saturating_add(data.len() as u64);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Maps MinPack's 1..=9 compression slider into Zstandard levels 1..=19.
+pub(crate) fn map_level_to_zstd(level: i32) -> i32 {
+    match level.clamp(1, 9) {
+        1 => 1,
+        2 => 2,
+        3 => 3,
+        4 => 5,
+        5 => 7,
+        6 => 10,
+        7 => 13,
+        8 => 16,
+        _ => 19,
+    }
+}
+
+/// Computes space savings percentage `(1 - out / in) * 100`.
+pub(crate) fn ratio_percent(input_bytes: u64, output_bytes: u64) -> f32 {
+    if input_bytes > 0 {
+        (1.0 - (output_bytes as f64 / input_bytes as f64)) as f32 * 100.0
+    } else {
+        0.0
+    }
+}
+
 /// Creates a new archive in the requested format using multi-core acceleration.
 /// If `opts.split_size_bytes` is set, splits the resulting archive into `.001`, `.002`, ... volumes.
 pub fn create_archive(
@@ -704,11 +889,25 @@ pub fn create_archive(
     progress: &dyn ProgressSink,
     cancel: &CancelToken,
 ) -> CoreResult<CompressReport> {
+    // Fail fast BEFORE compressing if split size is invalid
+    if let Some(vol_size) = opts.split_size_bytes
+        && vol_size < split::MIN_SPLIT_VOLUME_BYTES
+    {
+        return Err(CoreError::Other(format!(
+            "Split volume size must be at least {} bytes",
+            split::MIN_SPLIT_VOLUME_BYTES
+        )));
+    }
+
     let mut report = match opts.format {
         CreateFormat::Zip | CreateFormat::ZipZstd => {
             zip_fmt::create_zip_archive(inputs, output_path, opts, task_id, progress, cancel)?
         }
-        CreateFormat::TarZst | CreateFormat::TarGz | CreateFormat::TarXz => {
+        CreateFormat::Tar
+        | CreateFormat::TarZst
+        | CreateFormat::TarGz
+        | CreateFormat::TarXz
+        | CreateFormat::TarBz2 => {
             tar_fmt::create_tar_archive(inputs, output_path, opts, task_id, progress, cancel)?
         }
         CreateFormat::SevenZ => {
@@ -720,7 +919,7 @@ pub fn create_archive(
     };
 
     if let Some(vol_size) = opts.split_size_bytes {
-        let vols = split_archive_file(output_path, vol_size)?;
+        let vols = split_archive_file_with_cancel(output_path, vol_size, cancel)?;
         if let Some(first) = vols.first() {
             report.output_path = first.to_string_lossy().into_owned();
         }

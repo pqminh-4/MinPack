@@ -6,7 +6,7 @@
 use crate::canvas::telemetry::CompositionBar;
 use crate::i18n::tr;
 use crate::message::{Message, PaneSlot};
-use crate::state::MinPackApp;
+use crate::state::{MinPackApp, ThumbEntry};
 use crate::theme::{
     format_bytes, row_button, surface_style, workstation_pane_style, workstation_subcard_style,
 };
@@ -64,7 +64,7 @@ pub fn view_porcelain<'a>(app: &'a MinPackApp) -> Element<'a, Message> {
 
     let comp_strip = container(
         canvas(CompositionBar {
-            stats: tab.archive.vfs.category_breakdown(app.hide_junk),
+            stats: tab.analytics.categories(app.hide_junk).to_vec(),
             active_filter: app.category_filter,
             palette: p,
         })
@@ -98,15 +98,25 @@ pub fn view_porcelain<'a>(app: &'a MinPackApp) -> Element<'a, Message> {
         for item in media_entries {
             let selected = tab.selection.is_selected(&item.path);
             let key = (tab.path.clone(), item.path.clone());
-            let thumb_widget: Element<'a, Message> = if let Some(handle) = app.thumbnails.get(&key)
-            {
-                image(handle.clone())
+            let thumb_widget: Element<'a, Message> = match app.thumbnails.get(&key) {
+                Some(ThumbEntry::Ready(handle)) => image(handle.clone())
                     .width(Length::Fixed(78.0))
                     .height(Length::Fixed(52.0))
                     .content_fit(ContentFit::Cover)
-                    .into()
-            } else {
-                container(
+                    .into(),
+                Some(ThumbEntry::Failed) => container(
+                    text(t.thumb_unavailable)
+                        .size(9.5)
+                        .font(MONO_MEDIUM)
+                        .color(st.text_muted),
+                )
+                .width(Length::Fixed(78.0))
+                .height(Length::Fixed(52.0))
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center)
+                .style(surface_style(p.input_bg, st.border_hairline, 6.0))
+                .into(),
+                None => container(
                     text("RAM…")
                         .size(9.5)
                         .font(MONO_MEDIUM)
@@ -117,7 +127,7 @@ pub fn view_porcelain<'a>(app: &'a MinPackApp) -> Element<'a, Message> {
                 .align_x(Alignment::Center)
                 .align_y(Alignment::Center)
                 .style(surface_style(p.input_bg, st.border_hairline, 6.0))
-                .into()
+                .into(),
             };
 
             let short_name = if item.name.chars().count() > 12 {

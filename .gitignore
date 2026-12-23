@@ -1,4 +1,5 @@
 /target
+/dist-release/
 *.log
 *.key
 *.pem

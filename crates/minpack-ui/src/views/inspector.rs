@@ -25,7 +25,6 @@ use minpack_core::{ArchiveFormat, CreateFormat, VfsItem};
 use minstudio_ui::fonts::{DISPLAY_SEMIBOLD, MONO_BOLD, MONO_MEDIUM, UI_MEDIUM, UI_SEMIBOLD};
 use minstudio_ui::theme::badge_pill_style;
 use minstudio_ui::widgets::h_divider;
-use std::collections::BTreeMap;
 
 /// Renders the Right Telemetry & Crypto Inspector pane (placed inside `workstation_split_frame`).
 pub fn view_workstation_inspector<'a>(app: &'a MinPackApp) -> Element<'a, Message> {
@@ -63,6 +62,10 @@ fn view_archive_inspector<'a>(app: &'a MinPackApp) -> Element<'a, Message> {
             .size(10.0)
             .color(st.text_muted),
         space::horizontal(),
+        button(text(t.properties_btn).font(MONO_MEDIUM).size(9.2))
+            .padding(Padding::from([2, 7]))
+            .style(ghost_button(p, 999.0))
+            .on_press(Message::OpenPropertiesForArchive),
         container(
             text(enc_badge_label)
                 .font(MONO_MEDIUM)
@@ -88,8 +91,8 @@ fn view_archive_inspector<'a>(app: &'a MinPackApp) -> Element<'a, Message> {
         0.0
     };
 
-    // Collect top codec methods present in archive entries
-    let codec_counts = summarize_codecs(&tab.archive.vfs.nodes, format);
+    // Cached codec counts (zero per-frame VFS scan!)
+    let codec_counts = &tab.analytics.codecs;
     let mut codec_row = row![].spacing(5).align_y(Alignment::Center);
     for (codec_name, count) in codec_counts.iter().take(3) {
         let chip_col = codec_accent(codec_name, st);
@@ -176,7 +179,7 @@ fn view_archive_inspector<'a>(app: &'a MinPackApp) -> Element<'a, Message> {
                 .spacing(2)
                 .width(Length::Fill),
                 canvas(SunburstChart {
-                    stats: tab.archive.vfs.category_breakdown(app.hide_junk),
+                    stats: tab.analytics.categories(app.hide_junk).to_vec(),
                     savings_percent: summary.ratio_percent,
                     saved_label: t.saved_label,
                     active_filter: app.category_filter,
@@ -246,7 +249,11 @@ fn view_archive_inspector<'a>(app: &'a MinPackApp) -> Element<'a, Message> {
         } else {
             (
                 t.verify_failed_badge.to_string(),
-                format!("{} errors", rep.failures.len()),
+                if is_vi {
+                    format!("{} lỗi", rep.failures.len())
+                } else {
+                    format!("{} errors", rep.failures.len())
+                },
                 st.danger_text,
                 st.danger_bg,
             )
@@ -255,8 +262,9 @@ fn view_archive_inspector<'a>(app: &'a MinPackApp) -> Element<'a, Message> {
         (
             "Argon2id + AES-256-GCM".to_string(),
             format!(
-                "{} • {total_chunks} AEAD chunks",
-                enc_summary.unwrap_or_else(|| ".mpk v2 Vault".to_string())
+                "{} • {total_chunks} {}",
+                enc_summary.unwrap_or_else(|| ".mpk v2 Vault".to_string()),
+                if is_vi { "khối AEAD" } else { "AEAD chunks" }
             ),
             st.warn_text,
             st.warn_bg,
@@ -282,25 +290,17 @@ fn view_archive_inspector<'a>(app: &'a MinPackApp) -> Element<'a, Message> {
     };
 
     let verify_action_btn: Element<'a, Message> = if tab.verified_report.is_some() {
-        button(
-            text(if is_vi { "Báo cáo" } else { "Report" })
-                .font(MONO_MEDIUM)
-                .size(9.5),
-        )
-        .padding(Padding::from([3, 8]))
-        .style(ghost_button(p, 999.0))
-        .on_press(Message::OpenVerifyReportModal)
-        .into()
+        button(text(t.report_btn).font(MONO_MEDIUM).size(9.5))
+            .padding(Padding::from([3, 8]))
+            .style(ghost_button(p, 999.0))
+            .on_press(Message::OpenVerifyReportModal)
+            .into()
     } else {
-        button(
-            text(if is_vi { "Kiểm tra" } else { "Verify" })
-                .font(MONO_MEDIUM)
-                .size(9.5),
-        )
-        .padding(Padding::from([3, 8]))
-        .style(ghost_button(p, 999.0))
-        .on_press_maybe((!busy).then_some(Message::VerifyIntegrity))
-        .into()
+        button(text(t.verify_short_btn).font(MONO_MEDIUM).size(9.5))
+            .padding(Padding::from([3, 8]))
+            .style(ghost_button(p, 999.0))
+            .on_press_maybe((!busy).then_some(Message::VerifyIntegrity))
+            .into()
     };
 
     let crypto_card = container(
@@ -324,12 +324,12 @@ fn view_archive_inspector<'a>(app: &'a MinPackApp) -> Element<'a, Message> {
     .width(Length::Fill)
     .style(surface_style(sec_bg, with_alpha(sec_col, 0.38), 11.0));
 
-    // 3. Selected Item Metadata & BLAKE3 / CRC32 Checksum Readout
+    // 3. Selected Item Metadata & BLAKE3 / CRC32 Checksum Readout (O(1) path lookup!)
     let selected_item: Option<&VfsItem> = tab
         .selection
         .primary
         .as_deref()
-        .and_then(|path| tab.archive.vfs.nodes.iter().find(|n| n.path == path));
+        .and_then(|path| tab.archive.vfs.get_by_path(path));
 
     let blake3_opt: Option<&str> = match &app.preview {
         PreviewState::Code { blake3_short, .. } | PreviewState::Hex { blake3_short, .. } => {
@@ -428,10 +428,17 @@ fn view_archive_inspector<'a>(app: &'a MinPackApp) -> Element<'a, Message> {
                         .size(9.8)
                         .color(st.ok_text),
                     space::horizontal(),
+                    button(text(t.properties_btn).font(MONO_MEDIUM).size(9.3))
+                        .padding(Padding::from([2, 7]))
+                        .style(ghost_button(p, 999.0))
+                        .on_press(Message::OpenPropertiesForEntry {
+                            slot: PaneSlot::Primary,
+                            path: item.path.clone(),
+                        }),
                     if let Some(ref hash_val) = copyable_hash {
                         Element::from(
-                            button(text(t.ws_copy_hash).font(MONO_MEDIUM).size(9.5))
-                                .padding(Padding::from([2, 8]))
+                            button(text(t.ws_copy_hash).font(MONO_MEDIUM).size(9.3))
+                                .padding(Padding::from([2, 7]))
                                 .style(ghost_button(p, 999.0))
                                 .on_press(Message::CopyHashToClipboard(hash_val.clone())),
                         )
@@ -439,7 +446,7 @@ fn view_archive_inspector<'a>(app: &'a MinPackApp) -> Element<'a, Message> {
                         Element::from(space::horizontal().width(0))
                     },
                 ]
-                .spacing(6)
+                .spacing(5)
                 .align_y(Alignment::Center),
             ]
             .spacing(4);
@@ -704,29 +711,6 @@ fn view_welcome_inspector<'a>(app: &'a MinPackApp) -> Element<'a, Message> {
     .spacing(9)
     .height(Length::Fill)
     .into()
-}
-
-fn summarize_codecs(nodes: &[VfsItem], format: ArchiveFormat) -> Vec<(String, usize)> {
-    let mut map: BTreeMap<String, usize> = BTreeMap::new();
-    for n in nodes.iter().filter(|n| !n.is_dir) {
-        let key = if n.method.trim().is_empty() {
-            match format {
-                ArchiveFormat::MpkVault => "AEAD+Zstd".to_string(),
-                ArchiveFormat::SevenZ => "LZMA2".to_string(),
-                ArchiveFormat::TarZst | ArchiveFormat::Zstd => "ZSTD".to_string(),
-                ArchiveFormat::TarXz | ArchiveFormat::Xz => "XZ/LZMA".to_string(),
-                ArchiveFormat::TarGz | ArchiveFormat::Gzip => "Deflate".to_string(),
-                ArchiveFormat::Rar => "RAR".to_string(),
-                _ => format.display_name().to_string(),
-            }
-        } else {
-            n.method.trim().to_string()
-        };
-        *map.entry(key).or_insert(0) += 1;
-    }
-    let mut list: Vec<(String, usize)> = map.into_iter().collect();
-    list.sort_by_key(|a| std::cmp::Reverse(a.1));
-    list
 }
 
 fn codec_accent(name: &str, st: minstudio_ui::StudioTheme) -> Color {

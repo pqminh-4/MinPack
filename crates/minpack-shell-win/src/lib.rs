@@ -16,55 +16,115 @@
 
 use std::path::{Path, PathBuf};
 
-pub const MINPACK_SHELL_CLSID_STR: &str = "{8F4B9E21-7D3A-4C6B-A2E1-95D4C8F10226}";
-
-pub fn shell_extension_version() -> &'static str {
-    env!("CARGO_PKG_VERSION")
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UiLang {
     En,
     Vi,
 }
 
-/// Fast zero-dependency extractor for `"language": "vi" | "en"` from `settings.json`.
+/// Zero-dependency top-level JSON field extractor for `"language": "vi" | "en"` in `settings.json`.
+/// Properly skips string contents & nested arrays/objects so `"language"` inside `recentArchives`
+/// paths can never fool detection.
 pub fn parse_settings_language_json(raw: &str) -> Option<UiLang> {
-    let idx = raw.find("\"language\"")?;
-    let rest = &raw[idx + "\"language\"".len()..];
-    let colon = rest.find(':')?;
-    let after_colon = rest[colon + 1..].trim_start();
-    if after_colon.starts_with("\"vi\"") || after_colon.starts_with("\"VI\"") {
-        Some(UiLang::Vi)
-    } else if after_colon.starts_with("\"en\"") || after_colon.starts_with("\"EN\"") {
-        Some(UiLang::En)
-    } else {
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    let mut depth = 0i32;
+
+    let read_json_string = |idx: &mut usize| -> Option<String> {
+        if bytes.get(*idx) != Some(&b'"') {
+            return None;
+        }
+        *idx += 1;
+        let mut out = String::new();
+        while *idx < bytes.len() {
+            let b = bytes[*idx];
+            if b == b'\\' {
+                *idx += 2;
+                continue;
+            }
+            if b == b'"' {
+                *idx += 1;
+                return Some(out);
+            }
+            let ch = raw[*idx..].chars().next()?;
+            out.push(ch);
+            *idx += ch.len_utf8();
+        }
         None
+    };
+
+    while i < bytes.len() {
+        match bytes[i] {
+            b'{' | b'[' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' | b']' => {
+                depth -= 1;
+                i += 1;
+            }
+            b'"' => {
+                let s = read_json_string(&mut i)?;
+                if depth == 1 && s == "language" {
+                    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                        i += 1;
+                    }
+                    if bytes.get(i) == Some(&b':') {
+                        i += 1;
+                        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                            i += 1;
+                        }
+                        if let Some(val) = read_json_string(&mut i) {
+                            let lower = val.trim().to_ascii_lowercase();
+                            if lower == "vi" {
+                                return Some(UiLang::Vi);
+                            }
+                            if lower == "en" {
+                                return Some(UiLang::En);
+                            }
+                        }
+                    }
+                }
+            }
+            _ => i += 1,
+        }
     }
+    None
 }
 
-/// Returns true if `path` looks like a supported MinPack archive (including multi-volume `.001`/`.part1.rar`).
+/// Returns true if `path` looks like a supported MinPack archive (including multi-volume `.001`..`.999`, `.r00`, `.part1.rar`).
 pub fn is_supported_archive_path(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
         return false;
     };
     let lower = name.to_ascii_lowercase();
-    for compound in [
-        ".tar.gz", ".tar.zst", ".tar.xz", ".tar.bz2", ".zip.001", ".7z.001", ".mpk.001",
-    ] {
-        if lower.ends_with(compound) {
+    // Strip trailing 3-digit split volume suffix (`.001`..`.999`) for inner extension check
+    let check_name = if let Some((prefix, ext)) = lower.rsplit_once('.')
+        && ext.len() == 3
+        && ext.bytes().all(|b| b.is_ascii_digit())
+        && !prefix.is_empty()
+    {
+        prefix
+    } else {
+        lower.as_str()
+    };
+    for compound in [".tar.gz", ".tar.zst", ".tar.xz", ".tar.bz2"] {
+        if check_name.ends_with(compound) {
             return true;
         }
     }
-    if lower.ends_with(".rar") {
-        return true;
-    }
-    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+    let Some((_, ext_lower)) = check_name.rsplit_once('.') else {
         return false;
     };
-    let ext_lower = ext.to_ascii_lowercase();
+    // Legacy RAR split volumes `.r00`..`.r99`
+    if ext_lower.len() == 3
+        && ext_lower.starts_with('r')
+        && ext_lower.as_bytes()[1..].iter().all(|b| b.is_ascii_digit())
+    {
+        return true;
+    }
     matches!(
-        ext_lower.as_str(),
+        ext_lower,
         "mpk"
             | "zip"
             | "7z"
@@ -80,6 +140,11 @@ pub fn is_supported_archive_path(path: &Path) -> bool {
             | "xz"
             | "bz2"
             | "iso"
+            | "udf"
+            | "jar"
+            | "apk"
+            | "cbz"
+            | "cbr"
     )
 }
 
@@ -144,25 +209,71 @@ pub fn archive_stem_display(path: &Path) -> String {
     }
 }
 
+fn to_long_fs_path(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        let s = path.to_string_lossy();
+        if !s.starts_with(r"\\?\")
+            && !s.starts_with(r"\\.\")
+            && path.is_absolute()
+            && path.as_os_str().encode_wide().count() >= 240
+        {
+            let norm = s.replace('/', "\\");
+            if let Some(unc) = norm.strip_prefix(r"\\") {
+                return PathBuf::from(format!(r"\\?\UNC\{unc}"));
+            }
+            return PathBuf::from(format!(r"\\?\{norm}"));
+        }
+    }
+    path.to_path_buf()
+}
+
 /// Computes a collision-free output archive path that never overwrites an existing file
-/// or truncates one of the input paths (handles multi-selection, folders with dots, and drive roots).
+/// or truncates/self-includes one of the input paths (handles multi-selection, folders with dots,
+/// Unicode/Vietnamese casing, >260-char paths, and drive roots like `D:\`).
 pub fn default_archive_output(paths: &[PathBuf], ext: &str) -> PathBuf {
     let Some(first) = paths.first() else {
         return PathBuf::from(format!("Archive.{ext}"));
     };
 
-    let parent = first
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(first);
+    let first_long = to_long_fs_path(first);
+    let first_is_dir = first_long.is_dir();
 
-    let base_name = if paths.len() > 1 {
+    // If `first` is a drive root (parent is None or empty), writing inside `first` would cause
+    // recursive self-inclusion; redirect to user's Desktop or temp directory instead!
+    let is_drive_root = first.parent().is_none_or(|p| p.as_os_str().is_empty());
+    let parent: PathBuf = if is_drive_root {
+        std::env::var_os("USERPROFILE")
+            .map(|u| PathBuf::from(u).join("Desktop"))
+            .filter(|d| d.is_dir())
+            .unwrap_or_else(std::env::temp_dir)
+    } else {
+        first
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| first.clone())
+    };
+
+    let base_name = if is_drive_root {
+        let drive_letter: String = first
+            .to_string_lossy()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .collect();
+        if drive_letter.is_empty() {
+            "Drive_Archive".to_string()
+        } else {
+            format!("Drive_{drive_letter}")
+        }
+    } else if paths.len() > 1 {
         parent
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| "Archive".to_string())
-    } else if first.is_dir() {
+    } else if first_is_dir {
         first
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -177,24 +288,28 @@ pub fn default_archive_output(paths: &[PathBuf], ext: &str) -> PathBuf {
     };
 
     let collides_with_input = |candidate: &Path| -> bool {
-        let cand_lower = candidate.to_string_lossy().to_ascii_lowercase();
+        let cand_lower = candidate.to_string_lossy().to_lowercase();
         paths
             .iter()
-            .any(|p| p.to_string_lossy().to_ascii_lowercase() == cand_lower)
+            .any(|p| p.to_string_lossy().to_lowercase() == cand_lower)
     };
 
     let first_candidate = parent.join(format!("{base_name}.{ext}"));
-    if !first_candidate.exists() && !collides_with_input(&first_candidate) {
+    if !to_long_fs_path(&first_candidate).exists() && !collides_with_input(&first_candidate) {
         return first_candidate;
     }
 
     for n in 2u32..=9999 {
         let candidate = parent.join(format!("{base_name} ({n}).{ext}"));
-        if !candidate.exists() && !collides_with_input(&candidate) {
+        if !to_long_fs_path(&candidate).exists() && !collides_with_input(&candidate) {
             return candidate;
         }
     }
-    parent.join(format!("{base_name} (new).{ext}"))
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    parent.join(format!("{base_name} ({ts}).{ext}"))
 }
 
 #[cfg(windows)]
@@ -203,13 +318,17 @@ mod win_com {
         UiLang, archive_stem_display, default_archive_output, is_supported_archive_path,
         is_zip_path, parse_settings_language_json,
     };
-    use std::ffi::c_void;
+    use std::ffi::{OsString, c_void};
+    use std::os::windows::ffi::OsStringExt;
     use std::os::windows::process::CommandExt;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::path::PathBuf;
     use std::process::Command;
+    use std::sync::Mutex;
     use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
+    use std::time::{Duration, Instant};
     use windows::Win32::Foundation::{
-        BOOL, CLASS_E_CLASSNOTAVAILABLE, CLASS_E_NOAGGREGATION, E_INVALIDARG, E_NOTIMPL,
+        BOOL, CLASS_E_CLASSNOTAVAILABLE, CLASS_E_NOAGGREGATION, E_FAIL, E_INVALIDARG, E_NOTIMPL,
         E_OUTOFMEMORY, E_POINTER, HINSTANCE, HMODULE, MAX_PATH, S_FALSE, S_OK,
     };
     use windows::Win32::Globalization::GetUserDefaultUILanguage;
@@ -267,7 +386,24 @@ mod win_com {
         }
     }
 
+    static LANG_CACHE: Mutex<Option<(Instant, UiLang)>> = Mutex::new(None);
+
     fn detect_ui_lang() -> UiLang {
+        // Cache for 2 seconds so Explorer's UI thread never reads settings.json 11x per right-click
+        if let Ok(guard) = LANG_CACHE.lock()
+            && let Some((ts, cached)) = *guard
+            && ts.elapsed() < Duration::from_secs(2)
+        {
+            return cached;
+        }
+        let resolved = detect_ui_lang_uncached();
+        if let Ok(mut guard) = LANG_CACHE.lock() {
+            *guard = Some((Instant::now(), resolved));
+        }
+        resolved
+    }
+
+    fn detect_ui_lang_uncached() -> UiLang {
         if let Some(appdata) = std::env::var_os("APPDATA") {
             let settings_path = PathBuf::from(appdata).join("MinPack").join("settings.json");
             if let Ok(raw) = std::fs::read_to_string(settings_path)
@@ -628,7 +764,7 @@ mod win_com {
                 return None;
             }
             if len < cap {
-                let p = PathBuf::from(String::from_utf16_lossy(&buf[..len]));
+                let p = PathBuf::from(OsString::from_wide(&buf[..len]));
                 return p.parent().map(|d| d.to_path_buf());
             }
             if cap >= 32_768 {
@@ -651,10 +787,13 @@ mod win_com {
         Ok(PWSTR(ptr))
     }
 
-    fn extract_shell_paths(items: Option<&IShellItemArray>) -> Vec<PathBuf> {
+    /// Returns `(filesystem_paths, raw_item_count)` using lossless UTF-16 `OsString::from_wide`.
+    /// Distinguishes genuine background clicks (`raw_item_count == 0`) from virtual items like
+    /// "This PC" / Recycle Bin (`raw_item_count > 0 && filesystem_paths.is_empty()`).
+    fn extract_shell_paths(items: Option<&IShellItemArray>) -> (Vec<PathBuf>, u32) {
         let mut out = Vec::new();
         let Some(arr) = items else {
-            return out;
+            return (out, 0);
         };
         let count = unsafe { arr.GetCount().unwrap_or(0) };
         for i in 0..count {
@@ -662,19 +801,27 @@ mod win_com {
                 && let Ok(pwstr) = unsafe { item.GetDisplayName(SIGDN_FILESYSPATH) }
             {
                 let guard = CoTaskMemStr(pwstr);
-                if let Ok(s) = unsafe { guard.0.to_string() }
-                    && !s.is_empty()
-                {
-                    out.push(PathBuf::from(s));
+                let slice = unsafe { guard.0.as_wide() };
+                if !slice.is_empty() {
+                    out.push(PathBuf::from(OsString::from_wide(slice)));
                 }
             }
         }
-        out
+        (out, count)
     }
 
     fn icon_resource_string() -> WinResult<PWSTR> {
         let dir = dll_directory().ok_or_else(|| WinError::from(E_NOTIMPL))?;
-        let icon = format!("{},0", dir.join("MinPack.exe").display());
+        let exe = dir.join("MinPack.exe");
+        if !exe.is_file() {
+            return Err(E_NOTIMPL.into());
+        }
+        let raw = exe.display().to_string();
+        let icon = if raw.contains(',') {
+            format!("\"{raw}\",0")
+        } else {
+            format!("{raw},0")
+        };
         alloc_com_wstr(&icon)
     }
 
@@ -686,13 +833,17 @@ mod win_com {
 
     impl IExplorerCommand_Impl for MinPackSubCommand_Impl {
         fn GetTitle(&self, psiitemarray: Option<&IShellItemArray>) -> WinResult<PWSTR> {
-            let paths = extract_shell_paths(psiitemarray);
-            let title = self.action.title(&paths, detect_ui_lang());
-            alloc_com_wstr(&title)
+            catch_unwind(AssertUnwindSafe(|| {
+                let (paths, _) = extract_shell_paths(psiitemarray);
+                let title = self.action.title(&paths, detect_ui_lang());
+                alloc_com_wstr(&title)
+            }))
+            .unwrap_or_else(|_| Err(E_FAIL.into()))
         }
 
         fn GetIcon(&self, _psiitemarray: Option<&IShellItemArray>) -> WinResult<PWSTR> {
-            icon_resource_string()
+            catch_unwind(AssertUnwindSafe(icon_resource_string))
+                .unwrap_or_else(|_| Err(E_FAIL.into()))
         }
 
         fn GetToolTip(&self, _psiitemarray: Option<&IShellItemArray>) -> WinResult<PWSTR> {
@@ -708,8 +859,14 @@ mod win_com {
             psiitemarray: Option<&IShellItemArray>,
             _foktobeslow: BOOL,
         ) -> WinResult<u32> {
-            let paths = extract_shell_paths(psiitemarray);
-            Ok(self.action.state_for(&paths))
+            catch_unwind(AssertUnwindSafe(|| {
+                let (paths, raw_count) = extract_shell_paths(psiitemarray);
+                if raw_count > 0 && paths.is_empty() {
+                    return Ok(ECS_HIDDEN.0 as u32);
+                }
+                Ok(self.action.state_for(&paths))
+            }))
+            .unwrap_or_else(|_| Err(E_FAIL.into()))
         }
 
         fn Invoke(
@@ -717,9 +874,15 @@ mod win_com {
             psiitemarray: Option<&IShellItemArray>,
             _pbc: Option<&IBindCtx>,
         ) -> WinResult<()> {
-            let paths = extract_shell_paths(psiitemarray);
-            self.action.execute(&paths);
-            Ok(())
+            catch_unwind(AssertUnwindSafe(|| {
+                let (paths, raw_count) = extract_shell_paths(psiitemarray);
+                if raw_count > 0 && paths.is_empty() {
+                    return Ok(());
+                }
+                self.action.execute(&paths);
+                Ok(())
+            }))
+            .unwrap_or_else(|_| Err(E_FAIL.into()))
         }
 
         fn GetFlags(&self) -> WinResult<u32> {
@@ -745,66 +908,72 @@ mod win_com {
             puco: *mut Option<IExplorerCommand>,
             pceltfetched: *mut u32,
         ) -> HRESULT {
-            if puco.is_null() {
-                return E_POINTER;
-            }
-            if celt > 1 && pceltfetched.is_null() {
-                return E_INVALIDARG;
-            }
-            if !pceltfetched.is_null() {
-                unsafe {
-                    *pceltfetched = 0;
+            catch_unwind(AssertUnwindSafe(|| {
+                if puco.is_null() {
+                    return E_POINTER;
                 }
-            }
-            let total = self.commands.len() as u32;
-            let mut fetched = 0u32;
-            while fetched < celt {
-                let prev = self
-                    .cursor
-                    .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                        if cur < total { Some(cur + 1) } else { None }
-                    });
-                let Ok(idx) = prev else {
-                    break;
-                };
-                // CRITICAL: `puco` points to uninitialized caller memory — MUST use ptr::write,
-                // never `*puco.add(...) = ...` (which would drop uninitialized garbage!).
-                unsafe {
-                    std::ptr::write(
-                        puco.add(fetched as usize),
-                        Some(self.commands[idx as usize].clone()),
-                    );
+                if celt > 1 && pceltfetched.is_null() {
+                    return E_INVALIDARG;
                 }
-                fetched += 1;
-            }
-            if !pceltfetched.is_null() {
-                unsafe {
-                    *pceltfetched = fetched;
+                if !pceltfetched.is_null() {
+                    unsafe {
+                        *pceltfetched = 0;
+                    }
                 }
-            }
-            if fetched == celt { S_OK } else { S_FALSE }
+                let total = self.commands.len() as u32;
+                let mut fetched = 0u32;
+                while fetched < celt {
+                    let prev = self
+                        .cursor
+                        .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                            if cur < total { Some(cur + 1) } else { None }
+                        });
+                    let Ok(idx) = prev else {
+                        break;
+                    };
+                    // CRITICAL: `puco` points to uninitialized caller memory — MUST use ptr::write,
+                    // never `*puco.add(...) = ...` (which would drop uninitialized garbage!).
+                    unsafe {
+                        std::ptr::write(
+                            puco.add(fetched as usize),
+                            Some(self.commands[idx as usize].clone()),
+                        );
+                    }
+                    fetched += 1;
+                }
+                if !pceltfetched.is_null() {
+                    unsafe {
+                        *pceltfetched = fetched;
+                    }
+                }
+                if fetched == celt { S_OK } else { S_FALSE }
+            }))
+            .unwrap_or(E_FAIL)
         }
 
         fn Skip(&self, celt: u32) -> WinResult<()> {
-            let total = self.commands.len() as u32;
-            let mut skipped_all = true;
-            let _ = self
-                .cursor
-                .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                    let target = cur.saturating_add(celt);
-                    if target > total {
-                        skipped_all = false;
-                        Some(total)
-                    } else {
-                        skipped_all = true;
-                        Some(target)
-                    }
-                });
-            if skipped_all {
-                Ok(())
-            } else {
-                Err(WinError::from_hresult(S_FALSE))
-            }
+            catch_unwind(AssertUnwindSafe(|| {
+                let total = self.commands.len() as u32;
+                let mut skipped_all = true;
+                let _ = self
+                    .cursor
+                    .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                        let target = cur.saturating_add(celt);
+                        if target > total {
+                            skipped_all = false;
+                            Some(total)
+                        } else {
+                            skipped_all = true;
+                            Some(target)
+                        }
+                    });
+                if skipped_all {
+                    Ok(())
+                } else {
+                    Err(WinError::from_hresult(S_FALSE))
+                }
+            }))
+            .unwrap_or_else(|_| Err(E_FAIL.into()))
         }
 
         fn Reset(&self) -> WinResult<()> {
@@ -813,12 +982,15 @@ mod win_com {
         }
 
         fn Clone(&self) -> WinResult<IEnumExplorerCommand> {
-            let cloned = MinPackSubCommandEnum {
-                commands: self.commands.clone(),
-                cursor: AtomicU32::new(self.cursor.load(Ordering::Acquire)),
-                _guard: ActiveObjectGuard::new(),
-            };
-            Ok(cloned.into())
+            catch_unwind(AssertUnwindSafe(|| {
+                let cloned = MinPackSubCommandEnum {
+                    commands: self.commands.clone(),
+                    cursor: AtomicU32::new(self.cursor.load(Ordering::Acquire)),
+                    _guard: ActiveObjectGuard::new(),
+                };
+                Ok(cloned.into())
+            }))
+            .unwrap_or_else(|_| Err(E_FAIL.into()))
         }
     }
 
@@ -829,19 +1001,24 @@ mod win_com {
 
     impl IExplorerCommand_Impl for MinPackRootCommand_Impl {
         fn GetTitle(&self, _psiitemarray: Option<&IShellItemArray>) -> WinResult<PWSTR> {
-            alloc_com_wstr("MinPack")
+            catch_unwind(AssertUnwindSafe(|| alloc_com_wstr("MinPack")))
+                .unwrap_or_else(|_| Err(E_FAIL.into()))
         }
 
         fn GetIcon(&self, _psiitemarray: Option<&IShellItemArray>) -> WinResult<PWSTR> {
-            icon_resource_string()
+            catch_unwind(AssertUnwindSafe(icon_resource_string))
+                .unwrap_or_else(|_| Err(E_FAIL.into()))
         }
 
         fn GetToolTip(&self, _psiitemarray: Option<&IShellItemArray>) -> WinResult<PWSTR> {
-            let tip = match detect_ui_lang() {
-                UiLang::Vi => "Trình nén & bảo mật Rust đa nhân hiện đại",
-                UiLang::En => "Modern Multi-Core Rust Archiver",
-            };
-            alloc_com_wstr(tip)
+            catch_unwind(AssertUnwindSafe(|| {
+                let tip = match detect_ui_lang() {
+                    UiLang::Vi => "Trình nén & bảo mật Rust đa nhân hiện đại",
+                    UiLang::En => "Modern Multi-Core Rust Archiver",
+                };
+                alloc_com_wstr(tip)
+            }))
+            .unwrap_or_else(|_| Err(E_FAIL.into()))
         }
 
         fn GetCanonicalName(&self) -> WinResult<GUID> {
@@ -850,10 +1027,18 @@ mod win_com {
 
         fn GetState(
             &self,
-            _psiitemarray: Option<&IShellItemArray>,
+            psiitemarray: Option<&IShellItemArray>,
             _foktobeslow: BOOL,
         ) -> WinResult<u32> {
-            Ok(ECS_ENABLED.0 as u32)
+            catch_unwind(AssertUnwindSafe(|| {
+                let (paths, raw_count) = extract_shell_paths(psiitemarray);
+                if raw_count > 0 && paths.is_empty() {
+                    // Virtual items like "This PC" / Recycle Bin have no filesystem paths
+                    return Ok(ECS_HIDDEN.0 as u32);
+                }
+                Ok(ECS_ENABLED.0 as u32)
+            }))
+            .unwrap_or_else(|_| Err(E_FAIL.into()))
         }
 
         fn Invoke(
@@ -861,9 +1046,15 @@ mod win_com {
             psiitemarray: Option<&IShellItemArray>,
             _pbc: Option<&IBindCtx>,
         ) -> WinResult<()> {
-            let paths = extract_shell_paths(psiitemarray);
-            SubAction::OpenGui.execute(&paths);
-            Ok(())
+            catch_unwind(AssertUnwindSafe(|| {
+                let (paths, raw_count) = extract_shell_paths(psiitemarray);
+                if raw_count > 0 && paths.is_empty() {
+                    return Ok(());
+                }
+                SubAction::OpenGui.execute(&paths);
+                Ok(())
+            }))
+            .unwrap_or_else(|_| Err(E_FAIL.into()))
         }
 
         fn GetFlags(&self) -> WinResult<u32> {
@@ -871,22 +1062,25 @@ mod win_com {
         }
 
         fn EnumSubCommands(&self) -> WinResult<IEnumExplorerCommand> {
-            let subs: Vec<IExplorerCommand> = SubAction::ALL
-                .into_iter()
-                .map(|action| {
-                    IExplorerCommand::from(MinPackSubCommand {
-                        action,
-                        _guard: ActiveObjectGuard::new(),
+            catch_unwind(AssertUnwindSafe(|| {
+                let subs: Vec<IExplorerCommand> = SubAction::ALL
+                    .into_iter()
+                    .map(|action| {
+                        IExplorerCommand::from(MinPackSubCommand {
+                            action,
+                            _guard: ActiveObjectGuard::new(),
+                        })
                     })
-                })
-                .collect();
+                    .collect();
 
-            Ok(MinPackSubCommandEnum {
-                commands: subs,
-                cursor: AtomicU32::new(0),
-                _guard: ActiveObjectGuard::new(),
-            }
-            .into())
+                Ok(MinPackSubCommandEnum {
+                    commands: subs,
+                    cursor: AtomicU32::new(0),
+                    _guard: ActiveObjectGuard::new(),
+                }
+                .into())
+            }))
+            .unwrap_or_else(|_| Err(E_FAIL.into()))
         }
     }
 
@@ -902,55 +1096,69 @@ mod win_com {
             riid: *const GUID,
             ppvobject: *mut *mut c_void,
         ) -> WinResult<()> {
-            if ppvobject.is_null() {
-                return Err(E_POINTER.into());
-            }
-            unsafe {
-                *ppvobject = std::ptr::null_mut();
-            }
-            if riid.is_null() {
-                return Err(E_POINTER.into());
-            }
-            if punkouter.is_some() {
-                return Err(CLASS_E_NOAGGREGATION.into());
-            }
-            let cmd: IExplorerCommand = MinPackRootCommand {
-                _guard: ActiveObjectGuard::new(),
-            }
-            .into();
-            unsafe { cmd.query(riid, ppvobject).ok() }
+            catch_unwind(AssertUnwindSafe(|| {
+                if ppvobject.is_null() {
+                    return Err(E_POINTER.into());
+                }
+                unsafe {
+                    *ppvobject = std::ptr::null_mut();
+                }
+                if riid.is_null() {
+                    return Err(E_POINTER.into());
+                }
+                if punkouter.is_some() {
+                    return Err(CLASS_E_NOAGGREGATION.into());
+                }
+                let cmd: IExplorerCommand = MinPackRootCommand {
+                    _guard: ActiveObjectGuard::new(),
+                }
+                .into();
+                unsafe { cmd.query(riid, ppvobject).ok() }
+            }))
+            .unwrap_or_else(|_| Err(E_FAIL.into()))
         }
 
         fn LockServer(&self, flock: BOOL) -> WinResult<()> {
-            if flock.as_bool() {
-                LOCK_COUNT.fetch_add(1, Ordering::AcqRel);
-            } else {
-                let _ = LOCK_COUNT
-                    .try_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_sub(1));
-            }
-            Ok(())
+            catch_unwind(AssertUnwindSafe(|| {
+                if flock.as_bool() {
+                    LOCK_COUNT.fetch_add(1, Ordering::AcqRel);
+                } else {
+                    let _ = LOCK_COUNT
+                        .try_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_sub(1));
+                }
+                Ok(())
+            }))
+            .unwrap_or_else(|_| Err(E_FAIL.into()))
         }
     }
 
     #[unsafe(no_mangle)]
     extern "system" fn DllMain(hinst: HINSTANCE, reason: u32, _reserved: *mut c_void) -> BOOL {
-        if reason == 1 && !hinst.is_invalid() {
-            // DLL_PROCESS_ATTACH
-            DLL_MODULE.store(hinst.0, Ordering::Release);
-            unsafe {
-                let _ = DisableThreadLibraryCalls(HMODULE(hinst.0));
+        catch_unwind(AssertUnwindSafe(|| {
+            if reason == 1 && !hinst.is_invalid() {
+                // DLL_PROCESS_ATTACH
+                DLL_MODULE.store(hinst.0, Ordering::Release);
+                unsafe {
+                    let _ = DisableThreadLibraryCalls(HMODULE(hinst.0));
+                }
             }
-        }
-        BOOL(1)
+            BOOL(1)
+        }))
+        .unwrap_or(BOOL(0))
     }
 
     #[unsafe(no_mangle)]
     pub extern "system" fn DllCanUnloadNow() -> HRESULT {
-        if LOCK_COUNT.load(Ordering::Acquire) == 0 && ACTIVE_OBJECTS.load(Ordering::Acquire) == 0 {
-            S_OK
-        } else {
-            S_FALSE
-        }
+        catch_unwind(AssertUnwindSafe(|| {
+            if LOCK_COUNT.load(Ordering::Acquire) == 0
+                && ACTIVE_OBJECTS.load(Ordering::Acquire) == 0
+            {
+                S_OK
+            } else {
+                S_FALSE
+            }
+        }))
+        .unwrap_or(S_FALSE)
     }
 
     #[unsafe(no_mangle)]
@@ -959,24 +1167,27 @@ mod win_com {
         riid: *const GUID,
         ppv: *mut *mut c_void,
     ) -> HRESULT {
-        if ppv.is_null() {
-            return E_POINTER;
-        }
-        unsafe {
-            *ppv = std::ptr::null_mut();
-        }
-        if rclsid.is_null() || riid.is_null() {
-            return E_POINTER;
-        }
-        let clsid = unsafe { *rclsid };
-        if clsid != CLSID_MINPACK_COMMAND {
-            return CLASS_E_CLASSNOTAVAILABLE;
-        }
-        let factory: IClassFactory = MinPackClassFactory {
-            _guard: ActiveObjectGuard::new(),
-        }
-        .into();
-        unsafe { factory.query(riid, ppv) }
+        catch_unwind(AssertUnwindSafe(|| {
+            if ppv.is_null() {
+                return E_POINTER;
+            }
+            unsafe {
+                *ppv = std::ptr::null_mut();
+            }
+            if rclsid.is_null() || riid.is_null() {
+                return E_POINTER;
+            }
+            let clsid = unsafe { *rclsid };
+            if clsid != CLSID_MINPACK_COMMAND {
+                return CLASS_E_CLASSNOTAVAILABLE;
+            }
+            let factory: IClassFactory = MinPackClassFactory {
+                _guard: ActiveObjectGuard::new(),
+            }
+            .into();
+            unsafe { factory.query(riid, ppv) }
+        }))
+        .unwrap_or(E_FAIL)
     }
 
     #[cfg(test)]
@@ -1130,6 +1341,56 @@ mod win_com {
         drop(root);
         assert_eq!(ACTIVE_OBJECTS.load(Ordering::Acquire), initial_objects);
     }
+
+    #[cfg(test)]
+    pub(crate) fn test_dll_get_class_object_factory_and_lock_server() {
+        let _com_lock = COM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let initial_objects = ACTIVE_OBJECTS.load(Ordering::Acquire);
+        let initial_locks = LOCK_COUNT.load(Ordering::Acquire);
+
+        // Null pointer guards
+        let hr_null = unsafe {
+            DllGetClassObject(
+                &CLSID_MINPACK_COMMAND,
+                &IClassFactory::IID,
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(hr_null, E_POINTER);
+
+        // Wrong CLSID rejected
+        let wrong_clsid = GUID::zeroed();
+        let mut ppv: *mut c_void = std::ptr::null_mut();
+        let hr_wrong = unsafe { DllGetClassObject(&wrong_clsid, &IClassFactory::IID, &mut ppv) };
+        assert_eq!(hr_wrong, CLASS_E_CLASSNOTAVAILABLE);
+        assert!(ppv.is_null());
+
+        // Valid CLSID returns IClassFactory
+        let hr_ok =
+            unsafe { DllGetClassObject(&CLSID_MINPACK_COMMAND, &IClassFactory::IID, &mut ppv) };
+        assert_eq!(hr_ok, S_OK);
+        assert!(!ppv.is_null());
+        let factory: IClassFactory = unsafe { IClassFactory::from_raw(ppv) };
+
+        // LockServer(TRUE) increments lock count and prevents unload
+        unsafe { factory.LockServer(BOOL(1)) }.expect("LockServer(TRUE)");
+        assert_eq!(LOCK_COUNT.load(Ordering::Acquire), initial_locks + 1);
+        assert_eq!(DllCanUnloadNow(), S_FALSE);
+
+        // CreateInstance spawns IExplorerCommand
+        let cmd: IExplorerCommand =
+            unsafe { factory.CreateInstance(None) }.expect("CreateInstance");
+        assert_eq!(ACTIVE_OBJECTS.load(Ordering::Acquire), initial_objects + 2);
+        let flags = unsafe { cmd.GetFlags() }.expect("GetFlags");
+        assert_eq!(flags, ECF_HASSUBCOMMANDS.0 as u32);
+
+        // Cleanup restores exact ref & lock counts
+        drop(cmd);
+        unsafe { factory.LockServer(BOOL(0)) }.expect("LockServer(FALSE)");
+        drop(factory);
+        assert_eq!(LOCK_COUNT.load(Ordering::Acquire), initial_locks);
+        assert_eq!(ACTIVE_OBJECTS.load(Ordering::Acquire), initial_objects);
+    }
 }
 
 #[cfg(test)]
@@ -1226,5 +1487,71 @@ mod tests {
     #[test]
     fn com_enum_skip_reset_clone_and_state_filtering_work() {
         win_com::test_enum_skip_reset_clone_and_state_filter();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn com_dll_get_class_object_factory_and_lock_server_work() {
+        win_com::test_dll_get_class_object_factory_and_lock_server();
+    }
+
+    #[test]
+    fn adversarial_settings_language_json_ignores_nested_and_escaped_strings() {
+        let adv = r#"{
+            "recentArchives": ["C:\\users\\\"language\":\"en\"\\demo.zip"],
+            "nested": { "language": "en" },
+            "language": "vi"
+        }"#;
+        assert_eq!(parse_settings_language_json(adv), Some(UiLang::Vi));
+    }
+
+    #[test]
+    fn default_archive_output_handles_drive_root_and_unicode_case_collision() {
+        // Drive root `D:\` must redirect away from `D:\` to avoid recursive self-inclusion
+        let drive_out = default_archive_output(&[PathBuf::from(r"D:\")], "zip");
+        assert_ne!(drive_out.parent(), Some(Path::new(r"D:\")));
+        assert!(
+            drive_out
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("Drive_D")
+        );
+
+        // Vietnamese Unicode case collision check
+        let tmp =
+            std::env::temp_dir().join(format!("minpack_shell_vn_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let existing = tmp.join("Báo Cáo.zip");
+        std::fs::write(&existing, b"existing").unwrap();
+        let src_lower = tmp.join("báo cáo.txt");
+        std::fs::write(&src_lower, b"src").unwrap();
+        let out = default_archive_output(&[src_lower], "zip");
+        assert_eq!(
+            out.file_name().unwrap().to_string_lossy().to_lowercase(),
+            "báo cáo (2).zip"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn appx_manifest_matches_clsid_version_and_packaged_icons() {
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let xml = std::fs::read_to_string(manifest_dir.join("sparse/AppxManifest.xml")).unwrap();
+        let expected_ver = format!("Version=\"{}.0\"", env!("CARGO_PKG_VERSION"));
+        assert!(
+            xml.contains(&expected_ver),
+            "AppxManifest.xml version mismatch: expected {expected_ver}"
+        );
+        assert!(xml.contains("8F4B9E21-7D3A-4C6B-A2E1-95D4C8F10226"));
+        assert!(xml.contains("Executable=\"MinPack.exe\""));
+        assert!(xml.contains(r"icons\32x32.png"));
+        assert!(xml.contains(r"icons\128x128.png"));
+
+        // Verify single source-of-truth icons exist in minpack-ui
+        let icons_dir = manifest_dir.join("../minpack-ui/assets/icons");
+        assert!(icons_dir.join("32x32.png").is_file());
+        assert!(icons_dir.join("128x128.png").is_file());
     }
 }

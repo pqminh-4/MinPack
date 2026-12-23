@@ -24,10 +24,6 @@ impl PrismBackdrop {
 pub struct PrismPrimitive {
     time: f32,
     preset_id: f32,
-    bounds_x: f32,
-    bounds_y: f32,
-    bounds_w: f32,
-    bounds_h: f32,
 }
 
 pub struct PrismPipeline {
@@ -35,6 +31,7 @@ pub struct PrismPipeline {
     uniform_buf: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
     is_srgb_target: bool,
+    phys_viewport: [f32; 4],
 }
 
 const WGSL_SRC: &str = r#"
@@ -209,6 +206,7 @@ impl shader::Pipeline for PrismPipeline {
             uniform_buf,
             bind_group,
             is_srgb_target: format.is_srgb(),
+            phys_viewport: [0.0, 0.0, 1.0, 1.0],
         }
     }
 }
@@ -225,8 +223,11 @@ impl shader::Primitive for PrismPrimitive {
         viewport: &Viewport,
     ) {
         let scale = viewport.scale_factor();
+        let x = (bounds.x * scale).max(0.0);
+        let y = (bounds.y * scale).max(0.0);
         let w = (bounds.width * scale).max(1.0);
         let h = (bounds.height * scale).max(1.0);
+        pipeline.phys_viewport = [x, y, w, h];
         let is_srgb: f32 = if pipeline.is_srgb_target { 1.0 } else { 0.0 };
         let mut bytes = [0u8; 32];
         bytes[0..4].copy_from_slice(&self.time.to_le_bytes());
@@ -268,12 +269,13 @@ impl shader::Primitive for PrismPrimitive {
             clip_bounds.width,
             clip_bounds.height,
         );
-        // Set viewport from actual widget bounds (clamped to >= 1px) so scrolling/clipping never warps UV
-        let vp_w = self.bounds_w.max(clip_bounds.width as f32).max(1.0);
-        let vp_h = self.bounds_h.max(clip_bounds.height as f32).max(1.0);
+        // Use strictly physical pixels from `prepare()` (scaled by `viewport.scale_factor()`)
+        let [px, py, pw, ph] = pipeline.phys_viewport;
+        let vp_w = pw.max(clip_bounds.width as f32).max(1.0);
+        let vp_h = ph.max(clip_bounds.height as f32).max(1.0);
         pass.set_viewport(
-            self.bounds_x.min(clip_bounds.x as f32),
-            self.bounds_y.min(clip_bounds.y as f32),
+            px.min(clip_bounds.x as f32),
+            py.min(clip_bounds.y as f32),
             vp_w,
             vp_h,
             0.0,
@@ -293,7 +295,7 @@ impl<M> shader::Program<M> for PrismBackdrop {
         &self,
         _state: &Self::State,
         _cursor: mouse::Cursor,
-        bounds: Rectangle,
+        _bounds: Rectangle,
     ) -> Self::Primitive {
         let preset_id = match self.preset {
             ThemePreset::CosmicAurora => 0.0,
@@ -304,10 +306,6 @@ impl<M> shader::Program<M> for PrismBackdrop {
         PrismPrimitive {
             time: self.time,
             preset_id,
-            bounds_x: bounds.x,
-            bounds_y: bounds.y,
-            bounds_w: bounds.width,
-            bounds_h: bounds.height,
         }
     }
 }
