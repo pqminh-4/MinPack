@@ -243,6 +243,7 @@ pub struct MinPackApp {
     pub update_cancel: Option<CancelToken>,
 
     pub progress_shared: Arc<Mutex<SharedProgress>>,
+    pub qa_capture_path: Option<PathBuf>,
 }
 
 impl MinPackApp {

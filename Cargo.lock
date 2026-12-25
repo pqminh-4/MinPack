@@ -3106,17 +3106,15 @@ dependencies = [
 name = "minpack-cli"
 version = "0.3.0"
 dependencies = [
- "blake3",
  "chrono",
  "clap",
  "minpack-core",
+ "minpack-shared",
  "minpack-updater",
  "rayon",
  "serde_json",
- "sha2",
  "tempfile",
  "windows 0.58.0",
- "winreg",
  "zeroize",
 ]
 
@@ -3130,7 +3128,6 @@ dependencies = [
  "bzip2",
  "chardetng",
  "chrono",
- "crc32fast",
  "encoding_rs",
  "flate2",
  "hayro",
@@ -3183,6 +3180,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "minpack-shared"
+version = "0.3.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
+ "windows 0.58.0",
+ "winreg",
+]
+
+[[package]]
 name = "minpack-shell-win"
 version = "0.3.0"
 dependencies = [
@@ -3199,9 +3207,11 @@ dependencies = [
  "iced",
  "image",
  "minpack-core",
+ "minpack-shared",
  "minpack-updater",
  "parking_lot",
  "rfd",
+ "sha2",
  "tempfile",
  "tokio",
  "window-vibrancy",
@@ -3221,6 +3231,7 @@ dependencies = [
  "chrono",
  "ed25519-dalek",
  "minpack-core",
+ "minpack-shared",
  "rand 0.10.5",
  "semver",
  "serde",

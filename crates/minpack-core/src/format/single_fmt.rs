@@ -4,7 +4,8 @@ use crate::format::zip_fmt::emit_progress;
 use crate::format::{ArchiveDriver, ArchiveFormat, PartialFileGuard, RawEntry, drain_with_cancel};
 use crate::progress::{CancelToken, ExtractOptions, ExtractReport, ProgressSink, VerifyReport};
 use crate::security::{
-    ZipBombGuard, open_output_file_atomic, plan_smart_extract, safe_join_file, to_windows_long_path,
+    ZipBombGuard, apply_mtime, open_output_file_atomic, plan_smart_extract, safe_join_file,
+    to_windows_long_path,
 };
 use std::fs;
 use std::io::{BufReader, BufWriter, Read, Write};
@@ -21,16 +22,53 @@ pub struct SingleFileDriver {
 
 impl SingleFileDriver {
     pub fn open_source(source: BackingSource, format: ArchiveFormat) -> CoreResult<Self> {
+        Self::open_source_with_options(source, format, false, &CancelToken::new())
+    }
+
+    pub fn open_source_with_options(
+        source: BackingSource,
+        format: ArchiveFormat,
+        allow_high_ratio: bool,
+        cancel: &CancelToken,
+    ) -> CoreResult<Self> {
         let archive_size = source.total_len();
-        let inner_name = derive_inner_filename(source.display_path(), format);
+        let mut inner_name = derive_inner_filename(source.display_path(), format);
+        let mut modified_ts: Option<i64> = None;
+
+        // Read Gzip header metadata (original filename + mtime) if present
+        if format == ArchiveFormat::Gzip {
+            let probe_stream = BufReader::with_capacity(16 * 1024, source.open_stream()?);
+            let gz = flate2::read::MultiGzDecoder::new(probe_stream);
+            if let Some(hdr) = gz.header() {
+                if let Some(raw_name) = hdr.filename() {
+                    let s = String::from_utf8_lossy(raw_name);
+                    let base = s
+                        .rsplit(['/', '\\'])
+                        .next()
+                        .unwrap_or("")
+                        .trim_matches('\0')
+                        .trim();
+                    if !base.is_empty() && base != "." && base != ".." {
+                        inner_name = base.to_string();
+                    }
+                }
+                let mt = hdr.mtime();
+                if mt > 0 {
+                    modified_ts = Some(mt as i64);
+                }
+            }
+        }
 
         // Scan decompressed size under ZipBombGuard so metadata & progress totals are accurate
         let bomb_guard =
-            ZipBombGuard::with_thresholds(archive_size, 200.0, 512 * 1024 * 1024, false);
+            ZipBombGuard::with_thresholds(archive_size, 200.0, 512 * 1024 * 1024, allow_high_ratio);
         let mut reader = open_single_decoder(source.open_stream()?, format)?;
         let mut buf = [0u8; 64 * 1024];
         let mut uncompressed_size = 0u64;
         loop {
+            if cancel.is_cancelled() {
+                return Err(CoreError::Cancelled);
+            }
             let n = reader.read(&mut buf)?;
             if n == 0 {
                 break;
@@ -55,7 +93,7 @@ impl SingleFileDriver {
             is_symlink: false,
             uncompressed_size,
             compressed_size: archive_size,
-            modified_ts: None,
+            modified_ts,
             crc32: None,
             encrypted: false,
             compression_method: method.to_string(),
@@ -191,7 +229,13 @@ impl ArchiveDriver for SingleFileDriver {
             written += n as u64;
         }
         out.flush()?;
-        drop(out);
+        let inner_file = out
+            .into_inner()
+            .map_err(|e| CoreError::Io(e.into_error()))?;
+        if opts.restore_mtime {
+            apply_mtime(&inner_file, self.entries[0].modified_ts);
+        }
+        drop(inner_file);
         guard.defuse();
 
         emit_progress(
@@ -267,10 +311,10 @@ pub(crate) fn open_single_decoder(
 ) -> CoreResult<Box<dyn Read>> {
     let buffered = BufReader::with_capacity(256 * 1024, stream);
     match format {
-        ArchiveFormat::Gzip => Ok(Box::new(flate2::read::GzDecoder::new(buffered))),
+        ArchiveFormat::Gzip => Ok(Box::new(flate2::read::MultiGzDecoder::new(buffered))),
         ArchiveFormat::Zstd => Ok(Box::new(zstd::stream::read::Decoder::new(buffered)?)),
         ArchiveFormat::Xz => Ok(Box::new(liblzma::read::XzDecoder::new(buffered))),
-        ArchiveFormat::Bzip2 => Ok(Box::new(bzip2::read::BzDecoder::new(buffered))),
+        ArchiveFormat::Bzip2 => Ok(Box::new(bzip2::read::MultiBzDecoder::new(buffered))),
         _ => Err(CoreError::UnsupportedFormat(
             format.display_name().to_string(),
         )),
@@ -317,10 +361,20 @@ pub(crate) fn probe_is_tar_payload(stream: SourceStream, single_fmt: ArchiveForm
 }
 
 fn derive_inner_filename(path: &Path, format: ArchiveFormat) -> String {
-    let fname = path
+    let raw_fname = path
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "payload".to_string());
+    // Strip trailing 3-digit split volume suffix (`.001`..`.999`) before stripping compression suffix
+    let fname = if let Some((prefix, ext)) = raw_fname.rsplit_once('.')
+        && ext.len() == 3
+        && ext.bytes().all(|b| b.is_ascii_digit())
+        && !prefix.is_empty()
+    {
+        prefix.to_string()
+    } else {
+        raw_fname
+    };
     let lower = fname.to_ascii_lowercase();
     let suffix = match format {
         ArchiveFormat::Gzip => ".gz",

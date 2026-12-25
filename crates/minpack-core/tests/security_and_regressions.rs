@@ -250,8 +250,8 @@ fn mpk_v2_edge_sizes_verify_chunks_keyfile_and_dos_guards() {
 
     // Reject crafted MPK2 header requesting 2 GiB Argon2id RAM (DoS cap = 512 MiB!)
     let mut raw_vault = std::fs::read(&vault).unwrap();
-    // Argon2 mem_kib sits right after magic(4) + version(2) + flags(2) + chunk_size(4) = offset 12
-    raw_vault[12..16].copy_from_slice(&(2_000_000u32).to_le_bytes());
+    // Argon2 m_cost_kib sits right after magic(4) + version(2) + flags(2) = offset 8..12
+    raw_vault[8..12].copy_from_slice(&(2_000_000u32).to_le_bytes());
     let dos_vault = dir.path().join("dos.mpk");
     std::fs::write(&dos_vault, &raw_vault).unwrap();
     let dos_res = OpenedArchive::open(
@@ -261,8 +261,9 @@ fn mpk_v2_edge_sizes_verify_chunks_keyfile_and_dos_guards() {
         EncodingChoice::Auto,
     );
     assert!(
-        dos_res.is_err(),
-        "Crafted 2 GiB Argon2id header MUST be rejected before KDF!"
+        matches!(dos_res, Err(CoreError::Crypto(_))),
+        "Crafted 2 GiB Argon2id m_cost_kib header MUST be rejected before KDF, got {:?}",
+        dos_res.err()
     );
 }
 

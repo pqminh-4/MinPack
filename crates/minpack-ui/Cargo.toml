@@ -9,6 +9,7 @@ name = "MinPack"
 path = "src/main.rs"
 
 [dependencies]
+minpack-shared = { path = "../minpack-shared" }
 minpack-core = { path = "../minpack-core" }
 minpack-updater = { path = "../minpack-updater" }
 iced = { version = "0.14", features = [
@@ -28,6 +29,7 @@ window-vibrancy = "0.8"
 chrono.workspace = true
 zeroize.workspace = true
 blake3.workspace = true
+sha2.workspace = true
 parking_lot.workspace = true
 tempfile.workspace = true
 image = { version = "0.25", default-features = false, features = ["png"] }

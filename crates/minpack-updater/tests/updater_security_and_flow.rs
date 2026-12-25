@@ -228,12 +228,13 @@ fn end_to_end_local_http_signed_update_download_and_portable_swap() {
     let addr = listener.local_addr().unwrap();
     let base_url = format!("http://{addr}");
 
+    let now = chrono::Utc::now();
     let manifest = UpdateManifest {
         schema_version: MANIFEST_SCHEMA_VERSION,
         key_id: "main-2026".into(),
         version: "0.2.2".into(),
-        published_at: "2026-12-16T00:00:00Z".into(),
-        expires_at: "2028-12-16T00:00:00Z".into(),
+        published_at: now.to_rfc3339(),
+        expires_at: (now + chrono::Duration::days(180)).to_rfc3339(),
         min_supported_version: Some("0.1.0".into()),
         release_url: format!("{base_url}/releases/v0.2.2"),
         notes_vi: "Bản cập nhật thử nghiệm".into(),
@@ -344,4 +345,113 @@ fn end_to_end_local_http_signed_update_download_and_portable_swap() {
         std::fs::read(dst_tree.join("MinPack.exe")).unwrap(),
         payload_bytes
     );
+}
+
+#[test]
+fn rejects_schema_v1_key_id_mismatch_bad_redirects_and_cleans_part_files() {
+    let dir = tempdir().unwrap();
+
+    // 1. Schema v1 rejected
+    let v1 = serde_json::json!({
+        "schemaVersion": 1,
+        "keyId": "main-2026",
+        "version": "0.4.0",
+        "publishedAt": "2026-12-16T00:00:00Z",
+        "expiresAt": "2027-12-16T00:00:00Z",
+        "releaseUrl": "https://github.com/pqminh-4/MinPack/releases/tag/v0.4.0",
+        "artifacts": {}
+    });
+    let now = chrono::DateTime::parse_from_rfc3339("2026-12-20T00:00:00Z")
+        .unwrap()
+        .with_timezone(&chrono::Utc);
+    assert!(parse_manifest_at(v1.to_string().as_bytes(), now).is_err());
+
+    // 2. github.com redirect to a different repository MUST be blocked!
+    assert!(
+        validate_allowed_redirect_url("https://github.com/evil-org/MinPack/releases/download/v1/x")
+            .is_err()
+    );
+    assert!(
+        validate_allowed_redirect_url(
+            "https://github.com/pqminh-4/MinPack/releases/download/v0.4.0/MinPack.exe"
+        )
+        .is_ok()
+    );
+
+    // 3. key_id mismatch in keyring check: signed with key1, manifest claims "other-key"
+    let key1 = dir.path().join("k1.key");
+    let pub1_hex = generate_release_keypair(&key1).unwrap();
+    let pub1 = decode_hex_32(&pub1_hex).unwrap();
+    let payload = br#"{"schemaVersion":2,"keyId":"other-key","version":"0.5.0"}"#;
+    let (sig_b64, _) = sign_manifest_bytes(payload, &key1).unwrap();
+    let matched_id = minpack_updater::verify_manifest_signature_with_keyring(
+        payload,
+        &sig_b64,
+        &[("main-2026", pub1)],
+    )
+    .unwrap();
+    assert_eq!(matched_id, "main-2026");
+    assert_ne!(matched_id, "other-key");
+
+    // 4. Shared Downloads directory non-suite guard: MinPack.exe + mpk.exe inside `Downloads`
+    // must detect PortableSingleExe rather than PortableSuite!
+    let dl_dir = dir.path().join("Downloads");
+    std::fs::create_dir_all(&dl_dir).unwrap();
+    let dl_gui = dl_dir.join("MinPack.exe");
+    std::fs::write(&dl_gui, b"gui").unwrap();
+    std::fs::write(dl_dir.join("mpk.exe"), b"cli").unwrap();
+    assert_eq!(detect_install_mode(&dl_gui), InstallMode::PortableSingleExe);
+
+    // 5. cleanup_old_update_files accepts EXE path directly and still preserves user files
+    let exe_dir = dir.path().join("exe_cleanup");
+    std::fs::create_dir_all(&exe_dir).unwrap();
+    let exe_file = exe_dir.join("MinPack.exe");
+    std::fs::write(&exe_file, b"exe").unwrap();
+    let stale_old = exe_dir.join(format!("MinPack.exe{UPDATE_BACKUP_MARKER}99-1.old"));
+    let user_old = exe_dir.join("notes.old");
+    std::fs::write(&stale_old, b"old").unwrap();
+    std::fs::write(&user_old, b"keep").unwrap();
+    cleanup_old_update_files(&exe_file);
+    assert!(!stale_old.exists());
+    assert!(user_old.exists());
+
+    // 6. Download hash mismatch & pre-cancelled download clean up `.part` files cleanly
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for _ in 0..2 {
+            let Ok((mut s, _)) = listener.accept() else {
+                break;
+            };
+            let mut req = [0u8; 512];
+            let _ = s.read(&mut req);
+            let body = b"CORRUPTED_BYTES";
+            let hdr = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = s.write_all(hdr.as_bytes());
+            let _ = s.write_all(body);
+        }
+    });
+
+    let bad_info = ArtifactInfo {
+        url: format!("http://{addr}/MinPack.exe"),
+        file_name: "MinPack.exe".into(),
+        sha256: "f".repeat(64),
+        blake3: "f".repeat(64),
+        size_bytes: 15,
+    };
+    let stage = dir.path().join("bad_stage");
+    let err = download_verified_artifact(&bad_info, &stage, false, &CancelToken::new(), |_| {})
+        .unwrap_err();
+    assert!(matches!(err, UpdateError::IntegrityMismatch { .. }));
+    assert!(!stage.join("MinPack.exe.part").exists());
+    assert!(!stage.join("MinPack.exe").exists());
+
+    let cancel = CancelToken::new();
+    cancel.cancel();
+    let c_err = download_verified_artifact(&bad_info, &stage, false, &cancel, |_| {}).unwrap_err();
+    assert!(matches!(c_err, UpdateError::Cancelled));
+    assert!(!stage.join("MinPack.exe.part").exists());
 }

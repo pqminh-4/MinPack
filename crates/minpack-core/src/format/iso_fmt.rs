@@ -2,7 +2,7 @@ use crate::error::{CoreError, CoreResult};
 use crate::format::rar_fmt::{BoundedVecWriter, GuardedWriter};
 use crate::format::split::BackingSource;
 use crate::format::zip_fmt::emit_progress;
-use crate::format::{ArchiveDriver, ArchiveFormat, PartialFileGuard, RawEntry};
+use crate::format::{ArchiveDriver, ArchiveFormat, CancelSink, PartialFileGuard, RawEntry};
 use crate::progress::{CancelToken, ExtractOptions, ExtractReport, ProgressSink, VerifyReport};
 use crate::security::{
     ZipBombGuard, is_os_junk_entry, open_output_file_atomic, plan_smart_extract, safe_join,
@@ -231,7 +231,8 @@ impl ArchiveDriver for IsoDriver {
 
         let files_total = file_jobs.len() as u64;
         let files_done = AtomicU64::new(0);
-        let bytes_done = AtomicU64::new(0);
+        let bytes_written = AtomicU64::new(0);
+        let bytes_progress = AtomicU64::new(0);
         let skipped = AtomicU64::new(0);
         let bomb_guard = ZipBombGuard::new(self.archive_size, opts.allow_high_ratio);
 
@@ -246,7 +247,7 @@ impl ArchiveDriver for IsoDriver {
         let overwrite = opts.overwrite;
         let flat = opts.flat_extract;
 
-        pool.install(|| -> CoreResult<()> {
+        let extract_res = pool.install(|| -> CoreResult<()> {
             file_jobs.par_iter().try_for_each_init(
                 || source.open_stream(),
                 |file_res, &(eid, dec_path, raw_sz)| -> CoreResult<()> {
@@ -266,7 +267,7 @@ impl ArchiveDriver for IsoDriver {
                     else {
                         skipped.fetch_add(1, Ordering::Relaxed);
                         let df = files_done.fetch_add(1, Ordering::Relaxed) + 1;
-                        let db = bytes_done.fetch_add(raw_sz, Ordering::Relaxed) + raw_sz;
+                        let dp = bytes_progress.fetch_add(raw_sz, Ordering::Relaxed) + raw_sz;
                         emit_progress(
                             progress,
                             task_id,
@@ -274,7 +275,7 @@ impl ArchiveDriver for IsoDriver {
                             dec_path,
                             df,
                             files_total,
-                            db,
+                            dp,
                             bytes_total,
                             started,
                         );
@@ -296,7 +297,8 @@ impl ArchiveDriver for IsoDriver {
                             bomb_guard.record(chunk as u64)?;
                             out.write_all(&buf[..chunk])?;
                             remaining -= chunk as u64;
-                            bytes_done.fetch_add(chunk as u64, Ordering::Relaxed);
+                            bytes_written.fetch_add(chunk as u64, Ordering::Relaxed);
+                            bytes_progress.fetch_add(chunk as u64, Ordering::Relaxed);
                         }
                     } else {
                         let mut guarded = GuardedWriter {
@@ -311,7 +313,8 @@ impl ArchiveDriver for IsoDriver {
                             return Err(err);
                         }
                         res.map_err(|e| CoreError::CorruptedArchive(e.to_string()))?;
-                        bytes_done.fetch_add(guarded.written, Ordering::Relaxed);
+                        bytes_written.fetch_add(guarded.written, Ordering::Relaxed);
+                        bytes_progress.fetch_add(guarded.written, Ordering::Relaxed);
                     }
                     out.flush()?;
                     drop(out);
@@ -325,14 +328,18 @@ impl ArchiveDriver for IsoDriver {
                         dec_path,
                         df,
                         files_total,
-                        bytes_done.load(Ordering::Relaxed),
+                        bytes_progress.load(Ordering::Relaxed),
                         bytes_total,
                         started,
                     );
                     Ok(())
                 },
             )
-        })?;
+        });
+        if let Err(e) = extract_res {
+            cancel.cancel();
+            return Err(e);
+        }
 
         let final_skipped = skipped.load(Ordering::Relaxed);
         Ok(ExtractReport {
@@ -341,7 +348,7 @@ impl ArchiveDriver for IsoDriver {
                 .load(Ordering::Relaxed)
                 .saturating_sub(final_skipped),
             dirs_created,
-            bytes_written: bytes_done.load(Ordering::Relaxed),
+            bytes_written: bytes_written.load(Ordering::Relaxed),
             skipped_files: final_skipped,
             elapsed_ms: started.elapsed().as_millis() as u64,
             smart_folder_created: plan.created_subfolder,
@@ -390,7 +397,6 @@ impl ArchiveDriver for IsoDriver {
                         failures.push(format!("{}: seek error ({e})", loc.name));
                     } else {
                         let mut remaining = length;
-                        let mut ok = true;
                         while remaining > 0 {
                             if cancel.is_cancelled() {
                                 return Err(CoreError::Cancelled);
@@ -403,19 +409,13 @@ impl ArchiveDriver for IsoDriver {
                                 }
                                 Err(e) => {
                                     failures.push(format!("{}: read error ({e})", loc.name));
-                                    ok = false;
                                     break;
                                 }
                             }
                         }
-                        let _ = ok;
                     }
                 } else {
-                    let mut sink = IsoVerifySink {
-                        cancel,
-                        written: 0,
-                        cancelled: false,
-                    };
+                    let mut sink = CancelSink::new(cancel);
                     match cat_node(&mut iso_file, node, &mut sink) {
                         Ok(()) => bytes_checked += sink.written,
                         Err(e) => {
@@ -451,28 +451,5 @@ impl ArchiveDriver for IsoDriver {
             chunks_verified: 0,
             chunks_total: 0,
         })
-    }
-}
-
-struct IsoVerifySink<'a> {
-    cancel: &'a CancelToken,
-    written: u64,
-    cancelled: bool,
-}
-
-impl Write for IsoVerifySink<'_> {
-    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
-        if self.cancel.is_cancelled() {
-            self.cancelled = true;
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::Interrupted,
-                "cancelled",
-            ));
-        }
-        self.written += data.len() as u64;
-        Ok(data.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
     }
 }

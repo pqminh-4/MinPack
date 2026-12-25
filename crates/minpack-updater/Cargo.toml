@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+minpack-shared = { path = "../minpack-shared" }
 minpack-core = { path = "../minpack-core" }
 serde.workspace = true
 serde_json.workspace = true

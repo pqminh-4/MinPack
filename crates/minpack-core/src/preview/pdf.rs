@@ -22,11 +22,25 @@ pub fn render_pdf_page_rgba(
     password: Option<&str>,
 ) -> CoreResult<RenderedPdfPage> {
     let data = Arc::new(pdf_bytes.to_vec());
+    let pw_provided = password.is_some_and(|p| !p.is_empty());
     let pdf = match password {
         Some(pw) if !pw.is_empty() => hayro::hayro_syntax::Pdf::new_with_password(data, pw),
         _ => hayro::hayro_syntax::Pdf::new(data),
     }
-    .map_err(|e| CoreError::Other(format!("Failed to decode PDF in RAM: {e:?}")))?;
+    .map_err(|e| {
+        let msg = format!("{e:?}");
+        if msg.contains("Decryption") || msg.contains("Password") || msg.contains("Encrypted") {
+            if pw_provided {
+                CoreError::WrongPassword
+            } else {
+                CoreError::PasswordRequired {
+                    headers_encrypted: true,
+                }
+            }
+        } else {
+            CoreError::Other(format!("Failed to decode PDF in RAM: {msg}"))
+        }
+    })?;
 
     let pages = pdf.pages();
     let total_pages = pages.len();
@@ -37,13 +51,38 @@ pub fn render_pdf_page_rgba(
     let clamped = page_index.min(total_pages - 1);
     let page = &pages[clamped];
     let (raw_w, raw_h) = page.render_dimensions();
+    if !raw_w.is_finite() || !raw_h.is_finite() || raw_w <= 0.0 || raw_h <= 0.0 {
+        return Err(CoreError::CorruptedArchive(
+            "Invalid PDF page dimensions".to_string(),
+        ));
+    }
+
+    // Strict pixel/memory ceiling prevents crafted giant `/MediaBox` OOM DoS
+    const MAX_PDF_SIDE_PX: f32 = 4096.0;
+    const MAX_PDF_PIXELS: f64 = 16_000_000.0; // <= 64 MiB RGBA
     let target_max = max_width.clamp(320, 2048) as f32;
     let max_side = raw_w.max(raw_h);
-    let scale = if max_side.is_finite() && max_side > 1.0 {
-        (target_max / max_side).clamp(0.01, 3.0)
-    } else {
-        1.5
-    };
+    let mut scale = (target_max / max_side)
+        .min(MAX_PDF_SIDE_PX / max_side)
+        .min(3.0);
+
+    let est_pixels = (raw_w as f64 * scale as f64) * (raw_h as f64 * scale as f64);
+    if est_pixels > MAX_PDF_PIXELS {
+        scale *= (MAX_PDF_PIXELS / est_pixels).sqrt() as f32;
+    }
+    let out_w = (raw_w * scale).ceil();
+    let out_h = (raw_h * scale).ceil();
+    if !scale.is_finite()
+        || scale <= 0.0
+        || out_w < 1.0
+        || out_h < 1.0
+        || out_w > MAX_PDF_SIDE_PX + 1.0
+        || out_h > MAX_PDF_SIDE_PX + 1.0
+    {
+        return Err(CoreError::CorruptedArchive(
+            "PDF page dimensions exceed safe rasterization bounds".to_string(),
+        ));
+    }
 
     let cache = hayro::RenderCache::new();
     let interp = hayro::hayro_interpret::InterpreterSettings::default();

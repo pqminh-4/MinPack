@@ -208,9 +208,13 @@ pub fn char_to_cp437_byte(c: char) -> Option<u8> {
 /// - Windows-1252 mojibake: `Tiáº¿ng Viá»‡t` -> `Tiếng Việt`, `BÃ¡o cÃ¡o` -> `Báo cáo`
 /// - DOS CP437 mojibake:    `Hß╗ìc tß║¡p`   -> `Học tập`
 pub fn try_reverse_double_utf8(input: &str) -> Option<(String, &'static str)> {
+    use unicode_normalization::UnicodeNormalization;
+
     if input.is_ascii() {
         return None;
     }
+
+    let input_score = crate::encoding::vietnamese::score_text(input);
 
     // Try CP1252 reversal first (most common on Windows/Web/Zalo/Drive)
     if let Some(bytes) = input
@@ -219,10 +223,11 @@ pub fn try_reverse_double_utf8(input: &str) -> Option<(String, &'static str)> {
         .collect::<Option<Vec<u8>>>()
         && let Ok(decoded) = String::from_utf8(bytes)
         && decoded != input
-        && crate::encoding::vietnamese::score_text(&decoded)
-            > crate::encoding::vietnamese::score_text(input) + 1.5
     {
-        return Some((decoded, "UTF-8 (Double-Encoded CP1252 Fixed)"));
+        let decoded_nfc: String = decoded.nfc().collect();
+        if crate::encoding::vietnamese::score_text(&decoded_nfc) > input_score + 1.5 {
+            return Some((decoded_nfc, "UTF-8 (Double-Encoded CP1252 Fixed)"));
+        }
     }
 
     // Try CP437 reversal (classic 7-Zip/DOS OEM re-encoded as UTF-8, e.g. `Hß╗ìc tß║¡p`)
@@ -232,10 +237,11 @@ pub fn try_reverse_double_utf8(input: &str) -> Option<(String, &'static str)> {
         .collect::<Option<Vec<u8>>>()
         && let Ok(decoded) = String::from_utf8(bytes)
         && decoded != input
-        && crate::encoding::vietnamese::score_text(&decoded)
-            > crate::encoding::vietnamese::score_text(input) + 1.5
     {
-        return Some((decoded, "UTF-8 (Double-Encoded CP437 Fixed)"));
+        let decoded_nfc: String = decoded.nfc().collect();
+        if crate::encoding::vietnamese::score_text(&decoded_nfc) > input_score + 1.5 {
+            return Some((decoded_nfc, "UTF-8 (Double-Encoded CP437 Fixed)"));
+        }
     }
 
     None

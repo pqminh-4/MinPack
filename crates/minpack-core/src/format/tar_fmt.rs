@@ -2,8 +2,8 @@ use crate::error::{CoreError, CoreResult};
 use crate::format::split::{BackingSource, SourceStream};
 use crate::format::zip_fmt::emit_progress;
 use crate::format::{
-    ArchiveDriver, ArchiveFormat, PartialFileGuard, RawEntry, collect_input_files,
-    drain_with_cancel,
+    ArchiveDriver, ArchiveFormat, PartialFileGuard, RawEntry, drain_with_cancel, map_level_to_zstd,
+    ratio_percent,
 };
 use crate::progress::{
     CancelToken, CompressOptions, CompressReport, CreateFormat, ExtractOptions, ExtractReport,
@@ -13,10 +13,12 @@ use crate::security::{
     ZipBombGuard, apply_mtime, is_os_junk_entry, open_output_file_atomic, plan_smart_extract,
     safe_join, safe_join_file, to_windows_long_path,
 };
+use parking_lot::Mutex;
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Instant;
 
 pub struct TarDriver {
@@ -24,6 +26,8 @@ pub struct TarDriver {
     format: ArchiveFormat,
     archive_size: u64,
     entries: Vec<RawEntry>,
+    /// Maps contiguous `RawEntry.id` -> original enumeration index in `tar::Archive::entries()`.
+    tar_indices: Vec<usize>,
 }
 
 impl TarDriver {
@@ -32,6 +36,15 @@ impl TarDriver {
     }
 
     pub fn open_source(source: BackingSource, format: ArchiveFormat) -> CoreResult<Self> {
+        Self::open_source_with_options(source, format, false, &CancelToken::new())
+    }
+
+    pub fn open_source_with_options(
+        source: BackingSource,
+        format: ArchiveFormat,
+        allow_high_ratio: bool,
+        cancel: &CancelToken,
+    ) -> CoreResult<Self> {
         let archive_size = source.total_len();
         let inner_reader = open_decompressed_stream(source.open_stream()?, format)?;
         // Guard compressed TAR open against decompression bombs (ratio > 200x above 512 MiB)
@@ -39,16 +52,18 @@ impl TarDriver {
             archive_size,
             200.0,
             512 * 1024 * 1024,
-            format == ArchiveFormat::Tar,
+            allow_high_ratio || format == ArchiveFormat::Tar,
         );
+        let bomb_err = Arc::new(Mutex::new(None));
         let guarded_reader = BombGuardedReader {
             inner: inner_reader,
             guard,
-            bomb_err: None,
+            bomb_err: bomb_err.clone(),
         };
         let mut tar = tar::Archive::new(guarded_reader);
 
         let mut entries = Vec::new();
+        let mut tar_indices = Vec::new();
         let method_label = match format {
             ArchiveFormat::Tar => "TAR (Stored)",
             ArchiveFormat::TarZst => "TAR + Zstd",
@@ -58,19 +73,51 @@ impl TarDriver {
             _ => "TAR",
         };
 
-        for (idx, entry_res) in tar.entries()?.enumerate() {
-            let entry = entry_res?;
+        let iter = match tar.entries() {
+            Ok(it) => it,
+            Err(e) => {
+                if let Some(be) = bomb_err.lock().take() {
+                    return Err(be);
+                }
+                return Err(CoreError::Io(e));
+            }
+        };
+
+        for (raw_idx, entry_res) in iter.enumerate() {
+            if cancel.is_cancelled() {
+                return Err(CoreError::Cancelled);
+            }
+            let entry = match entry_res {
+                Ok(ent) => ent,
+                Err(e) => {
+                    if let Some(be) = bomb_err.lock().take() {
+                        return Err(be);
+                    }
+                    return Err(CoreError::Io(e));
+                }
+            };
             let header = entry.header();
+            let entry_type = header.entry_type();
+            // Skip PAX global headers, FIFOs, device nodes, and non-file special TAR records
+            if !(entry_type.is_file()
+                || entry_type.is_dir()
+                || entry_type.is_symlink()
+                || entry_type.is_hard_link())
+            {
+                continue;
+            }
             let raw_path_bytes = entry.path_bytes().into_owned();
-            let is_dir = header.entry_type().is_dir();
-            let is_symlink = header.entry_type().is_symlink() || header.entry_type().is_hard_link();
+            let is_dir = entry_type.is_dir();
+            let is_symlink = entry_type.is_symlink() || entry_type.is_hard_link();
             let size = header.size().unwrap_or(0);
-            let modified_ts = header.mtime().ok().map(|t| t as i64);
+            let modified_ts = header.mtime().ok().and_then(|t| i64::try_from(t).ok());
             // Do not forge UTF-8 flag for non-ASCII legacy TAR paths; let corpus scorer inspect
             let is_utf8 = raw_path_bytes.is_ascii();
 
+            let id = entries.len() as u32;
+            tar_indices.push(raw_idx);
             entries.push(RawEntry {
-                id: idx as u32,
+                id,
                 raw_path_bytes,
                 is_utf8_flagged: is_utf8,
                 is_dir,
@@ -107,6 +154,7 @@ impl TarDriver {
             format,
             archive_size,
             entries,
+            tar_indices,
         })
     }
 }
@@ -145,11 +193,16 @@ impl ArchiveDriver for TarDriver {
             });
         }
 
+        let target_raw_idx = *self
+            .tar_indices
+            .get(entry_id as usize)
+            .ok_or(CoreError::EntryNotFound(entry_id))?;
+
         let reader = open_decompressed_stream(self.source.open_stream()?, self.format)?;
         let mut tar = tar::Archive::new(reader);
-        for (idx, entry_res) in tar.entries()?.enumerate() {
+        for (raw_idx, entry_res) in tar.entries()?.enumerate() {
             let mut entry = entry_res?;
-            if idx == entry_id as usize {
+            if raw_idx == target_raw_idx {
                 let mut buf = Vec::with_capacity((meta.uncompressed_size as usize).min(max_bytes));
                 let mut limited = (&mut entry).take(max_bytes as u64 + 1);
                 limited.read_to_end(&mut buf)?;
@@ -176,7 +229,6 @@ impl ArchiveDriver for TarDriver {
         cancel: &CancelToken,
     ) -> CoreResult<ExtractReport> {
         let started = Instant::now();
-        let wanted: HashSet<u32> = entry_ids.iter().copied().collect();
         let selected_paths: Vec<String> = entry_ids
             .iter()
             .filter_map(|&id| decoded_paths.get(id as usize).cloned())
@@ -207,24 +259,61 @@ impl ArchiveDriver for TarDriver {
             bytes_total = bytes_total.saturating_add(e.uncompressed_size);
         }
 
-        let bomb_guard = ZipBombGuard::new(self.archive_size, opts.allow_high_ratio);
-        let reader = open_decompressed_stream(self.source.open_stream()?, self.format)?;
-        let mut tar = tar::Archive::new(reader);
+        // Map raw tar iteration index -> contiguous entry_id for wanted entries
+        let mut wanted_raw: std::collections::HashMap<usize, u32> =
+            HashSet::<u32>::from_iter(entry_ids.iter().copied())
+                .into_iter()
+                .filter_map(|eid| self.tar_indices.get(eid as usize).map(|&ridx| (ridx, eid)))
+                .collect();
+
+        // Guard the entire decompressed stream (including skipped entries) against decompression bombs
+        let bomb_err = Arc::new(Mutex::new(None));
+        let guarded_reader = BombGuardedReader {
+            inner: open_decompressed_stream(self.source.open_stream()?, self.format)?,
+            guard: ZipBombGuard::new(
+                self.archive_size,
+                opts.allow_high_ratio || self.format == ArchiveFormat::Tar,
+            ),
+            bomb_err: bomb_err.clone(),
+        };
+        let mut tar = tar::Archive::new(guarded_reader);
 
         let mut files_extracted = 0u64;
         let mut dirs_created = 0u64;
         let mut bytes_written = 0u64;
+        let mut bytes_progress = 0u64;
         let mut skipped_files = 0u64;
 
-        for (idx, entry_res) in tar.entries()?.enumerate() {
+        let iter = match tar.entries() {
+            Ok(it) => it,
+            Err(e) => {
+                if let Some(be) = bomb_err.lock().take() {
+                    return Err(be);
+                }
+                return Err(CoreError::Io(e));
+            }
+        };
+
+        for (raw_idx, entry_res) in iter.enumerate() {
             if cancel.is_cancelled() {
                 return Err(CoreError::Cancelled);
             }
-            let mut entry = entry_res?;
-            let eid = idx as u32;
-            if !wanted.contains(&eid) {
-                continue;
+            if wanted_raw.is_empty() {
+                break;
             }
+            let mut entry = match entry_res {
+                Ok(ent) => ent,
+                Err(e) => {
+                    if let Some(be) = bomb_err.lock().take() {
+                        return Err(be);
+                    }
+                    return Err(CoreError::Io(e));
+                }
+            };
+            let Some(eid) = wanted_raw.remove(&raw_idx) else {
+                continue;
+            };
+            let idx = eid as usize;
             let Some(dec_path) = decoded_paths.get(idx) else {
                 continue;
             };
@@ -233,7 +322,7 @@ impl ArchiveDriver for TarDriver {
             }
 
             let entry_type = entry.header().entry_type();
-            if entry_type.is_symlink() || entry_type.is_hard_link() {
+            if !(entry_type.is_file() || entry_type.is_dir()) {
                 continue;
             }
 
@@ -255,7 +344,7 @@ impl ArchiveDriver for TarDriver {
                     .map(|e| e.uncompressed_size)
                     .unwrap_or(0);
                 skipped_files += 1;
-                bytes_written = bytes_written.saturating_add(raw_sz);
+                bytes_progress = bytes_progress.saturating_add(raw_sz);
                 emit_progress(
                     progress,
                     task_id,
@@ -263,14 +352,18 @@ impl ArchiveDriver for TarDriver {
                     dec_path,
                     files_extracted + skipped_files,
                     files_total,
-                    bytes_written,
+                    bytes_progress,
                     bytes_total,
                     started,
                 );
                 continue;
             };
 
-            let mtime = entry.header().mtime().ok().map(|t| t as i64);
+            let mtime = entry
+                .header()
+                .mtime()
+                .ok()
+                .and_then(|t| i64::try_from(t).ok());
             let mut guard = PartialFileGuard::new(final_path);
             let mut out = BufWriter::with_capacity(256 * 1024, out_file);
             let mut buf = [0u8; 64 * 1024];
@@ -278,13 +371,21 @@ impl ArchiveDriver for TarDriver {
                 if cancel.is_cancelled() {
                     return Err(CoreError::Cancelled);
                 }
-                let n = entry.read(&mut buf)?;
+                let n = match entry.read(&mut buf) {
+                    Ok(n) => n,
+                    Err(e) => {
+                        if let Some(be) = bomb_err.lock().take() {
+                            return Err(be);
+                        }
+                        return Err(CoreError::Io(e));
+                    }
+                };
                 if n == 0 {
                     break;
                 }
-                bomb_guard.record(n as u64)?;
                 out.write_all(&buf[..n])?;
                 bytes_written += n as u64;
+                bytes_progress += n as u64;
             }
             out.flush()?;
             let inner_file = out
@@ -304,7 +405,7 @@ impl ArchiveDriver for TarDriver {
                 dec_path,
                 files_extracted + skipped_files,
                 files_total,
-                bytes_written,
+                bytes_progress,
                 bytes_total,
                 started,
             );
@@ -343,13 +444,15 @@ impl ArchiveDriver for TarDriver {
         let mut bytes_checked = 0u64;
         let mut failures = Vec::new();
 
+        let mut stream_failed = false;
         for (idx, entry_res) in tar.entries()?.enumerate() {
             if cancel.is_cancelled() {
                 return Err(CoreError::Cancelled);
             }
             match entry_res {
                 Ok(mut entry) => {
-                    if entry.header().entry_type().is_dir() {
+                    let et = entry.header().entry_type();
+                    if !et.is_file() {
                         continue;
                     }
                     let name = String::from_utf8_lossy(&entry.path_bytes()).into_owned();
@@ -373,8 +476,20 @@ impl ArchiveDriver for TarDriver {
                 }
                 Err(e) => {
                     failures.push(format!("Entry #{idx}: header/stream error ({e})"));
+                    stream_failed = true;
                     break;
                 }
+            }
+        }
+
+        // Drain any trailing bytes past the TAR EOF zero-blocks so compressed stream trailers
+        // (Gzip CRC32/ISIZE, XZ/Zstd/BZip2 checksums) are strictly verified!
+        if !stream_failed {
+            let mut inner = tar.into_inner();
+            match drain_with_cancel(&mut *inner, cancel) {
+                Ok(_) => {}
+                Err(CoreError::Cancelled) => return Err(CoreError::Cancelled),
+                Err(e) => failures.push(format!("Compressed stream trailer error ({e})")),
             }
         }
 
@@ -390,7 +505,8 @@ impl ArchiveDriver for TarDriver {
     }
 }
 
-/// Creates `.tar.zst` (native multi-threaded Zstandard), `.tar.gz`, or `.tar.xz`.
+/// Creates `.tar` (uncompressed), `.tar.zst` (multi-threaded Zstandard), `.tar.gz`,
+/// `.tar.xz` (multi-threaded LZMA2), or `.tar.bz2` (BZip2).
 /// Explicitly rejects encryption/keyfile flags instead of silently producing unencrypted output,
 /// flushes the underlying `BufWriter` after finishing, and removes partial output on error/cancel.
 pub fn create_tar_archive(
@@ -409,7 +525,7 @@ pub fn create_tar_archive(
     }
 
     let started = Instant::now();
-    let items = collect_input_files(inputs, opts.skip_os_junk)?;
+    let items = crate::format::collect_input_files_with_cancel(inputs, opts.skip_os_junk, cancel)?;
     let files_total = items.iter().filter(|i| !i.is_dir).count() as u64;
     let input_bytes: u64 = items.iter().map(|i| i.size).sum();
 
@@ -424,6 +540,22 @@ pub fn create_tar_archive(
     let out_file = BufWriter::with_capacity(512 * 1024, File::create(&long_out)?);
 
     let files_archived = match opts.format {
+        CreateFormat::Tar => {
+            let mut builder = tar::Builder::new(out_file);
+            let count = append_tar_items(
+                &mut builder,
+                &items,
+                files_total,
+                input_bytes,
+                task_id,
+                progress,
+                cancel,
+                started,
+            )?;
+            let mut bw = builder.into_inner()?;
+            bw.flush()?;
+            count
+        }
         CreateFormat::TarZst => {
             let zstd_level = map_level_to_zstd(opts.level);
             let mut enc = zstd::stream::write::Encoder::new(out_file, zstd_level)?;
@@ -489,6 +621,25 @@ pub fn create_tar_archive(
             bw.flush()?;
             count
         }
+        CreateFormat::TarBz2 => {
+            let bz_level = bzip2::Compression::new(opts.level.clamp(1, 9) as u32);
+            let enc = bzip2::write::BzEncoder::new(out_file, bz_level);
+            let mut builder = tar::Builder::new(enc);
+            let count = append_tar_items(
+                &mut builder,
+                &items,
+                files_total,
+                input_bytes,
+                task_id,
+                progress,
+                cancel,
+                started,
+            )?;
+            let enc = builder.into_inner()?;
+            let mut bw = enc.finish()?;
+            bw.flush()?;
+            count
+        }
         _ => {
             return Err(CoreError::UnsupportedFormat(format!(
                 "Unsupported tar creation format: {:?}",
@@ -500,11 +651,7 @@ pub fn create_tar_archive(
     partial_guard.defuse();
 
     let output_bytes = fs::metadata(&long_out).map(|m| m.len()).unwrap_or(0);
-    let ratio_percent = if input_bytes > 0 {
-        (1.0 - (output_bytes as f64 / input_bytes as f64)) as f32 * 100.0
-    } else {
-        0.0
-    };
+    let ratio_percent = ratio_percent(input_bytes, output_bytes);
 
     Ok(CompressReport {
         output_path: output_path.to_string_lossy().into_owned(),
@@ -538,8 +685,18 @@ fn append_tar_items<W: Write>(
         if item.is_dir {
             builder.append_dir(clean_name, to_windows_long_path(&item.disk_path))?;
         } else {
-            let mut f = File::open(to_windows_long_path(&item.disk_path))?;
-            builder.append_file(clean_name, &mut f)?;
+            let disk = to_windows_long_path(&item.disk_path);
+            let f = File::open(&disk)?;
+            let meta = f.metadata()?;
+            let mut header = tar::Header::new_gnu();
+            header.set_metadata(&meta);
+            let mut cr = crate::format::CancelReader::new(f, cancel);
+            if let Err(e) = builder.append_data(&mut header, clean_name, &mut cr) {
+                if cr.was_cancelled() || cancel.is_cancelled() {
+                    return Err(CoreError::Cancelled);
+                }
+                return Err(CoreError::Io(e));
+            }
             files_done += 1;
             bytes_done = bytes_done.saturating_add(item.size);
             emit_progress(
@@ -561,7 +718,7 @@ fn append_tar_items<W: Write>(
 struct BombGuardedReader<R: Read> {
     inner: R,
     guard: ZipBombGuard,
-    bomb_err: Option<CoreError>,
+    bomb_err: Arc<Mutex<Option<CoreError>>>,
 }
 
 impl<R: Read> Read for BombGuardedReader<R> {
@@ -571,7 +728,7 @@ impl<R: Read> Read for BombGuardedReader<R> {
             && let Err(e) = self.guard.record(n as u64)
         {
             let msg = e.to_string();
-            self.bomb_err = Some(e);
+            *self.bomb_err.lock() = Some(e);
             return Err(std::io::Error::other(msg));
         }
         Ok(n)
@@ -586,25 +743,11 @@ pub(crate) fn open_decompressed_stream(
     match format {
         ArchiveFormat::Tar => Ok(Box::new(file)),
         ArchiveFormat::TarZst => Ok(Box::new(zstd::stream::read::Decoder::new(file)?)),
-        ArchiveFormat::TarGz => Ok(Box::new(flate2::read::GzDecoder::new(file))),
+        ArchiveFormat::TarGz => Ok(Box::new(flate2::read::MultiGzDecoder::new(file))),
         ArchiveFormat::TarXz => Ok(Box::new(liblzma::read::XzDecoder::new(file))),
-        ArchiveFormat::TarBz2 => Ok(Box::new(bzip2::read::BzDecoder::new(file))),
+        ArchiveFormat::TarBz2 => Ok(Box::new(bzip2::read::MultiBzDecoder::new(file))),
         _ => Err(CoreError::UnsupportedFormat(
             format.display_name().to_string(),
         )),
-    }
-}
-
-fn map_level_to_zstd(level: i32) -> i32 {
-    match level.clamp(1, 9) {
-        1 => 1,
-        2 => 2,
-        3 => 3,
-        4 => 5,
-        5 => 7,
-        6 => 10,
-        7 => 13,
-        8 => 16,
-        _ => 19,
     }
 }

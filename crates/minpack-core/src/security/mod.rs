@@ -101,19 +101,21 @@ pub fn sanitize_archive_path(raw_path: &str) -> CoreResult<PathBuf> {
     Ok(clean)
 }
 
-/// Joins destination root and sanitized relative path, ensuring the result cannot escape `dest_root`.
+/// Joins destination root and sanitized relative path, ensuring the result cannot escape `dest_root`
+/// and no existing intermediate component inside `dest_root` is a symlink.
 pub fn safe_join(dest_root: &Path, archive_entry_path: &str) -> CoreResult<PathBuf> {
     let rel = sanitize_archive_path(archive_entry_path)?;
     if rel.as_os_str().is_empty() {
         return Ok(to_windows_long_path(dest_root));
     }
+    reject_symlink_components_under(dest_root, &rel, archive_entry_path)?;
     let full = dest_root.join(rel);
     Ok(to_windows_long_path(&full))
 }
 
 /// Joins destination root and sanitized relative path strictly for a file entry.
-/// Rejects empty relative paths (such as `"."`, `"./"`, `"/"`) to prevent escaping `dest_root`
-/// under `OverwritePolicy::Rename` or attempting to overwrite `dest_root` itself.
+/// Rejects empty relative paths (such as `"."`, `"./"`, `"/"`) and existing symlink components
+/// under `dest_root` to prevent escaping `dest_root` on extraction.
 pub fn safe_join_file(
     dest_root: &Path,
     archive_entry_path: &str,
@@ -131,12 +133,35 @@ pub fn safe_join_file(
     } else {
         rel
     };
+    reject_symlink_components_under(dest_root, &target_rel, archive_entry_path)?;
     let full = dest_root.join(target_rel);
     Ok(to_windows_long_path(&full))
 }
 
+fn reject_symlink_components_under(
+    dest_root: &Path,
+    rel: &Path,
+    raw_entry: &str,
+) -> CoreResult<()> {
+    let mut cur = dest_root.to_path_buf();
+    for comp in rel.components() {
+        cur.push(comp.as_os_str());
+        let check = to_windows_long_path(&cur);
+        match std::fs::symlink_metadata(&check) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(CoreError::ZipSlipBlocked(raw_entry.to_string()));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(_) => break,
+        }
+    }
+    Ok(())
+}
+
 /// Automatically converts paths >= 240 UTF-16 code units on Windows into `\\?\` extended paths
-/// after lexical normalization so deeply nested extractions never fail with `ERROR_PATH_NOT_FOUND`.
+/// after resolving relative paths and lexical normalization so deeply nested extractions never
+/// fail with `ERROR_PATH_NOT_FOUND`.
 pub fn to_windows_long_path(path: &Path) -> PathBuf {
     #[cfg(windows)]
     {
@@ -145,11 +170,18 @@ pub fn to_windows_long_path(path: &Path) -> PathBuf {
         if s.starts_with(r"\\?\") || s.starts_with(r"\\.\") {
             return path.to_path_buf();
         }
-        let utf16_len = path.as_os_str().encode_wide().count();
-        if utf16_len >= 240 {
-            let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+        let candidate = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            match std::path::absolute(path) {
+                Ok(abs) => abs,
+                Err(_) => return path.to_path_buf(),
+            }
+        };
+        let utf16_len = candidate.as_os_str().encode_wide().count();
+        if utf16_len >= 240 && candidate.is_absolute() {
             let mut normalized = PathBuf::new();
-            for comp in abs.components() {
+            for comp in candidate.components() {
                 match comp {
                     Component::CurDir => {}
                     Component::ParentDir => {
@@ -170,7 +202,7 @@ pub fn to_windows_long_path(path: &Path) -> PathBuf {
 
 /// Atomically opens/creates an output file under the selected overwrite policy.
 /// Uses `OpenOptions::create_new(true)` for `Skip` and `Rename` to eliminate TOCTOU races
-/// during Rayon parallel extraction.
+/// during Rayon parallel extraction, and refuses to follow pre-existing symlinks on `Overwrite`.
 pub fn open_output_file_atomic(
     path: &Path,
     policy: OverwritePolicy,
@@ -181,6 +213,11 @@ pub fn open_output_file_atomic(
     let target = to_windows_long_path(path);
     match policy {
         OverwritePolicy::Overwrite => {
+            if let Ok(meta) = std::fs::symlink_metadata(&target)
+                && meta.file_type().is_symlink()
+            {
+                return Err(CoreError::ZipSlipBlocked(path.display().to_string()));
+            }
             let file = std::fs::File::create(&target)?;
             Ok(Some((file, target)))
         }
@@ -251,40 +288,6 @@ pub fn apply_mtime(file: &std::fs::File, modified_unix: Option<i64>) {
     }
 }
 
-/// Resolves output file path under the selected overwrite policy.
-/// Returns `Ok(None)` when the entry should be skipped.
-pub fn resolve_overwrite_path(path: &Path, policy: OverwritePolicy) -> CoreResult<Option<PathBuf>> {
-    if !path.exists() {
-        return Ok(Some(path.to_path_buf()));
-    }
-    match policy {
-        OverwritePolicy::Overwrite => Ok(Some(path.to_path_buf())),
-        OverwritePolicy::Skip => Ok(None),
-        OverwritePolicy::Rename => {
-            let parent = path.parent().unwrap_or_else(|| Path::new("."));
-            let stem = path
-                .file_stem()
-                .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "file".to_string());
-            let ext = path
-                .extension()
-                .map(|e| format!(".{}", e.to_string_lossy()))
-                .unwrap_or_default();
-
-            for i in 1..10_000u32 {
-                let candidate = parent.join(format!("{stem} ({i}){ext}"));
-                if !candidate.exists() {
-                    return Ok(Some(to_windows_long_path(&candidate)));
-                }
-            }
-            Err(CoreError::Other(format!(
-                "Could not find unique filename for {}",
-                path.display()
-            )))
-        }
-    }
-}
-
 #[derive(Debug, Clone)]
 pub struct SmartExtractPlan {
     pub effective_dest: PathBuf,
@@ -317,20 +320,21 @@ pub fn plan_smart_extract(
             let mut non_junk_count = 0usize;
             for p in normalized_paths {
                 let clean = p.replace('\\', "/");
-                let trimmed = clean.trim_matches('/');
-                if trimmed.is_empty() {
+                let segs: Vec<&str> = clean
+                    .split('/')
+                    .filter(|s| !s.is_empty() && *s != ".")
+                    .collect();
+                if segs.is_empty() {
                     continue;
                 }
-                if strip_os_junk && is_os_junk_entry(trimmed) {
+                let normalized = segs.join("/");
+                if strip_os_junk && is_os_junk_entry(&normalized) {
                     continue;
                 }
                 non_junk_count += 1;
-                let mut parts = trimmed.split('/');
-                if let Some(first) = parts.next() {
-                    top_roots.insert(first.to_string());
-                    if parts.next().is_some() || clean.ends_with('/') {
-                        single_root_is_dir = true;
-                    }
+                top_roots.insert(segs[0].to_string());
+                if segs.len() > 1 || clean.ends_with('/') {
+                    single_root_is_dir = true;
                 }
             }
 
@@ -358,7 +362,16 @@ pub fn archive_stem_name(path: &Path) -> String {
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "Extracted".to_string());
-    let lower = file_name.to_ascii_lowercase();
+    // First strip any trailing 3-digit numeric split volume suffix (`.001`..`.999`)
+    let mut base_name = file_name.as_str();
+    if let Some((prefix, ext)) = base_name.rsplit_once('.')
+        && ext.len() == 3
+        && ext.bytes().all(|b| b.is_ascii_digit())
+        && !prefix.is_empty()
+    {
+        base_name = prefix;
+    }
+    let lower = base_name.to_ascii_lowercase();
 
     let mut raw_stem: Option<String> = None;
 
@@ -368,19 +381,17 @@ pub fn archive_stem_name(path: &Path) -> String {
     {
         let digits = &before_rar[pos + 5..];
         if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) && pos > 0 {
-            raw_stem = Some(file_name[..pos].to_string());
+            raw_stem = Some(base_name[..pos].to_string());
         }
     }
 
-    // Strip compound extensions including split volumes (`.zip.001`, `.7z.001`, `.mpk.001`)
+    // Strip compound extensions (`.tar.zst`, `.tar.gz`, `.tar.xz`, `.tar.bz2`)
     if raw_stem.is_none() {
-        for compound in [
-            ".tar.zst", ".tar.gz", ".tar.xz", ".tar.bz2", ".zip.001", ".7z.001", ".mpk.001",
-        ] {
+        for compound in [".tar.zst", ".tar.gz", ".tar.xz", ".tar.bz2"] {
             if lower.ends_with(compound) {
-                let cut = file_name.len() - compound.len();
+                let cut = base_name.len() - compound.len();
                 if cut > 0 {
-                    raw_stem = Some(file_name[..cut].to_string());
+                    raw_stem = Some(base_name[..cut].to_string());
                     break;
                 }
             }
@@ -388,7 +399,8 @@ pub fn archive_stem_name(path: &Path) -> String {
     }
 
     let mut stem = raw_stem.unwrap_or_else(|| {
-        path.file_stem()
+        Path::new(base_name)
+            .file_stem()
             .map(|s| s.to_string_lossy().into_owned())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "Extracted".to_string())
@@ -418,6 +430,7 @@ pub struct ZipBombGuard {
     written: AtomicU64,
     max_ratio: f64,
     min_trigger_bytes: u64,
+    early_extreme_trigger: bool,
     disabled: bool,
 }
 
@@ -427,7 +440,8 @@ impl ZipBombGuard {
             archive_size: archive_size.max(1024),
             written: AtomicU64::new(0),
             max_ratio: 150.0,
-            min_trigger_bytes: 512 * 1024 * 1024, // Only trigger above 512 MiB expanded
+            min_trigger_bytes: 512 * 1024 * 1024, // Standard trigger above 512 MiB expanded
+            early_extreme_trigger: true,
             disabled: allow_high_ratio,
         }
     }
@@ -443,6 +457,7 @@ impl ZipBombGuard {
             written: AtomicU64::new(0),
             max_ratio,
             min_trigger_bytes,
+            early_extreme_trigger: false,
             disabled: allow_high_ratio,
         }
     }
@@ -451,15 +466,18 @@ impl ZipBombGuard {
         if self.disabled {
             return Ok(());
         }
-        let total = self.written.fetch_add(delta, Ordering::Relaxed) + delta;
-        if total >= self.min_trigger_bytes {
-            let ratio = total as f64 / self.archive_size as f64;
-            if ratio > self.max_ratio {
-                return Err(CoreError::ZipBombDetected {
-                    expanded_bytes: total,
-                    ratio,
-                });
-            }
+        let total = self
+            .written
+            .fetch_add(delta, Ordering::Relaxed)
+            .saturating_add(delta);
+        let ratio = total as f64 / self.archive_size as f64;
+        if (total >= self.min_trigger_bytes && ratio > self.max_ratio)
+            || (self.early_extreme_trigger && total >= 64 * 1024 * 1024 && ratio > 1000.0)
+        {
+            return Err(CoreError::ZipBombDetected {
+                expanded_bytes: total,
+                ratio,
+            });
         }
         Ok(())
     }

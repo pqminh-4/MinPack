@@ -13,6 +13,7 @@ use std::f32::consts::{PI, TAU};
 
 pub struct AuroraBackdrop {
     pub palette: Palette,
+    #[allow(dead_code)]
     pub accent_phase: f32,
 }
 
@@ -31,43 +32,22 @@ impl<M> canvas::Program<M> for AuroraBackdrop {
         let w = bounds.width;
         let h = bounds.height;
 
-        // 1. Base frosted window fill with silky diagonal Aurora sheen
+        // 1. Calm 2-tone diagonal ambient wash (Sequoia Terracotta Dark / Warm Porcelain Light)
         if self.palette.is_dark {
             let base_grad = gradient::Linear::new(Point::ORIGIN, Point::new(w, h))
-                .add_stop(0.0, rgba(16, 26, 44, self.palette.base_bg.a))
-                .add_stop(0.42, self.palette.base_bg)
-                .add_stop(1.0, rgba(11, 14, 24, self.palette.base_bg.a));
+                .add_stop(0.0, rgba(35, 25, 22, self.palette.base_bg.a))
+                .add_stop(0.48, self.palette.base_bg)
+                .add_stop(1.0, rgba(21, 24, 31, self.palette.base_bg.a));
             frame.fill_rectangle(Point::ORIGIN, bounds.size(), base_grad);
         } else {
             let base_grad = gradient::Linear::new(Point::ORIGIN, Point::new(w, h))
-                .add_stop(0.0, rgba(247, 250, 255, self.palette.base_bg.a))
-                .add_stop(0.55, self.palette.base_bg)
-                .add_stop(1.0, rgba(238, 242, 249, self.palette.base_bg.a));
+                .add_stop(0.0, rgba(249, 243, 236, self.palette.base_bg.a))
+                .add_stop(0.52, self.palette.base_bg)
+                .add_stop(1.0, rgba(238, 242, 248, self.palette.base_bg.a));
             frame.fill_rectangle(Point::ORIGIN, bounds.size(), base_grad);
         }
 
-        // 2. Velvety 36-layer radial ambient Aurora bloom behind hero region (zero banding)
-        let shift = (self.accent_phase * 0.6).sin() * 14.0;
-        if self.palette.is_dark {
-            let cyan_center = Point::new(w * 0.22 + shift, h * 0.22);
-            fill_soft_radial_glow(&mut frame, cyan_center, w * 0.50, 86, 212, 224, 0.13);
-            fill_soft_radial_glow(
-                &mut frame,
-                Point::new(w * 0.34 + shift, h * 0.28),
-                w * 0.44,
-                46,
-                124,
-                246,
-                0.08,
-            );
-            let violet_center = Point::new(w * 0.84 - shift * 0.6, h * 0.14);
-            fill_soft_radial_glow(&mut frame, violet_center, w * 0.44, 99, 102, 241, 0.08);
-        } else {
-            let sky_center = Point::new(w * 0.20 + shift, h * 0.18);
-            fill_soft_radial_glow(&mut frame, sky_center, w * 0.48, 56, 189, 248, 0.08);
-        }
-
-        // 3. Subtle top divider below 42px custom titlebar
+        // 2. Subtle top divider below 42px custom titlebar
         let divider = Path::line(Point::new(0.0, 42.0), Point::new(w, 42.0));
         frame.stroke(
             &divider,
@@ -129,9 +109,8 @@ impl<M> canvas::Program<M> for AuroraProgressBar {
         let fill_w = (w * frac).max(h);
         let fill_path = Path::rounded_rectangle(Point::ORIGIN, Size::new(fill_w, h), radius);
         let grad = gradient::Linear::new(Point::new(0.0, 0.0), Point::new(w, 0.0))
-            .add_stop(0.0, self.palette.accent_alt)
-            .add_stop(0.55, self.palette.accent)
-            .add_stop(1.0, hex(0x7CF4FF));
+            .add_stop(0.0, self.palette.accent)
+            .add_stop(1.0, self.palette.accent_alt);
         frame.fill(&fill_path, grad);
 
         // Subtle moving specular highlight along active bar
@@ -338,7 +317,7 @@ impl<M> canvas::Program<M> for SpinnerIconHalo {
         frame.stroke(
             &Path::circle(c, r),
             Stroke::default()
-                .with_color(rgba(86, 212, 224, 0.18))
+                .with_color(rgba(224, 134, 75, 0.22))
                 .with_width(2.0),
         );
 

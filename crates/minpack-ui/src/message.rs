@@ -75,7 +75,6 @@ pub enum Message {
     SystemEvent(Event),
     WindowCloseRequested(window::Id),
     WindowCloseFinalize(window::Id, bool),
-    AnimationTick,
     TelemetryTick,
     PollProgress,
     CancelActiveJob,
@@ -268,4 +267,8 @@ pub enum Message {
 
     // Notifications
     DismissToast,
+
+    // Optional automated visual QA capture (--qa-capture <path>)
+    QaCaptureTrigger,
+    QaScreenshotCaptured(window::Screenshot),
 }

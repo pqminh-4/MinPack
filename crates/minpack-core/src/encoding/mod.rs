@@ -104,11 +104,32 @@ pub fn decode_text_preview(
         );
     }
 
-    // Check UTF-8 / UTF-16 BOMs first
-    if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF])
-        && let Ok(s) = std::str::from_utf8(rest)
-    {
-        return (s.to_string(), "UTF-8 (BOM)".to_string());
+    // Check UTF-8 / UTF-32 / UTF-16 BOMs first (UTF-32 LE starts with FF FE 00 00 so check before UTF-16 LE)
+    if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        match std::str::from_utf8(rest) {
+            Ok(s) => return (s.to_string(), "UTF-8 (BOM)".to_string()),
+            Err(err) if err.error_len().is_none() && err.valid_up_to() + 4 >= rest.len() => {
+                let valid_prefix = std::str::from_utf8(&rest[..err.valid_up_to()]).unwrap_or("");
+                return (valid_prefix.to_string(), "UTF-8 (BOM)".to_string());
+            }
+            Err(_) => {}
+        }
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE, 0x00, 0x00]) {
+        let mut s = String::with_capacity(rest.len() / 4);
+        for &chunk in rest.as_chunks::<4>().0 {
+            let cp = u32::from_le_bytes(chunk);
+            s.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
+        }
+        return (s, "UTF-32 LE".to_string());
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0x00, 0x00, 0xFE, 0xFF]) {
+        let mut s = String::with_capacity(rest.len() / 4);
+        for &chunk in rest.as_chunks::<4>().0 {
+            let cp = u32::from_be_bytes(chunk);
+            s.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
+        }
+        return (s, "UTF-32 BE".to_string());
     }
     if bytes.starts_with(&[0xFF, 0xFE]) {
         let (cow, _, _) = encoding_rs::UTF_16LE.decode(&bytes[2..]);
@@ -281,6 +302,18 @@ pub fn decode_archive_paths(
         if e.is_utf8_flagged
             && let Ok(s) = std::str::from_utf8(&e.raw_path_bytes)
         {
+            if let Some((repaired, _)) = codepages::try_reverse_double_utf8(s) {
+                let nfc: String = repaired.nfc().collect();
+                double_utf8_count += 1;
+                if sample_fixes.len() < 12 {
+                    sample_fixes.push(SampleFix {
+                        original: s.to_string(),
+                        repaired: nfc.clone(),
+                    });
+                }
+                decoded.push(nfc);
+                continue;
+            }
             let nfc: String = s.nfc().collect();
             if nfc != s {
                 nfd_count += 1;

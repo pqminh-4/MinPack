@@ -1378,10 +1378,10 @@ pub fn theme_badge_row<'a>(app: &'a MinPackApp) -> Element<'a, Message> {
     for preset in ThemePreset::ALL {
         let on = app.theme == preset;
         let short = match preset {
-            ThemePreset::CosmicAurora => "COSMIC",
-            ThemePreset::ObsidianPrism => "Prism",
+            ThemePreset::CosmicAurora => "Sequoia",
+            ThemePreset::ObsidianPrism => "Slate",
             ThemePreset::SwissPorcelain => "Porcelain",
-            ThemePreset::HyperionVault => "Vault",
+            ThemePreset::HyperionVault => "Bronze",
         };
         r = r.push(
             button(text(short).size(10.5))

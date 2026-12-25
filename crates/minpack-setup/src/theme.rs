@@ -1,10 +1,12 @@
-//! Dual Design System for MinPack Setup:
-//! - COSMIC Aurora Dark (Default — synced with MinPack.exe Demo 01)
-//! - Swiss Porcelain Light (Crisp Braun / Windows 11 Light toggle)
+//! Dual Design System for MinPack Setup (macOS Sequoia / Arc Tactile Craft):
+//! - Sequoia Terracotta Dark (Warm Terracotta Amber + Bronze Slate)
+//! - Warm Porcelain Light (Warm Alabaster + Deep Terracotta)
+//!
+//! Note: blur_radius shadows omitted to avoid iced_tiny_skia blur artifacts.
 
 use iced::gradient;
 use iced::widget::{button, checkbox, container, text_input};
-use iced::{Background, Border, Color, Radians, Shadow, Theme, Vector};
+use iced::{Background, Border, Color, Radians, Shadow, Theme};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SetupTheme {
@@ -37,46 +39,46 @@ impl SetupTheme {
         match self {
             Self::CosmicAurora => Palette {
                 base_bg: if translucent {
-                    rgba(11, 15, 24, 0.78)
+                    rgba(18, 17, 19, 0.84)
                 } else {
-                    hex(0x0B0F18)
+                    hex(0x121113)
                 },
                 card_bg: if translucent {
-                    rgba(20, 28, 43, 0.74)
+                    rgba(29, 27, 32, 0.84)
                 } else {
-                    hex(0x141C2B)
+                    hex(0x1D1B20)
                 },
                 card_elevated: if translucent {
-                    rgba(26, 36, 56, 0.80)
+                    rgba(37, 34, 40, 0.90)
                 } else {
-                    hex(0x1A2438)
+                    hex(0x252228)
                 },
-                pill_bg: rgba(255, 255, 255, 0.065),
-                input_bg: rgba(9, 13, 21, 0.84),
-                warning_bg: rgba(251, 113, 133, 0.09),
-                warning_border: rgba(251, 113, 133, 0.30),
-                border: rgba(255, 255, 255, 0.11),
-                border_strong: rgba(255, 255, 255, 0.18),
-                text_primary: hex(0xECF2FA),
-                text_secondary: hex(0xB4C2D6),
-                text_muted: hex(0x7A8BA3),
-                accent: hex(0x56D4E0),
-                accent_alt: hex(0x2E7CF6),
-                accent_soft: rgba(86, 212, 224, 0.17),
-                accent_border: rgba(86, 212, 224, 0.42),
-                accent_fg: hex(0x04131A),
-                success: hex(0x3DD68C),
-                danger: hex(0xF43F5E),
-                danger_hover: hex(0xE11D48),
+                pill_bg: rgba(255, 255, 255, 0.06),
+                input_bg: rgba(16, 15, 18, 0.88),
+                warning_bg: rgba(236, 106, 122, 0.10),
+                warning_border: rgba(236, 106, 122, 0.30),
+                border: rgba(255, 255, 255, 0.10),
+                border_strong: rgba(255, 255, 255, 0.17),
+                text_primary: hex(0xF4F2EE),
+                text_secondary: hex(0xB5AFA8),
+                text_muted: hex(0x827C76),
+                accent: hex(0xE0864B),
+                accent_alt: hex(0x7C92B0),
+                accent_soft: rgba(224, 134, 75, 0.16),
+                accent_border: rgba(224, 134, 75, 0.40),
+                accent_fg: hex(0x1D0E05),
+                success: hex(0x42C98A),
+                danger: hex(0xEC6A7A),
+                danger_hover: hex(0xD94C5E),
                 danger_fg: hex(0xFFFFFF),
                 track_bg: rgba(255, 255, 255, 0.09),
                 is_dark: true,
             },
             Self::SwissPorcelain => Palette {
                 base_bg: if translucent {
-                    rgba(244, 246, 250, 0.88)
+                    rgba(246, 244, 239, 0.90)
                 } else {
-                    hex(0xF4F6FA)
+                    hex(0xF6F4EF)
                 },
                 card_bg: if translucent {
                     rgba(255, 255, 255, 0.90)
@@ -84,25 +86,25 @@ impl SetupTheme {
                     hex(0xFFFFFF)
                 },
                 card_elevated: hex(0xFFFFFF),
-                pill_bg: rgba(15, 19, 26, 0.055),
-                input_bg: hex(0xF2F5FA),
-                warning_bg: hex(0xFFF4EE),
-                warning_border: hex(0xF5C2AE),
-                border: hex(0xDCE2EE),
-                border_strong: hex(0xC5CFE0),
-                text_primary: hex(0x0F131A),
-                text_secondary: hex(0x3A4558),
-                text_muted: hex(0x6C788E),
-                accent: hex(0x0E90A8),
-                accent_alt: hex(0x2563EB),
-                accent_soft: rgba(14, 144, 168, 0.13),
-                accent_border: rgba(14, 144, 168, 0.40),
+                pill_bg: rgba(24, 22, 20, 0.055),
+                input_bg: hex(0xEFECE6),
+                warning_bg: hex(0xFFF3EE),
+                warning_border: hex(0xEBB9A5),
+                border: rgba(24, 22, 20, 0.11),
+                border_strong: rgba(24, 22, 20, 0.18),
+                text_primary: hex(0x181716),
+                text_secondary: hex(0x4F4B47),
+                text_muted: hex(0x7D7770),
+                accent: hex(0xC2571A),
+                accent_alt: hex(0x365578),
+                accent_soft: rgba(194, 87, 26, 0.10),
+                accent_border: rgba(194, 87, 26, 0.34),
                 accent_fg: hex(0xFFFFFF),
-                success: hex(0x0F8A56),
-                danger: hex(0xD9380E),
-                danger_hover: hex(0xBA2D08),
+                success: hex(0x157A4B),
+                danger: hex(0xBE2929),
+                danger_hover: hex(0x9E2020),
                 danger_fg: hex(0xFFFFFF),
-                track_bg: hex(0xE2E8F2),
+                track_bg: hex(0xE5E1D8),
                 is_dark: false,
             },
         }
@@ -156,15 +158,7 @@ pub fn frosted_card(p: Palette) -> container::Style {
             width: 1.0,
             radius: 12.0.into(),
         },
-        shadow: Shadow {
-            color: if p.is_dark {
-                rgba(0, 0, 0, 0.25)
-            } else {
-                rgba(15, 23, 42, 0.06)
-            },
-            offset: Vector::new(0.0, 4.0),
-            blur_radius: 12.0,
-        },
+        shadow: Shadow::default(),
         ..Default::default()
     }
 }
@@ -229,39 +223,27 @@ pub fn lang_group_container(p: Palette) -> container::Style {
     }
 }
 
+/// Tactile macOS Sequoia Satin Terracotta Primary CTA (~4% vertical sheen, zero neon glow).
 pub fn primary_cta_button(p: Palette, status: button::Status) -> button::Style {
-    let (start, end) = match status {
+    let (top, bottom) = match status {
         button::Status::Hovered => (
-            if p.is_dark {
-                hex(0x6BE3EE)
-            } else {
-                hex(0x14A2BC)
-            },
-            if p.is_dark {
-                hex(0x408BFF)
-            } else {
-                hex(0x3B76F6)
-            },
+            if p.is_dark { hex(0xEB955B) } else { hex(0xD46221) },
+            if p.is_dark { hex(0xD87A3F) } else { hex(0xB64F15) },
         ),
         button::Status::Pressed => (
-            if p.is_dark {
-                hex(0x47BAC6)
-            } else {
-                hex(0x0B7A90)
-            },
-            if p.is_dark {
-                hex(0x2164D6)
-            } else {
-                hex(0x1D4ED8)
-            },
+            if p.is_dark { hex(0xCB7036) } else { hex(0xA64711) },
+            if p.is_dark { hex(0xBC642D) } else { hex(0x963E0D) },
         ),
         button::Status::Disabled => (p.pill_bg, p.pill_bg),
-        button::Status::Active => (p.accent, p.accent_alt),
+        button::Status::Active => (
+            if p.is_dark { hex(0xE68D52) } else { hex(0xCC5C1D) },
+            if p.is_dark { hex(0xD1763B) } else { hex(0xB24C14) },
+        ),
     };
 
-    let grad = gradient::Linear::new(Radians(std::f32::consts::FRAC_PI_2))
-        .add_stop(0.0, start)
-        .add_stop(1.0, end);
+    let grad = gradient::Linear::new(Radians(std::f32::consts::PI))
+        .add_stop(0.0, top)
+        .add_stop(1.0, bottom);
 
     button::Style {
         background: Some(Background::Gradient(iced::Gradient::Linear(grad))),
@@ -274,57 +256,18 @@ pub fn primary_cta_button(p: Palette, status: button::Status) -> button::Style {
             color: if matches!(status, button::Status::Disabled) {
                 p.border
             } else {
-                rgba(255, 255, 255, 0.22)
+                rgba(255, 255, 255, 0.20)
             },
             width: 1.0,
             radius: 10.0.into(),
         },
-        shadow: Shadow {
-            color: if matches!(status, button::Status::Disabled) {
-                Color::TRANSPARENT
-            } else {
-                rgba(86, 212, 224, if p.is_dark { 0.26 } else { 0.20 })
-            },
-            offset: Vector::new(0.0, 4.0),
-            blur_radius: 16.0,
-        },
+        shadow: Shadow::default(),
         ..Default::default()
     }
 }
 
 pub fn solid_accent_button(p: Palette, status: button::Status) -> button::Style {
-    let bg = match status {
-        button::Status::Hovered => {
-            if p.is_dark {
-                hex(0x6CE2ED)
-            } else {
-                hex(0x12A0B8)
-            }
-        }
-        button::Status::Pressed => {
-            if p.is_dark {
-                hex(0x44BAC6)
-            } else {
-                hex(0x0A788E)
-            }
-        }
-        _ => p.accent,
-    };
-    button::Style {
-        background: Some(Background::Color(bg)),
-        text_color: p.accent_fg,
-        border: Border {
-            color: rgba(255, 255, 255, 0.18),
-            width: 1.0,
-            radius: 9.0.into(),
-        },
-        shadow: Shadow {
-            color: rgba(86, 212, 224, 0.22),
-            offset: Vector::new(0.0, 3.0),
-            blur_radius: 12.0,
-        },
-        ..Default::default()
-    }
+    primary_cta_button(p, status)
 }
 
 pub fn danger_button(p: Palette, status: button::Status) -> button::Style {
@@ -345,11 +288,7 @@ pub fn danger_button(p: Palette, status: button::Status) -> button::Style {
             width: 1.0,
             radius: 9.0.into(),
         },
-        shadow: Shadow {
-            color: rgba(217, 56, 14, 0.24),
-            offset: Vector::new(0.0, 3.0),
-            blur_radius: 12.0,
-        },
+        shadow: Shadow::default(),
         ..Default::default()
     }
 }
@@ -426,7 +365,7 @@ pub fn close_button(p: Palette, status: button::Status) -> button::Style {
     let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
     button::Style {
         background: Some(Background::Color(if hovered {
-            hex(0xE11D48)
+            hex(0xDC2626)
         } else {
             Color::TRANSPARENT
         })),

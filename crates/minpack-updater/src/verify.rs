@@ -32,7 +32,6 @@ pub const ALLOWED_REDIRECT_HOSTS: &[&str] = &[
     "github.com",
     "objects.githubusercontent.com",
     "release-assets.githubusercontent.com",
-    "raw.githubusercontent.com",
 ];
 
 pub fn default_private_key_path() -> PathBuf {
@@ -68,10 +67,6 @@ pub fn encode_hex(bytes: &[u8]) -> String {
         let _ = write!(&mut out, "{b:02x}");
     }
     out
-}
-
-pub fn embedded_public_key() -> UpdateResult<[u8; 32]> {
-    decode_hex_32(RELEASE_PUBLIC_KEY_HEX)
 }
 
 pub fn embedded_public_keyring() -> UpdateResult<Vec<(&'static str, [u8; 32])>> {
@@ -176,17 +171,42 @@ pub fn validate_allowed_release_url(url: &str) -> UpdateResult<()> {
 }
 
 /// Validates an HTTP redirect target URL: MUST be HTTPS on an official GitHub / GitHub Assets host.
+/// When redirecting on `github.com`, also restricts the path to the official MinPack repository.
 pub fn validate_allowed_redirect_url(url: &str) -> UpdateResult<()> {
-    let rest = url
-        .strip_prefix("https://")
-        .ok_or_else(|| UpdateError::DisallowedUrl(url.to_string()))?;
-    if url.bytes().any(|b| b <= 0x20 || b == b'\\' || b == b'@') {
+    let lower_scheme = url
+        .get(..8)
+        .map(|s| s.eq_ignore_ascii_case("https://"))
+        .unwrap_or(false);
+    if !lower_scheme {
         return Err(UpdateError::DisallowedUrl(url.to_string()));
     }
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let host = authority.split(':').next().unwrap_or("");
-    if authority.contains(':') && !authority.ends_with(":443") {
+    let rest = &url[8..];
+    if url
+        .bytes()
+        .any(|b| b <= 0x20 || b == 0x7F || b == b'\\' || b == b'@')
+    {
         return Err(UpdateError::DisallowedUrl(url.to_string()));
+    }
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let path_and_query = &rest[authority_end..];
+    let host = if let Some((h, port)) = authority.split_once(':') {
+        if port != "443" {
+            return Err(UpdateError::DisallowedUrl(url.to_string()));
+        }
+        h
+    } else {
+        authority
+    };
+    if host.eq_ignore_ascii_case("github.com") {
+        let lower_path = path_and_query.to_ascii_lowercase();
+        if !lower_path.starts_with("/pqminh-4/minpack/")
+            || lower_path.contains("..")
+            || lower_path.contains("%2e")
+        {
+            return Err(UpdateError::DisallowedUrl(url.to_string()));
+        }
+        return Ok(());
     }
     if ALLOWED_REDIRECT_HOSTS
         .iter()
@@ -268,12 +288,17 @@ pub fn generate_release_keypair(private_key_path: &Path) -> UpdateResult<String>
         std::fs::create_dir_all(parent)?;
     }
     let key_b64 = Zeroizing::new(base64::engine::general_purpose::STANDARD.encode(*secret));
-    std::fs::write(private_key_path, key_b64.as_bytes())?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(private_key_path, std::fs::Permissions::from_mode(0o600));
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
     }
+    let mut f = opts.open(private_key_path)?;
+    use std::io::Write;
+    f.write_all(key_b64.as_bytes())?;
+    f.sync_all()?;
     Ok(pub_hex)
 }
 

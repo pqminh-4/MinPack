@@ -13,7 +13,7 @@ mod telemetry;
 mod theme;
 mod views;
 
-use iced::{Size, window};
+use iced::{Font, Size, window};
 use minpack_core::CreateFormat;
 use minpack_updater::AppSettings;
 use state::{MinPackApp, StartupAction};
@@ -64,11 +64,13 @@ fn try_handle_internal_apply_update() -> bool {
     true
 }
 
-fn parse_startup_args() -> (StartupAction, Option<String>) {
+fn parse_startup_args() -> (StartupAction, Option<String>, Option<PathBuf>, bool) {
     let mut paths: Vec<PathBuf> = Vec::new();
     let mut updated_from: Option<String> = None;
     let mut action: Option<String> = None;
     let mut out_path: Option<PathBuf> = None;
+    let mut qa_capture: Option<PathBuf> = None;
+    let mut qa_light = false;
 
     let mut args = std::env::args_os().skip(1);
     while let Some(arg) = args.next() {
@@ -85,6 +87,12 @@ fn parse_startup_args() -> (StartupAction, Option<String>) {
             }
             "--create-vault" => {
                 action = Some("create-vault".to_string());
+            }
+            "--qa-capture" => {
+                qa_capture = args.next().map(PathBuf::from);
+            }
+            "--qa-light" => {
+                qa_light = true;
             }
             _ => {
                 let p = PathBuf::from(arg);
@@ -124,7 +132,7 @@ fn parse_startup_args() -> (StartupAction, Option<String>) {
         _ => StartupAction::OpenPaths(paths),
     };
 
-    (startup, updated_from)
+    (startup, updated_from, qa_capture, qa_light)
 }
 
 fn default_quick_out(first: &std::path::Path, ext: &str) -> PathBuf {
@@ -150,13 +158,21 @@ fn main() -> iced::Result {
         minpack_updater::cleanup_old_update_files(&exe);
     }
 
-    let (startup, updated_from) = parse_startup_args();
+    let (startup, updated_from, qa_capture, qa_light) = parse_startup_args();
     let saved = AppSettings::load_default();
     let init_w = saved.window_width.unwrap_or(1380.0).clamp(1040.0, 3840.0);
     let init_h = saved.window_height.unwrap_or(840.0).clamp(680.0, 2160.0);
 
+    let is_qa = qa_capture.is_some();
     iced::application(
-        move || MinPackApp::boot(startup.clone(), updated_from.clone()),
+        move || {
+            MinPackApp::boot(
+                startup.clone(),
+                updated_from.clone(),
+                qa_capture.clone(),
+                qa_light,
+            )
+        },
         MinPackApp::update,
         MinPackApp::view,
     )
@@ -164,10 +180,19 @@ fn main() -> iced::Result {
     .theme(MinPackApp::iced_theme)
     .style(MinPackApp::style)
     .subscription(MinPackApp::subscription)
+    .font(include_bytes!("../assets/fonts/Inter-Regular.ttf"))
+    .font(include_bytes!("../assets/fonts/Inter-Medium.ttf"))
+    .font(include_bytes!("../assets/fonts/Inter-SemiBold.ttf"))
+    .font(include_bytes!("../assets/fonts/Inter-Bold.ttf"))
+    .font(include_bytes!("../assets/fonts/BeVietnamPro-SemiBold.ttf"))
+    .font(include_bytes!("../assets/fonts/BeVietnamPro-Bold.ttf"))
+    .font(include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf"))
+    .font(include_bytes!("../assets/fonts/JetBrainsMono-Medium.ttf"))
+    .default_font(Font::with_name("Inter"))
     .window(window::Settings {
         size: Size::new(init_w, init_h),
         min_size: Some(Size::new(1040.0, 680.0)),
-        transparent: true,
+        transparent: !is_qa,
         exit_on_close_request: false,
         position: window::Position::Centered,
         icon: load_app_icon(),
@@ -339,7 +364,8 @@ mod tests {
         )
         .unwrap();
 
-        let (mut app, _) = MinPackApp::boot(StartupAction::OpenPaths(Vec::new()), None);
+        let (mut app, _) =
+            MinPackApp::boot(StartupAction::OpenPaths(Vec::new()), None, None, false);
         for idx in 0..3 {
             let opened =
                 Arc::new(OpenedArchive::open(&zip_path, None, None, EncodingChoice::Auto).unwrap());

@@ -2,7 +2,7 @@ use crate::error::{CoreError, CoreResult};
 use crate::format::split::BackingSource;
 use crate::format::zip_fmt::emit_progress;
 use crate::format::{
-    ArchiveDriver, ArchiveFormat, PartialFileGuard, RawEntry, collect_input_files,
+    ArchiveDriver, ArchiveFormat, PartialFileGuard, RawEntry, collect_input_files_with_cancel,
     drain_with_cancel, system_time_to_unix_i64,
 };
 use crate::progress::{
@@ -246,9 +246,11 @@ impl ArchiveDriver for SevenZDriver {
         let mut files_extracted = 0u64;
         let mut dirs_created = 0u64;
         let mut bytes_written = 0u64;
+        let mut bytes_progress = 0u64;
         let mut skipped_files = 0u64;
         let mut aborted_err: Option<CoreError> = None;
         let mut visit_pos = 0usize;
+        let mut remaining_wanted = wanted_ids.len();
 
         let res = reader.for_each_entries_with_decision(|entry, r| {
             let eid = visit_order.get(visit_pos).copied().unwrap_or(u32::MAX);
@@ -261,16 +263,23 @@ impl ArchiveDriver for SevenZDriver {
             if !wanted_ids.contains(&eid) {
                 return Ok(EntryDecision::Continue);
             }
+            remaining_wanted = remaining_wanted.saturating_sub(1);
+            let done_decision = if remaining_wanted == 0 {
+                EntryDecision::Stop
+            } else {
+                EntryDecision::Continue
+            };
+
             let meta = self.entries.get(eid as usize);
             if meta.is_some_and(|m| m.is_symlink) {
-                return Ok(EntryDecision::Continue);
+                return Ok(done_decision);
             }
             let dec_path = decoded_paths
                 .get(eid as usize)
                 .map(String::as_str)
                 .unwrap_or(entry.name.as_str());
             if opts.strip_os_junk && is_os_junk_entry(dec_path) {
-                return Ok(EntryDecision::Continue);
+                return Ok(done_decision);
             }
 
             if entry.is_directory {
@@ -289,7 +298,7 @@ impl ArchiveDriver for SevenZDriver {
                         }
                     }
                 }
-                return Ok(EntryDecision::Continue);
+                return Ok(done_decision);
             }
 
             let target = match safe_join_file(&plan.effective_dest, dec_path, opts.flat_extract) {
@@ -300,11 +309,33 @@ impl ArchiveDriver for SevenZDriver {
                 }
             };
 
+            // Read first decrypted chunk BEFORE opening/truncating any existing destination file
+            // so a wrong password never destroys the user's pre-existing file under Overwrite!
+            let is_encrypted = meta.is_some_and(|m| m.encrypted);
+            let mut buf = [0u8; 64 * 1024];
+            let first_n = match r.read(&mut buf) {
+                Ok(n) => n,
+                Err(e) => {
+                    aborted_err = Some(if is_encrypted {
+                        if pw_provided {
+                            CoreError::WrongPassword
+                        } else {
+                            CoreError::PasswordRequired {
+                                headers_encrypted: false,
+                            }
+                        }
+                    } else {
+                        CoreError::Io(e)
+                    });
+                    return Ok(EntryDecision::Stop);
+                }
+            };
+
             let (out_file, final_path) = match open_output_file_atomic(&target, opts.overwrite) {
                 Ok(Some(pair)) => pair,
                 Ok(None) => {
                     skipped_files += 1;
-                    bytes_written = bytes_written.saturating_add(entry.size);
+                    bytes_progress = bytes_progress.saturating_add(entry.size);
                     emit_progress(
                         progress,
                         task_id,
@@ -312,11 +343,11 @@ impl ArchiveDriver for SevenZDriver {
                         dec_path,
                         files_extracted + skipped_files,
                         files_total,
-                        bytes_written,
+                        bytes_progress,
                         bytes_total,
                         started,
                     );
-                    return Ok(EntryDecision::Continue);
+                    return Ok(done_decision);
                 }
                 Err(e) => {
                     aborted_err = Some(e);
@@ -326,30 +357,54 @@ impl ArchiveDriver for SevenZDriver {
 
             let mut guard = PartialFileGuard::new(final_path);
             let mut out = BufWriter::with_capacity(256 * 1024, out_file);
-            let mut buf = [0u8; 64 * 1024];
 
-            loop {
-                if cancel.is_cancelled() {
-                    aborted_err = Some(CoreError::Cancelled);
+            if first_n > 0 {
+                if let Err(e) = bomb_guard.record(first_n as u64) {
+                    aborted_err = Some(e);
                     return Ok(EntryDecision::Stop);
                 }
-                match r.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        if let Err(e) = bomb_guard.record(n as u64) {
-                            aborted_err = Some(e);
-                            return Ok(EntryDecision::Stop);
-                        }
-                        if let Err(e) = out.write_all(&buf[..n]) {
-                            aborted_err = Some(CoreError::Io(e));
-                            return Ok(EntryDecision::Stop);
-                        }
-                        bytes_written += n as u64;
+                if let Err(e) = out.write_all(&buf[..first_n]) {
+                    aborted_err = Some(CoreError::Io(e));
+                    return Ok(EntryDecision::Stop);
+                }
+                bytes_written += first_n as u64;
+                bytes_progress += first_n as u64;
+
+                loop {
+                    if cancel.is_cancelled() {
+                        aborted_err = Some(CoreError::Cancelled);
+                        return Ok(EntryDecision::Stop);
                     }
-                    Err(e) => {
-                        drop(out);
-                        drop(guard);
-                        return Err(SzError::from(e));
+                    match r.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            if let Err(e) = bomb_guard.record(n as u64) {
+                                aborted_err = Some(e);
+                                return Ok(EntryDecision::Stop);
+                            }
+                            if let Err(e) = out.write_all(&buf[..n]) {
+                                aborted_err = Some(CoreError::Io(e));
+                                return Ok(EntryDecision::Stop);
+                            }
+                            bytes_written += n as u64;
+                            bytes_progress += n as u64;
+                        }
+                        Err(e) => {
+                            drop(out);
+                            drop(guard);
+                            aborted_err = Some(if is_encrypted {
+                                if pw_provided {
+                                    CoreError::WrongPassword
+                                } else {
+                                    CoreError::PasswordRequired {
+                                        headers_encrypted: false,
+                                    }
+                                }
+                            } else {
+                                CoreError::Io(e)
+                            });
+                            return Ok(EntryDecision::Stop);
+                        }
                     }
                 }
             }
@@ -380,11 +435,11 @@ impl ArchiveDriver for SevenZDriver {
                 dec_path,
                 files_extracted + skipped_files,
                 files_total,
-                bytes_written,
+                bytes_progress,
                 bytes_total,
                 started,
             );
-            Ok(EntryDecision::Continue)
+            Ok(done_decision)
         });
 
         if let Some(err) = aborted_err {
@@ -521,7 +576,7 @@ pub fn create_sevenz_archive(
     }
 
     let started = Instant::now();
-    let items = collect_input_files(inputs, opts.skip_os_junk)?;
+    let items = collect_input_files_with_cancel(inputs, opts.skip_os_junk, cancel)?;
     let files_total = items.iter().filter(|i| !i.is_dir).count() as u64;
     let input_bytes: u64 = items.iter().map(|i| i.size).sum();
 
@@ -743,37 +798,28 @@ impl Read for LazyCancelProgressReader<'_> {
 }
 
 /// Builds the exact entry-index visitation sequence used by `ArchiveReader::for_each_entries_with_decision`
-/// (all streamed entries block-by-block, followed by all empty/directory entries with no block),
+/// in O(B + F) time (all streamed entries block-by-block, followed by all non-streamed/empty/directory entries),
 /// preserving exact 1:1 identity even when a `.7z` contains duplicate filenames.
 fn build_7z_visit_order(archive: &Archive) -> Vec<u32> {
-    let mut order = Vec::with_capacity(archive.files.len());
-    for block_idx in 0..archive.blocks.len() {
-        for (file_idx, f) in archive.files.iter().enumerate() {
-            if archive
-                .stream_map
-                .file_block_index
-                .get(file_idx)
-                .copied()
-                .flatten()
-                == Some(block_idx)
-                && f.has_stream
-            {
-                order.push(file_idx as u32);
-            }
-        }
-    }
-    for (file_idx, _) in archive.files.iter().enumerate() {
-        if archive
+    let mut by_block: Vec<Vec<u32>> = vec![Vec::new(); archive.blocks.len()];
+    let mut no_stream: Vec<u32> = Vec::new();
+    for (file_idx, f) in archive.files.iter().enumerate() {
+        let block_opt = archive
             .stream_map
             .file_block_index
             .get(file_idx)
             .copied()
-            .flatten()
-            .is_none()
-        {
-            order.push(file_idx as u32);
+            .flatten();
+        match (f.has_stream, block_opt) {
+            (true, Some(bi)) if bi < by_block.len() => by_block[bi].push(file_idx as u32),
+            _ => no_stream.push(file_idx as u32),
         }
     }
+    let mut order = Vec::with_capacity(archive.files.len());
+    for bucket in by_block {
+        order.extend(bucket);
+    }
+    order.extend(no_stream);
     order
 }
 
@@ -830,8 +876,8 @@ fn describe_7z_method(archive: &Archive, file_idx: usize) -> String {
 fn to_sz_password(password: Option<&[u8]>) -> Password {
     match password {
         Some(bytes) if !bytes.is_empty() => {
-            let s = String::from_utf8_lossy(bytes);
-            Password::from(s.as_ref())
+            let s = zeroize::Zeroizing::new(String::from_utf8_lossy(bytes).into_owned());
+            Password::from(s.as_str())
         }
         _ => Password::empty(),
     }

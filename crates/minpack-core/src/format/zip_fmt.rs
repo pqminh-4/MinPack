@@ -1,8 +1,7 @@
 use crate::error::{CoreError, CoreResult};
 use crate::format::split::{BackingSource, SourceStream};
 use crate::format::{
-    ArchiveDriver, ArchiveFormat, PartialFileGuard, RawEntry, SourceFileItem, collect_input_files,
-    drain_with_cancel,
+    ArchiveDriver, ArchiveFormat, PartialFileGuard, RawEntry, SourceFileItem, drain_with_cancel,
 };
 use crate::progress::{
     CancelToken, CompressOptions, CompressReport, CreateFormat, ExtractOptions, ExtractReport,
@@ -137,7 +136,13 @@ impl ArchiveDriver for ZipDriver {
         let mut buf = Vec::with_capacity((entry.uncompressed_size as usize).min(max_bytes));
         let mut limited = zf.by_ref().take(max_bytes as u64 + 1);
         limited.read_to_end(&mut buf).map_err(|e| {
-            if entry.encrypted && password.is_some_and(|p| !p.is_empty()) {
+            if entry.encrypted
+                && password.is_some_and(|p| !p.is_empty())
+                && matches!(
+                    e.kind(),
+                    std::io::ErrorKind::InvalidData | std::io::ErrorKind::UnexpectedEof
+                )
+            {
                 CoreError::WrongPassword
             } else {
                 CoreError::Io(e)
@@ -231,7 +236,8 @@ impl ArchiveDriver for ZipDriver {
 
         let files_total = file_entries.len() as u64;
         let files_done = AtomicU64::new(0);
-        let bytes_done = AtomicU64::new(0);
+        let bytes_written = AtomicU64::new(0);
+        let bytes_progress = AtomicU64::new(0);
         let skipped = AtomicU64::new(0);
         let bomb_guard = ZipBombGuard::new(self.archive_size, opts.allow_high_ratio);
 
@@ -253,7 +259,7 @@ impl ArchiveDriver for ZipDriver {
         let flat = opts.flat_extract;
         let restore_mtime = opts.restore_mtime;
 
-        pool.install(|| -> CoreResult<()> {
+        let extract_res = pool.install(|| -> CoreResult<()> {
             file_entries.par_iter().try_for_each_init(
                 || -> CoreResult<ZipArchive<SourceStream>> {
                     let s = source.open_stream()?;
@@ -278,7 +284,8 @@ impl ArchiveDriver for ZipDriver {
                     else {
                         skipped.fetch_add(1, Ordering::Relaxed);
                         let done_f = files_done.fetch_add(1, Ordering::Relaxed) + 1;
-                        let done_b = bytes_done.fetch_add(raw_size, Ordering::Relaxed) + raw_size;
+                        let done_p =
+                            bytes_progress.fetch_add(raw_size, Ordering::Relaxed) + raw_size;
                         emit_progress(
                             progress,
                             task_id,
@@ -286,7 +293,7 @@ impl ArchiveDriver for ZipDriver {
                             dec_path,
                             done_f,
                             files_total,
-                            done_b,
+                            done_p,
                             bytes_total,
                             started,
                         );
@@ -301,7 +308,14 @@ impl ArchiveDriver for ZipDriver {
                             return Err(CoreError::Cancelled);
                         }
                         let n = zf.read(&mut buf).map_err(|e| {
-                            if encrypted && pw_ref.is_some() {
+                            if encrypted
+                                && pw_ref.is_some()
+                                && matches!(
+                                    e.kind(),
+                                    std::io::ErrorKind::InvalidData
+                                        | std::io::ErrorKind::UnexpectedEof
+                                )
+                            {
                                 CoreError::WrongPassword
                             } else {
                                 CoreError::Io(e)
@@ -312,7 +326,8 @@ impl ArchiveDriver for ZipDriver {
                         }
                         bomb_guard.record(n as u64)?;
                         out.write_all(&buf[..n])?;
-                        bytes_done.fetch_add(n as u64, Ordering::Relaxed);
+                        bytes_written.fetch_add(n as u64, Ordering::Relaxed);
+                        bytes_progress.fetch_add(n as u64, Ordering::Relaxed);
                     }
                     out.flush()?;
                     let inner_file = out
@@ -325,7 +340,7 @@ impl ArchiveDriver for ZipDriver {
                     guard.defuse();
 
                     let done_f = files_done.fetch_add(1, Ordering::Relaxed) + 1;
-                    let done_b = bytes_done.load(Ordering::Relaxed);
+                    let done_p = bytes_progress.load(Ordering::Relaxed);
                     emit_progress(
                         progress,
                         task_id,
@@ -333,16 +348,20 @@ impl ArchiveDriver for ZipDriver {
                         dec_path,
                         done_f,
                         files_total,
-                        done_b,
+                        done_p,
                         bytes_total,
                         started,
                     );
                     Ok(())
                 },
             )
-        })?;
+        });
+        if let Err(e) = extract_res {
+            cancel.cancel();
+            return Err(e);
+        }
 
-        let final_bytes = bytes_done.load(Ordering::Relaxed);
+        let final_bytes = bytes_written.load(Ordering::Relaxed);
         let final_skipped = skipped.load(Ordering::Relaxed);
         let final_files = files_done
             .load(Ordering::Relaxed)
@@ -469,7 +488,7 @@ pub fn create_zip_archive(
     }
 
     let started = Instant::now();
-    let items = collect_input_files(inputs, opts.skip_os_junk)?;
+    let items = crate::format::collect_input_files_with_cancel(inputs, opts.skip_os_junk, cancel)?;
     let files_total = items.iter().filter(|i| !i.is_dir).count() as u64;
     let input_bytes: u64 = items.iter().map(|i| i.size).sum();
 
@@ -479,21 +498,30 @@ pub fn create_zip_archive(
         fs::create_dir_all(to_windows_long_path(parent))?;
     }
 
-    let method = match opts.format {
-        CreateFormat::ZipZstd => CompressionMethod::Zstd,
-        _ => CompressionMethod::Deflated,
+    let (method, zip_level) = if opts.level <= 0 {
+        (CompressionMethod::Stored, None)
+    } else {
+        match opts.format {
+            CreateFormat::ZipZstd => (
+                CompressionMethod::Zstd,
+                Some(crate::format::map_level_to_zstd(opts.level) as i64),
+            ),
+            _ => (
+                CompressionMethod::Deflated,
+                Some(opts.level.clamp(1, 9) as i64),
+            ),
+        }
     };
-    let zip_level = opts.level.clamp(1, 9) as i64;
 
     fn build_file_opts<'a>(
         method: CompressionMethod,
-        zip_level: i64,
+        zip_level: Option<i64>,
         pw: Option<&'a str>,
         mtime: Option<DateTime>,
     ) -> zip::write::FileOptions<'a, 'a, ()> {
         let mut o = zip::write::FileOptions::default()
             .compression_method(method)
-            .compression_level(Some(zip_level))
+            .compression_level(zip_level)
             .large_file(false);
         if let Some(dt) = mtime {
             o = o.last_modified_time(dt);
@@ -705,6 +733,15 @@ pub fn rewrite_zip_utf8(
     repaired_paths: &[String],
     output_zip: &Path,
 ) -> CoreResult<u64> {
+    rewrite_zip_utf8_with_cancel(source_zip, repaired_paths, output_zip, &CancelToken::new())
+}
+
+pub fn rewrite_zip_utf8_with_cancel(
+    source_zip: &Path,
+    repaired_paths: &[String],
+    output_zip: &Path,
+    cancel: &CancelToken,
+) -> CoreResult<u64> {
     if let Some(parent) = output_zip.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -713,19 +750,7 @@ pub fn rewrite_zip_utf8(
 
     let long_src = to_windows_long_path(source_zip);
     let long_dst = to_windows_long_path(output_zip);
-    let tmp_name = format!(
-        ".{}.minpack-utf8-{}.tmp",
-        output_zip
-            .file_name()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "archive.zip".to_string()),
-        std::process::id()
-    );
-    let tmp_path = output_zip
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .map(|p| p.join(&tmp_name))
-        .unwrap_or_else(|| PathBuf::from(&tmp_name));
+    let tmp_path = crate::format::modify::sibling_temp_path(output_zip, "utf8");
     let long_tmp = to_windows_long_path(&tmp_path);
 
     let mut partial_guard = PartialFileGuard::new(long_tmp.clone());
@@ -745,6 +770,9 @@ pub fn rewrite_zip_utf8(
         let mut writer = ZipWriter::new(BufWriter::with_capacity(512 * 1024, out_file));
 
         for i in 0..count {
+            if cancel.is_cancelled() {
+                return Err(CoreError::Cancelled);
+            }
             let entry = reader.by_index_raw(i).map_err(map_zip_err)?;
             let new_name = repaired_paths
                 .get(i)
@@ -759,11 +787,8 @@ pub fn rewrite_zip_utf8(
         count
     };
 
-    // Source reader is now closed; safely replace destination (works even when source == output)
-    if long_dst.exists() {
-        let _ = fs::remove_file(&long_dst);
-    }
-    fs::rename(&long_tmp, &long_dst)?;
+    // Source reader is now closed; safely replace destination with rollback backup
+    crate::format::modify::replace_file_atomic(&long_tmp, &long_dst)?;
     partial_guard.defuse();
     Ok(count as u64)
 }
@@ -820,7 +845,7 @@ fn parse_zip_aes_bits(extra: Option<&[u8]>) -> Option<u16> {
     None
 }
 
-fn file_mtime_zip(path: &Path) -> Option<DateTime> {
+pub(crate) fn file_mtime_zip(path: &Path) -> Option<DateTime> {
     let modified = fs::metadata(to_windows_long_path(path))
         .ok()?
         .modified()

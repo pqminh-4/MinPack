@@ -91,44 +91,49 @@ fn encode_target(srgb: vec3<f32>) -> vec3<f32> {
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    let aspect = max(u.width, 1.0) / max(u.height, 1.0);
     let uv = in.uv;
-    // Aspect-corrected coordinates prevent stretching across ultrawide / square panes
-    let auv = vec2<f32>((uv.x - 0.5) * aspect + 0.5, uv.y);
-    let t = u.time * 0.32;
+    let diag = clamp(uv.x * 0.60 + uv.y * 0.40, 0.0, 1.0);
+    let px = uv * vec2<f32>(max(u.width, 1.0), max(u.height, 1.0));
 
-    let w1 = sin(auv.x * 3.8 + t + cos(auv.y * 2.4 - t * 0.55)) * 0.5 + 0.5;
-    let w2 = cos(auv.x * 2.9 - auv.y * 3.5 + t * 0.65) * 0.5 + 0.5;
-    let ribbon = smoothstep(0.24, 0.96, w1 * 0.64 + w2 * 0.36);
-
-    var srgb = vec3<f32>(0.04, 0.05, 0.08);
-    // Preset 0: COSMIC Aurora (Teal + Sapphire)
+    var srgb = vec3<f32>(0.072, 0.068, 0.076);
     if (u.preset < 0.5) {
-        let base = vec3<f32>(0.043, 0.062, 0.105);
-        let teal = vec3<f32>(0.18, 0.76, 0.84);
-        let blue = vec3<f32>(0.14, 0.36, 0.86);
-        srgb = base + mix(blue, teal, uv.x) * (ribbon * 0.22);
+        // Preset 0: Sequoia Terracotta (Warm Terracotta Amber top-left -> Cool Bronze Slate bottom-right)
+        let tl = vec3<f32>(0.145, 0.102, 0.088);
+        let mid = vec3<f32>(0.078, 0.074, 0.082);
+        let br = vec3<f32>(0.088, 0.102, 0.128);
+        srgb = mix(tl, mid, smoothstep(0.0, 0.50, diag));
+        srgb = mix(srgb, br, smoothstep(0.46, 1.0, diag));
     } else if (u.preset < 1.5) {
-        // Preset 1: Obsidian Prism (Indigo + Cyan + Subtle Violet Refraction)
-        let base = vec3<f32>(0.036, 0.042, 0.072);
-        let indigo = vec3<f32>(0.45, 0.48, 0.96);
-        let cyan = vec3<f32>(0.16, 0.72, 0.96);
-        let violet = vec3<f32>(0.68, 0.32, 0.94);
-        let sheen = pow(max(0.0, sin((auv.x * 2.1 - auv.y * 0.95) * 3.14159 + t * 0.75)), 4.0);
-        srgb = base + mix(indigo, cyan, w1) * (ribbon * 0.21) + violet * (sheen * 0.15);
+        // Preset 1: Obsidian Slate (Neutral Graphite -> Cool Indigo Slate)
+        let tl = vec3<f32>(0.095, 0.102, 0.145);
+        let mid = vec3<f32>(0.070, 0.072, 0.086);
+        let br = vec3<f32>(0.102, 0.096, 0.098);
+        srgb = mix(tl, mid, smoothstep(0.0, 0.50, diag));
+        srgb = mix(srgb, br, smoothstep(0.46, 1.0, diag));
     } else if (u.preset < 2.5) {
-        // Preset 2: Swiss Porcelain (Sunlit Pearl & Soft Silver-Orange Warmth)
-        let base = vec3<f32>(0.955, 0.964, 0.980);
-        let sky = vec3<f32>(0.85, 0.91, 0.98);
-        let warm = vec3<f32>(0.99, 0.93, 0.90);
-        srgb = mix(base, mix(sky, warm, uv.x), ribbon * 0.42);
+        // Preset 2: Warm Porcelain (Soft Terracotta Warmth -> Alabaster -> Cool Mist Slate)
+        let tl = vec3<f32>(0.968, 0.946, 0.925);
+        let mid = vec3<f32>(0.962, 0.956, 0.944);
+        let br = vec3<f32>(0.924, 0.938, 0.956);
+        srgb = mix(tl, mid, smoothstep(0.0, 0.50, diag));
+        srgb = mix(srgb, br, smoothstep(0.46, 1.0, diag));
     } else {
-        // Preset 3: Hyperion Vault (Nocturnal Slate + Gold & Cipher Violet)
-        let base = vec3<f32>(0.046, 0.058, 0.092);
-        let gold = vec3<f32>(0.94, 0.70, 0.22);
-        let cipher = vec3<f32>(0.48, 0.42, 0.95);
-        srgb = base + mix(cipher, gold, smoothstep(0.32, 0.86, uv.x)) * (ribbon * 0.20);
+        // Preset 3: Vault Bronze (Champagne Bronze -> Charcoal -> Muted Plum)
+        let tl = vec3<f32>(0.135, 0.114, 0.082);
+        let mid = vec3<f32>(0.078, 0.074, 0.068);
+        let br = vec3<f32>(0.106, 0.096, 0.134);
+        srgb = mix(tl, mid, smoothstep(0.0, 0.50, diag));
+        srgb = mix(srgb, br, smoothstep(0.46, 1.0, diag));
     }
+
+    // Ultra-subtle architectural hairline grid (64px)
+    let pitch = 64.0;
+    let gx = abs(fract(px.x / pitch) - 0.5) * pitch;
+    let gy = abs(fract(px.y / pitch) - 0.5) * pitch;
+    let line = 1.0 - smoothstep(0.0, 1.15, min(gx, gy));
+    let is_light = (u.preset >= 1.5 && u.preset < 2.5);
+    let grid_col = select(vec3<f32>(0.16, 0.155, 0.17), vec3<f32>(0.84, 0.83, 0.81), is_light);
+    srgb = mix(srgb, grid_col, line * 0.12);
 
     return vec4<f32>(encode_target(srgb), 1.0);
 }

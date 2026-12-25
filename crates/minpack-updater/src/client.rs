@@ -52,7 +52,7 @@ fn get_with_checked_redirects(
     agent: &ureq::Agent,
     initial_url: &str,
     enforce_github_host: bool,
-) -> UpdateResult<ureq::http::Response<ureq::Body>> {
+) -> UpdateResult<(ureq::http::Response<ureq::Body>, String)> {
     let mut current_url = initial_url.to_string();
 
     for hop in 0..=MAX_REDIRECT_HOPS {
@@ -88,7 +88,7 @@ fn get_with_checked_redirects(
                 "HTTP status {status} for {current_url}"
             )));
         }
-        return Ok(resp);
+        return Ok((resp, current_url));
     }
 
     Err(UpdateError::Network("Redirect loop aborted".to_string()))
@@ -96,8 +96,17 @@ fn get_with_checked_redirects(
 
 fn resolve_redirect_url(base: &str, location: &str) -> UpdateResult<String> {
     let loc = location.trim();
-    if loc.starts_with("https://") || loc.starts_with("http://") {
+    let lower = loc.to_ascii_lowercase();
+    if lower.starts_with("https://") || lower.starts_with("http://") {
         return Ok(loc.to_string());
+    }
+    if let Some(rest) = loc.strip_prefix("//") {
+        // Protocol-relative URL inherits scheme from base
+        if let Some(scheme_end) = base.find("://") {
+            let scheme = &base[..scheme_end];
+            return Ok(format!("{scheme}://{rest}"));
+        }
+        return Err(UpdateError::DisallowedUrl(loc.to_string()));
     }
     if loc.starts_with('/') {
         // Resolve root-relative redirect against scheme + authority of base
@@ -124,9 +133,14 @@ pub fn check_official_update(
 
     let (manifest_bytes, sig_text) =
         fetch_manifest_and_sig_raw(DEFAULT_MANIFEST_URL, DEFAULT_SIGNATURE_URL, true)?;
-    let _matched_key_id =
-        verify_manifest_signature_with_keyring(&manifest_bytes, &sig_text, &ring)?;
+    let matched_key_id = verify_manifest_signature_with_keyring(&manifest_bytes, &sig_text, &ring)?;
     let manifest = parse_manifest(&manifest_bytes)?;
+    if manifest.key_id.trim().is_empty() || manifest.key_id.trim() != matched_key_id {
+        return Err(UpdateError::SignatureInvalid(format!(
+            "Manifest keyId '{}' does not match verified signing key '{}'",
+            manifest.key_id, matched_key_id
+        )));
+    }
 
     evaluate_manifest_offer(
         manifest,
@@ -213,14 +227,6 @@ fn evaluate_manifest_offer(
     }))
 }
 
-pub fn fetch_and_verify_manifest(
-    manifest_url: &str,
-    sig_url: &str,
-    public_key: &[u8; 32],
-) -> UpdateResult<UpdateManifest> {
-    fetch_and_verify_manifest_opts(manifest_url, sig_url, public_key, false)
-}
-
 fn fetch_and_verify_manifest_opts(
     manifest_url: &str,
     sig_url: &str,
@@ -240,7 +246,8 @@ fn fetch_manifest_and_sig_raw(
 ) -> UpdateResult<(Vec<u8>, String)> {
     let agent = build_http_agent(Duration::from_secs(15), enforce_github_host);
 
-    let mut manifest_resp = get_with_checked_redirects(&agent, manifest_url, enforce_github_host)?;
+    let (mut manifest_resp, resolved_manifest_url) =
+        get_with_checked_redirects(&agent, manifest_url, enforce_github_host)?;
     let manifest_bytes = manifest_resp
         .body_mut()
         .with_config()
@@ -248,7 +255,19 @@ fn fetch_manifest_and_sig_raw(
         .read_to_vec()
         .map_err(|e| UpdateError::Network(format!("Read latest.json: {e}")))?;
 
-    let mut sig_resp = get_with_checked_redirects(&agent, sig_url, enforce_github_host)?;
+    // If `/releases/latest/download/latest.json` resolved to a concrete version tag on github.com,
+    // pin the `.sig` fetch to that same tag so a concurrent release publish never causes a race.
+    let effective_sig_url = if sig_url == DEFAULT_SIGNATURE_URL
+        && let Some(tag_prefix) = resolved_manifest_url.strip_suffix("/latest.json")
+        && tag_prefix.starts_with(crate::verify::ALLOWED_DOWNLOAD_PREFIX)
+    {
+        format!("{tag_prefix}/latest.json.sig")
+    } else {
+        sig_url.to_string()
+    };
+
+    let (mut sig_resp, _) =
+        get_with_checked_redirects(&agent, &effective_sig_url, enforce_github_host)?;
     let sig_text = sig_resp
         .body_mut()
         .with_config()
@@ -308,7 +327,15 @@ where
     let safe_name = Path::new(&artifact.file_name)
         .file_name()
         .and_then(|s| s.to_str())
-        .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+        .filter(|s| {
+            !s.is_empty()
+                && *s != "."
+                && *s != ".."
+                && !s.contains(':')
+                && !s
+                    .bytes()
+                    .any(|b| b < 0x20 || matches!(b, b'<' | b'>' | b'"' | b'|' | b'?' | b'*'))
+        })
         .unwrap_or("minpack_update.bin");
     let dest_path = staging_dir.join(safe_name);
     let nonce = std::time::SystemTime::now()
@@ -319,7 +346,7 @@ where
     let mut part_guard = PartCleanupGuard::new(part_path.clone());
 
     let agent = build_http_agent(Duration::from_secs(300), enforce_github_host);
-    let response = get_with_checked_redirects(&agent, &artifact.url, enforce_github_host)?;
+    let (response, _) = get_with_checked_redirects(&agent, &artifact.url, enforce_github_host)?;
 
     let mut reader = response.into_body().into_reader();
     let mut out = OpenOptions::new()

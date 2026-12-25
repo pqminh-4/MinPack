@@ -59,9 +59,20 @@ pub fn overwrite_to_str(o: OverwritePolicy) -> &'static str {
 }
 
 impl MinPackApp {
-    pub fn boot(startup: StartupAction, updated_from: Option<String>) -> (Self, Task<Message>) {
+    pub fn boot(
+        startup: StartupAction,
+        updated_from: Option<String>,
+        qa_capture_path: Option<std::path::PathBuf>,
+        qa_light: bool,
+    ) -> (Self, Task<Message>) {
         let settings = AppSettings::load_default();
-        let theme = ThemePreset::from_key(&settings.theme);
+        let theme = if qa_light {
+            ThemePreset::SwissPorcelain
+        } else if qa_capture_path.is_some() {
+            ThemePreset::CosmicAurora
+        } else {
+            ThemePreset::from_key(&settings.theme)
+        };
         let layout = LayoutMode::from_key(&settings.layout);
         let lang = if settings.language.eq_ignore_ascii_case("en") {
             Language::En
@@ -166,12 +177,16 @@ impl MinPackApp {
             update_cancel: None,
 
             progress_shared: Arc::new(Mutex::new(SharedProgress::default())),
+            qa_capture_path: qa_capture_path.clone(),
         };
 
-        let mut tasks = vec![win_effects::apply_native_backdrop(
-            app.theme.is_dark(),
-            Message::BackdropApplied,
-        )];
+        let mut tasks = Vec::new();
+        if qa_capture_path.is_none() {
+            tasks.push(win_effects::apply_native_backdrop(
+                app.theme.is_dark(),
+                Message::BackdropApplied,
+            ));
+        }
         if app.settings.window_maximized {
             tasks.push(window::oldest().then(|maybe_id| match maybe_id {
                 Some(id) => window::maximize(id, true),
@@ -236,8 +251,16 @@ impl MinPackApp {
             }
         }
 
-        if should_auto {
+        if should_auto && qa_capture_path.is_none() {
             tasks.push(Task::done(Message::CheckForUpdates(false)));
+        }
+        if qa_capture_path.is_some() {
+            tasks.push(Task::perform(
+                async {
+                    tokio::time::sleep(Duration::from_millis(1200)).await;
+                },
+                |_| Message::QaCaptureTrigger,
+            ));
         }
 
         (app, Task::batch(tasks))
@@ -275,13 +298,7 @@ impl MinPackApp {
             window::close_requests().map(Message::WindowCloseRequested),
         ];
 
-        // Animate WGSL shader ONLY when window is focused and either on Welcome screen or Obsidian Prism layout
-        let shader_visible = self.tabs.is_empty()
-            || (self.layout == LayoutMode::TreemapList && self.theme == ThemePreset::ObsidianPrism);
-        if self.window_focused && shader_visible {
-            subs.push(time::every(Duration::from_millis(33)).map(|_| Message::AnimationTick));
-        }
-
+        // Calm static Sequoia backdrop — no 30 FPS idle GPU redraw needed on Welcome/Prism.
         // Real Win32 per-core CPU telemetry every 500ms ONLY when focused & Miller CPU chart is visible
         if self.window_focused && !self.tabs.is_empty() && self.layout == LayoutMode::MillerColumns
         {
@@ -326,10 +343,6 @@ impl MinPackApp {
                 }
                 self.save_settings_quietly();
                 window::close(id)
-            }
-            Message::AnimationTick => {
-                self.shader_time = (self.shader_time + 0.033) % 628.0;
-                Task::none()
             }
             Message::TelemetryTick => {
                 self.core_loads = self.cpu_sampler.sample_per_core(self.thread_count.min(16));
@@ -563,6 +576,25 @@ impl MinPackApp {
             Message::DismissToast => {
                 self.toast = None;
                 Task::none()
+            }
+            Message::QaCaptureTrigger => window::latest().then(|maybe_id| match maybe_id {
+                Some(id) => window::screenshot(id).map(Message::QaScreenshotCaptured),
+                None => iced::exit(),
+            }),
+            Message::QaScreenshotCaptured(shot) => {
+                if let Some(ref out_path) = self.qa_capture_path {
+                    if let Some(parent) = out_path.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    if let Some(img) = image::RgbaImage::from_raw(
+                        shot.size.width,
+                        shot.size.height,
+                        shot.rgba.to_vec(),
+                    ) {
+                        let _ = img.save(out_path);
+                    }
+                }
+                iced::exit()
             }
         }
     }

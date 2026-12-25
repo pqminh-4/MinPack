@@ -1529,8 +1529,10 @@ pub fn handle_archive_message(app: &mut MinPackApp, msg: Message) -> Task<Messag
             let ext = match app.create_form.format {
                 CreateFormat::Zip | CreateFormat::ZipZstd => "zip",
                 CreateFormat::SevenZ => "7z",
+                CreateFormat::Tar => "tar",
                 CreateFormat::TarZst => "tar.zst",
                 CreateFormat::TarGz => "tar.gz",
+                CreateFormat::TarBz2 => "tar.bz2",
                 CreateFormat::TarXz => "tar.xz",
                 CreateFormat::MpkVault => "mpk",
             };
