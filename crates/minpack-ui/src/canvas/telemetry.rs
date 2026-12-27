@@ -192,33 +192,20 @@ pub struct CompositionBarState {
     hovered_idx: Option<usize>,
 }
 
-pub(crate) fn compute_segments(stats: &[CategoryStat], w: f32) -> Vec<(usize, f32, f32)> {
-    if stats.is_empty() || w <= 2.0 {
-        return Vec::new();
-    }
+fn compute_segments(stats: &[CategoryStat], w: f32) -> Vec<(usize, f32, f32)> {
     let total: f32 = stats.iter().map(|s| s.share_percent.max(0.01)).sum();
     if total <= 0.0 {
         return Vec::new();
     }
-    let gap = if stats.len() > 1 {
-        (2.0_f32).min(w / (stats.len() as f32 * 3.0))
-    } else {
-        0.0
-    };
-    let usable = (w - gap * (stats.len().saturating_sub(1) as f32)).max(1.0);
-    let mut x = 0.0_f32;
+    let gap = 2.0;
+    let usable = (w - gap * (stats.len().saturating_sub(1) as f32)).max(4.0);
+    let mut x = 0.0;
     let mut out = Vec::with_capacity(stats.len());
     for (i, s) in stats.iter().enumerate() {
-        let remain = (w - x).max(0.0);
-        if remain <= 0.01 {
-            break;
-        }
         let seg_w = if i + 1 == stats.len() {
-            remain
+            (w - x).max(2.0)
         } else {
-            ((s.share_percent.max(0.01) / total) * usable)
-                .max(1.0)
-                .min(remain)
+            ((s.share_percent.max(0.01) / total) * usable).max(4.0)
         };
         out.push((i, x, seg_w));
         x += seg_w + gap;
@@ -347,12 +334,8 @@ impl<M> canvas::Program<M> for AeadChunkStrip {
     ) -> Vec<Geometry> {
         let mut frame = Frame::new(renderer, bounds.size());
         let blocks = (self.total_chunks as usize).clamp(1, 32);
-        let gap = if blocks > 1 {
-            (3.5_f32).min(bounds.width / (blocks as f32 * 3.0))
-        } else {
-            0.0
-        };
-        let bw = ((bounds.width - gap * (blocks as f32 - 1.0)) / blocks as f32).max(1.0);
+        let gap = 3.5;
+        let bw = ((bounds.width - gap * (blocks as f32 - 1.0)) / blocks as f32).max(4.0);
         let h = (bounds.height - 2.0).max(6.0);
 
         let filled_blocks = if self.total_chunks == 0 {
@@ -365,24 +348,10 @@ impl<M> canvas::Program<M> for AeadChunkStrip {
         for i in 0..blocks {
             let x = i as f32 * (bw + gap);
             let col = match self.state {
-                AeadVerifyVisual::Unverified => {
-                    if i % 3 == 0 {
-                        with_alpha(self.palette.warning, 0.42)
-                    } else if i % 3 == 1 {
-                        with_alpha(self.palette.accent, 0.45)
-                    } else {
-                        with_alpha(self.palette.accent_alt, 0.42)
-                    }
-                }
+                AeadVerifyVisual::Unverified => with_alpha(self.palette.text_muted, 0.28),
                 AeadVerifyVisual::Verified => {
                     if i < filled_blocks {
-                        if i % 4 == 0 {
-                            with_alpha(self.palette.warning, 0.92)
-                        } else if i % 2 == 0 {
-                            with_alpha(self.palette.accent, 0.92)
-                        } else {
-                            with_alpha(self.palette.success, 0.92)
-                        }
+                        with_alpha(self.palette.success, 0.90)
                     } else {
                         with_alpha(self.palette.text_muted, 0.22)
                     }
@@ -395,8 +364,7 @@ impl<M> canvas::Program<M> for AeadChunkStrip {
                     }
                 }
             };
-            let pill = Path::rounded_rectangle(Point::new(x, 1.0), Size::new(bw, h), 3.0.into());
-            frame.fill(&pill, col);
+            frame.fill_rectangle(Point::new(x, 1.0), Size::new(bw, h), col);
         }
 
         vec![frame.into_geometry()]

@@ -1,7 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 //! Pure-Rust 1-File Windows Installer, Uninstaller & Silent Auto-Updater (`MinPack_X.Y.Z_x64-setup.exe`).
-//! - Interactive UI: Native Iced 0.14 (`tiny-skia` CPU) Frameless COSMIC Aurora / Swiss Porcelain
+//! - Interactive UI: Native Iced 0.14 (`tiny-skia` CPU) Frameless Sequoia Dark / Warm Porcelain
 //! - Silent Auto-Update (`--silent`): 100% Headless fast-path with saved preference preservation & logging
 //! - Zero `cmd.exe` / Zero UAC / Zero NSIS / Zero WebView2
 
@@ -29,13 +29,26 @@ fn load_window_icon() -> Option<window::Icon> {
     window::icon::from_rgba(img.into_raw(), w, h).ok()
 }
 
-/// Attaches to the parent console on Windows GUI subsystem builds so `--help`, `--version`,
-/// and CLI error messages print directly to stdout/stderr instead of blocking on a modal popup.
+/// Attaches to the parent console (or detects an existing/redirected stdio handle) on Windows
+/// so `--help`, `--version`, and CLI error messages print directly to stdout/stderr instead of
+/// blocking CI/scripts on a modal `MessageBoxW` popup.
 fn emit_cli_output(title: &str, text: &str, is_error: bool) {
     #[cfg(windows)]
     {
-        use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
-        let attached = unsafe { AttachConsole(ATTACH_PARENT_PROCESS).is_ok() };
+        use windows::Win32::System::Console::{
+            ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE,
+        };
+        let std_id = if is_error {
+            STD_ERROR_HANDLE
+        } else {
+            STD_OUTPUT_HANDLE
+        };
+        let has_std_handle = unsafe {
+            GetStdHandle(std_id)
+                .map(|h| !h.is_invalid() && !h.0.is_null())
+                .unwrap_or(false)
+        };
+        let attached = has_std_handle || unsafe { AttachConsole(ATTACH_PARENT_PROCESS).is_ok() };
         if attached {
             if is_error {
                 eprintln!("{text}");

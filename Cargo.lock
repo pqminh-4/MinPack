@@ -2493,6 +2493,8 @@ dependencies = [
 [[package]]
 name = "iced_wgpu"
 version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ff144a999b0ca0f8a10257934500060240825c42e950ec0ebee9c8ae30561c13"
 dependencies = [
  "bitflags 2.13.2",
  "bytemuck",
@@ -2529,6 +2531,8 @@ dependencies = [
 [[package]]
 name = "iced_winit"
 version = "0.14.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7589888c8e951899cc688247a69933bb7a0511f0b4b2e122ac3fcd5dacb37f72"
 dependencies = [
  "iced_debug",
  "iced_program",
@@ -3100,7 +3104,7 @@ dependencies = [
 
 [[package]]
 name = "minpack-cli"
-version = "0.4.2"
+version = "0.5.0"
 dependencies = [
  "chrono",
  "clap",
@@ -3116,7 +3120,7 @@ dependencies = [
 
 [[package]]
 name = "minpack-core"
-version = "0.4.2"
+version = "0.5.0"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -3154,7 +3158,7 @@ dependencies = [
 
 [[package]]
 name = "minpack-setup"
-version = "0.4.2"
+version = "0.5.0"
 dependencies = [
  "blake3",
  "chrono",
@@ -3175,7 +3179,7 @@ dependencies = [
 
 [[package]]
 name = "minpack-shared"
-version = "0.4.2"
+version = "0.5.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -3186,7 +3190,7 @@ dependencies = [
 
 [[package]]
 name = "minpack-shell-win"
-version = "0.4.2"
+version = "0.5.0"
 dependencies = [
  "windows 0.58.0",
  "windows-core 0.58.0",
@@ -3194,7 +3198,7 @@ dependencies = [
 
 [[package]]
 name = "minpack-ui"
-version = "0.4.2"
+version = "0.5.0"
 dependencies = [
  "blake3",
  "chrono",
@@ -3203,21 +3207,23 @@ dependencies = [
  "minpack-core",
  "minpack-shared",
  "minpack-updater",
- "minstudio-ui",
  "parking_lot",
+ "raw-window-handle",
  "rfd",
  "sha2",
  "tempfile",
  "tokio",
+ "window-vibrancy",
  "windows 0.58.0",
  "windows-core 0.58.0",
+ "winreg",
  "winresource",
  "zeroize",
 ]
 
 [[package]]
 name = "minpack-updater"
-version = "0.4.2"
+version = "0.5.0"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -3234,21 +3240,6 @@ dependencies = [
  "thiserror 2.0.21",
  "ureq",
  "zeroize",
-]
-
-[[package]]
-name = "minstudio-tokens"
-version = "0.1.0"
-
-[[package]]
-name = "minstudio-ui"
-version = "0.1.0"
-dependencies = [
- "bytemuck",
- "iced",
- "minstudio-tokens",
- "raw-window-handle",
- "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -6438,6 +6429,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "window-vibrancy"
+version = "0.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "111e51caca442cafd9bab396628ac4d814880eaea4e63dfd76a12e9f342b5580"
+dependencies = [
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-core-foundation",
+ "objc2-foundation 0.3.2",
+ "objc2-quartz-core 0.3.2",
+ "raw-window-handle",
+ "windows-sys 0.61.2",
+ "windows-version",
+]
+
+[[package]]
 name = "window_clipboard"
 version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6685,6 +6692,15 @@ name = "windows-threading"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3949bd5b99cafdf1c7ca86b43ca564028dfe27d66958f2470940f73d86d75b37"
+dependencies = [
+ "windows-link 0.2.1",
+]
+
+[[package]]
+name = "windows-version"
+version = "0.1.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e4060a1da109b9d0326b7262c8e12c84df67cc0dbc9e33cf49e01ccc2eb63631"
 dependencies = [
  "windows-link 0.2.1",
 ]

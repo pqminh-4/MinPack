@@ -1,29 +1,18 @@
 //! Central Elm Message definitions for MinPack Native Iced 0.14 (v0.3.0).
 
-use crate::state::{ContextMenuTarget, LocalDirState, SortColumn, SplitPreset};
+use crate::state::{SortColumn, SplitPreset};
 use crate::theme::{LayoutMode, ThemePreset};
 use iced::widget::{markdown, scrollable, text_editor};
 use iced::{Event, window};
 use minpack_core::{
-    ArchiveMutation, Argon2Preset, CompressReport, CreateFormat, EncodingChoice, ExtractReport,
-    FileCategory, ModifyOptions, ModifyReport, OpenedArchive, OverwritePolicy, RenderedPdfPage,
-    RenderedRgba, SmartExtractMode, VerifyReport,
+    Argon2Preset, CompressReport, CreateFormat, EncodingChoice, ExtractReport, FileCategory,
+    ModifyReport, OpenedArchive, OverwritePolicy, RenderedPdfPage, RenderedRgba, SmartExtractMode,
+    VerifyReport,
 };
 use minpack_updater::{CheckOutcome, UpdateOffer};
 use std::path::PathBuf;
 use std::sync::Arc;
 use zeroize::Zeroizing;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DeferredShortcut {
-    SelectAll,
-    OpenRename,
-    DeleteSelected,
-    MoveDown,
-    MoveUp,
-    EnterDir,
-    NavigateParent,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PaneSlot {
@@ -82,30 +71,10 @@ pub enum LoadedPreviewPayload {
 #[derive(Clone)]
 pub enum Message {
     // Lifecycle, window & real telemetry
-    BackdropStatusUpdated(minstudio_ui::BackdropStatus),
-    SetGlassMode(minstudio_ui::ThemeMode),
-    SetGlassPreset(minstudio_ui::GlassSettings),
-    SetBackdropFrost(f32),
-    SetMenuExpandedFrost(f32),
-    SetBlurMode(minstudio_ui::BackdropBlurMode),
-    DockHover(bool),
-    ToggleDockPin,
-    DockTick(f32),
-    ToggleInspector,
-    OpenQuickCompressProfile {
-        format: CreateFormat,
-        level: i32,
-    },
-    CopyHashToClipboard(String),
+    BackdropApplied(bool),
     SystemEvent(Event),
-    CheckSearchFocusForShortcut(DeferredShortcut, bool),
-    WindowDrag,
-    WindowMinimize,
-    WindowToggleMaximize,
-    WindowCloseClick,
     WindowCloseRequested(window::Id),
     WindowCloseFinalize(window::Id, bool),
-    AnimationTick,
     TelemetryTick,
     PollProgress,
     CancelActiveJob,
@@ -117,20 +86,6 @@ pub enum Message {
     ToggleLanguage,
     ToggleHideJunk,
     OpenSettingsModal,
-    OpenAboutModal,
-    OpenPropertiesForArchive,
-    OpenPropertiesForEntry {
-        slot: PaneSlot,
-        path: String,
-    },
-    ComputePropertiesHashes,
-    PropertiesHashesReady(Result<(String, String), String>),
-    OpenImageLightbox,
-    LightboxZoom(f32),
-    LightboxFit,
-    OpenContextMenu(ContextMenuTarget),
-    CloseContextMenu,
-    CopyTextToClipboard(String),
     SettingsExtractModeChanged(SmartExtractMode),
     SettingsOverwriteChanged(OverwritePolicy),
     SettingsThreadsChanged(usize),
@@ -156,8 +111,6 @@ pub enum Message {
         virtual_name: String,
     },
     NestedArchiveOpened {
-        tab_id: Option<u64>,
-        entry_id: u32,
         virtual_name: String,
         result: Result<Arc<OpenedArchive>, (String, OpenFailureKind)>,
         used_password: Option<Zeroizing<String>>,
@@ -172,13 +125,9 @@ pub enum Message {
     #[cfg(debug_assertions)]
     DemoArchiveReady(Result<PathBuf, String>),
 
-    // Local Filesystem Dual-Pane (Hyperion Vault)
+    // Local Filesystem Dual-Pane (Vault Bronze)
     PickLocalFolder(PaneSlot),
     NavigateLocalDir(PaneSlot, PathBuf),
-    LocalDirLoaded {
-        slot: PaneSlot,
-        state: LocalDirState,
-    },
     NavigateLocalParent(PaneSlot),
     SelectLocalEntry(PaneSlot, PathBuf),
     TransferLeftToRight,
@@ -197,15 +146,10 @@ pub enum Message {
     SearchChanged(String),
     TreemapClicked(String),
     SetEncoding(EncodingChoice),
-    EncodingReopened {
-        tab_id: u64,
-        result: Result<Arc<OpenedArchive>, String>,
-    },
 
-    // Zero-Extract RAM Preview & Swiss Filmstrip Thumbnails
+    // Zero-Extract RAM Preview & Warm Porcelain Filmstrip Thumbnails
     PreviewLoaded {
         request_id: u64,
-        source: PaneSlot,
         entry_path: String,
         result: Result<LoadedPreviewPayload, (String, OpenFailureKind)>,
     },
@@ -242,22 +186,14 @@ pub enum Message {
         selected_only: bool,
     },
     ExtractFinished {
-        tab_id: Option<u64>,
         result: Result<ExtractReport, (String, OpenFailureKind)>,
         dest_dir: PathBuf,
         selected_only: bool,
     },
     RewriteUtf8Zip,
-    RewriteUtf8Finished {
-        result: Result<(PathBuf, u64), String>,
-        open_after: bool,
-    },
+    RewriteUtf8Finished(Result<(PathBuf, u64), String>),
     VerifyIntegrity,
-    VerifyFinished {
-        tab_id: Option<u64>,
-        result: Result<VerifyReport, (String, OpenFailureKind)>,
-        open_after: Option<PathBuf>,
-    },
+    VerifyFinished(Result<VerifyReport, (String, OpenFailureKind)>),
     OpenVerifyReportModal,
 
     // Direct Archive Editing (Add / Delete / Rename) & OLE Drag-Out
@@ -265,14 +201,11 @@ pub enum Message {
     EditAddFolder,
     EditAddInputsPicked(Vec<PathBuf>),
     EditDeleteSelected,
-    ConfirmDeleteSubmit,
     OpenRenameModal,
     RenameInputChanged(String),
     RenameSubmit,
     ArchiveModified {
         archive_path: PathBuf,
-        mutations: Vec<ArchiveMutation>,
-        opts: ModifyOptions,
         result: Result<ModifyReport, (String, OpenFailureKind)>,
     },
     StartDragOutSelected,
@@ -307,7 +240,6 @@ pub enum Message {
     UnlockPasswordChanged(String),
     UnlockPickKeyfile,
     UnlockKeyfilePicked(Option<PathBuf>),
-    UnlockClearKeyfile,
     UnlockSubmit,
 
     // Floating Ctrl+K Command Palette (scrollable & arrow-key navigable)
@@ -333,7 +265,10 @@ pub enum Message {
     OpenReleasePage(String),
     OpenFolderInExplorer(PathBuf),
 
-    // Notifications & Dialog No-Op
+    // Notifications
     DismissToast,
-    NoOp,
+
+    // Optional automated visual QA capture (--qa-capture <path>)
+    QaCaptureTrigger,
+    QaScreenshotCaptured(window::Screenshot),
 }

@@ -1,9 +1,9 @@
-//! Custom Iced 0.14 `tiny-skia` Canvas primitives:
-//! - `AuroraBackdrop`: Translucent COSMIC Aurora / Swiss Porcelain frosted surface + ambient glow + hairline rim
-//! - `AuroraProgressBar`: Smooth cyan-to-cobalt gradient progress bar with shimmer highlight
-//! - `StepStatusDot`: Vector emerald checkmark / spinning cyan ring / muted pending ring
-//! - `SuccessHeroBadge`: Glowing radial emerald-cyan completion badge
-//! - `SpinnerIconHalo`: Spinning cyan aurora ring behind the app icon during installation
+//! Custom Iced 0.14 `tiny-skia` Canvas primitives (*Sequoia Tactile Craft*):
+//! - `SequoiaBackdrop`: Cached 2-tone diagonal Sequoia Dark / Warm Porcelain studio surface + hairline rim
+//! - `SequoiaProgressBar`: Warm Terracotta to Bronze Slate gradient progress bar with specular highlight
+//! - `StepStatusDot`: Vector emerald checkmark / spinning terracotta ring / muted pending ring
+//! - `SuccessHeroBadge`: Radial emerald completion badge (or crimson error badge)
+//! - `SpinnerIconHalo`: Spinning terracotta halo ring behind the app icon during installation
 
 use crate::theme::{Palette, hex, rgba};
 use iced::mouse;
@@ -11,12 +11,12 @@ use iced::widget::canvas::{self, Frame, Geometry, Path, Stroke, gradient};
 use iced::{Color, Point, Rectangle, Renderer, Size, Theme};
 use std::f32::consts::{PI, TAU};
 
-pub struct AuroraBackdrop<'a> {
+pub struct SequoiaBackdrop<'a> {
     pub palette: Palette,
     pub cache: &'a canvas::Cache,
 }
 
-impl<M> canvas::Program<M> for AuroraBackdrop<'_> {
+impl<M> canvas::Program<M> for SequoiaBackdrop<'_> {
     type State = ();
 
     fn draw(
@@ -31,63 +31,43 @@ impl<M> canvas::Program<M> for AuroraBackdrop<'_> {
             let w = bounds.width;
             let h = bounds.height;
 
-            // 1. Base frosted window fill with silky diagonal Aurora sheen
+            // 1. Calm 2-tone diagonal ambient wash (Sequoia Dark #141312 / Warm Porcelain #F6F4F1)
             if self.palette.is_dark {
                 let base_grad = gradient::Linear::new(Point::ORIGIN, Point::new(w, h))
-                    .add_stop(0.0, rgba(16, 26, 44, self.palette.base_bg.a))
-                    .add_stop(0.42, self.palette.base_bg)
-                    .add_stop(1.0, rgba(11, 14, 24, self.palette.base_bg.a));
+                    .add_stop(0.0, rgba(36, 25, 21, self.palette.base_bg.a))
+                    .add_stop(0.48, self.palette.base_bg)
+                    .add_stop(1.0, rgba(22, 25, 30, self.palette.base_bg.a));
                 frame.fill_rectangle(Point::ORIGIN, bounds.size(), base_grad);
             } else {
                 let base_grad = gradient::Linear::new(Point::ORIGIN, Point::new(w, h))
-                    .add_stop(0.0, rgba(247, 250, 255, self.palette.base_bg.a))
-                    .add_stop(0.55, self.palette.base_bg)
-                    .add_stop(1.0, rgba(238, 242, 249, self.palette.base_bg.a));
+                    .add_stop(0.0, rgba(249, 243, 238, self.palette.base_bg.a))
+                    .add_stop(0.52, self.palette.base_bg)
+                    .add_stop(1.0, rgba(237, 240, 246, self.palette.base_bg.a));
                 frame.fill_rectangle(Point::ORIGIN, bounds.size(), base_grad);
             }
 
-            // 2. Velvety 36-layer radial ambient Aurora bloom behind hero region (cached once!)
-            if self.palette.is_dark {
-                let cyan_center = Point::new(w * 0.22, h * 0.22);
-                fill_soft_radial_glow(frame, cyan_center, w * 0.50, 86, 212, 224, 0.13);
-                fill_soft_radial_glow(
-                    frame,
-                    Point::new(w * 0.34, h * 0.28),
-                    w * 0.44,
-                    46,
-                    124,
-                    246,
-                    0.08,
-                );
-                let violet_center = Point::new(w * 0.84, h * 0.14);
-                fill_soft_radial_glow(frame, violet_center, w * 0.44, 99, 102, 241, 0.08);
-            } else {
-                let sky_center = Point::new(w * 0.20, h * 0.18);
-                fill_soft_radial_glow(frame, sky_center, w * 0.48, 56, 189, 248, 0.08);
-            }
-
-            // 3. Subtle top divider below 42px custom titlebar
+            // 2. Subtle top divider below 42px custom titlebar
             let divider = Path::line(Point::new(0.0, 42.0), Point::new(w, 42.0));
             frame.stroke(
                 &divider,
                 Stroke::default()
                     .with_color(if self.palette.is_dark {
-                        rgba(255, 255, 255, 0.07)
+                        rgba(255, 250, 245, 0.075)
                     } else {
-                        rgba(15, 23, 42, 0.07)
+                        rgba(28, 24, 21, 0.075)
                     })
                     .with_width(1.0),
             );
 
-            // 4. Crisp 1px inset hairline frame border
+            // 3. Crisp 1px inset hairline frame border
             let border_rect = Path::rectangle(Point::new(0.5, 0.5), Size::new(w - 1.0, h - 1.0));
             frame.stroke(
                 &border_rect,
                 Stroke::default()
                     .with_color(if self.palette.is_dark {
-                        rgba(255, 255, 255, 0.13)
+                        rgba(255, 250, 245, 0.13)
                     } else {
-                        rgba(15, 23, 42, 0.11)
+                        rgba(28, 24, 21, 0.11)
                     })
                     .with_width(1.0),
             );
@@ -97,13 +77,13 @@ impl<M> canvas::Program<M> for AuroraBackdrop<'_> {
     }
 }
 
-pub struct AuroraProgressBar {
+pub struct SequoiaProgressBar {
     pub progress: f32,
     pub phase: f32,
     pub palette: Palette,
 }
 
-impl<M> canvas::Program<M> for AuroraProgressBar {
+impl<M> canvas::Program<M> for SequoiaProgressBar {
     type State = ();
 
     fn draw(
@@ -129,9 +109,8 @@ impl<M> canvas::Program<M> for AuroraProgressBar {
         let fill_w = (w * frac).max(h);
         let fill_path = Path::rounded_rectangle(Point::ORIGIN, Size::new(fill_w, h), radius);
         let grad = gradient::Linear::new(Point::new(0.0, 0.0), Point::new(w, 0.0))
-            .add_stop(0.0, self.palette.accent_alt)
-            .add_stop(0.55, self.palette.accent)
-            .add_stop(1.0, hex(0x7CF4FF));
+            .add_stop(0.0, self.palette.accent)
+            .add_stop(1.0, self.palette.accent_alt);
         frame.fill(&fill_path, grad);
 
         // Subtle moving specular highlight along active bar
@@ -338,7 +317,7 @@ impl<M> canvas::Program<M> for SpinnerIconHalo {
         frame.stroke(
             &Path::circle(c, r),
             Stroke::default()
-                .with_color(rgba(86, 212, 224, 0.18))
+                .with_color(rgba(204, 109, 68, 0.24))
                 .with_width(2.0),
         );
 

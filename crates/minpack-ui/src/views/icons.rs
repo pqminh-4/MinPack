@@ -1,8 +1,24 @@
 //! Crisp inline monoline & dual-tone SVG icon library (zero missing glyphs, zero emoji).
 
-use iced::Color;
-use iced::widget::svg;
+use iced::widget::{image, svg};
+use iced::{Color, ContentFit, Element, Length};
 use minpack_core::FileCategory;
+use std::sync::OnceLock;
+
+const BRAND_LOGO_PNG: &[u8] = include_bytes!("../../assets/icons/128x128.png");
+
+fn decoded_brand_logo() -> &'static image::Handle {
+    static HANDLE: OnceLock<image::Handle> = OnceLock::new();
+    HANDLE.get_or_init(|| {
+        if let Ok(img) = ::image::load_from_memory(BRAND_LOGO_PNG) {
+            let rgba = img.to_rgba8();
+            let (w, h) = rgba.dimensions();
+            image::Handle::from_rgba(w, h, rgba.into_raw())
+        } else {
+            image::Handle::from_bytes(BRAND_LOGO_PNG)
+        }
+    })
+}
 
 fn make_svg<'a>(raw: &'static [u8], size: f32, color: Option<Color>) -> svg::Svg<'a> {
     let mut w = svg(svg::Handle::from_memory(raw)).width(size).height(size);
@@ -12,13 +28,13 @@ fn make_svg<'a>(raw: &'static [u8], size: f32, color: Option<Color>) -> svg::Svg
     w
 }
 
-pub fn logo_icon<'a>(size: f32, color: Color) -> svg::Svg<'a> {
-    const RAW: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
-      <rect x="2" y="2" width="20" height="20" rx="6" fill="currentColor" fill-opacity="0.18" stroke="currentColor" stroke-width="1.6"/>
-      <path d="M7.5 10L12 7.2L16.5 10L12 12.8L7.5 10Z" fill="currentColor"/>
-      <path d="M7.5 13.6L12 16.4L16.5 13.6" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
-    </svg>"#;
-    make_svg(RAW, size, Some(color))
+/// Official MinLogo v2.0 mark for MinPack (synchronous RGBA handle for immediate Frame-0 rendering).
+pub fn logo_icon<'a, Message: 'a>(size: f32, _color: Color) -> Element<'a, Message> {
+    image::Image::new(decoded_brand_logo().clone())
+        .width(Length::Fixed(size))
+        .height(Length::Fixed(size))
+        .content_fit(ContentFit::Contain)
+        .into()
 }
 
 pub fn folder_icon<'a>(size: f32, color: Color) -> svg::Svg<'a> {

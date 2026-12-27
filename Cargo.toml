@@ -11,9 +11,8 @@ members = [
 ]
 
 [workspace.package]
-version = "0.4.2"
+version = "0.5.0"
 edition = "2024"
-authors = ["MinPack Contributors"]
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
@@ -42,7 +41,3 @@ lto = "thin"
 codegen-units = 1
 opt-level = 3
 strip = "symbols"
-
-[patch.crates-io]
-iced_wgpu = { path = "vendor/mindesign/crates/iced_wgpu" }
-iced_winit = { path = "vendor/mindesign/crates/iced_winit" }

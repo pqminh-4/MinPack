@@ -1,6 +1,6 @@
-//! Real-time DirectX 12 (`wgpu`) WGSL Fragment Shader for Iced 0.14.
-//! Renders silky iridescent aurora/prism light ribbons with exact sRGB -> Linear conversion,
-//! aspect-ratio correction, and proper viewport/scissor clipping for Obsidian Prism & Welcome.
+//! Static DirectX 12 (`wgpu`) WGSL Fragment Shader for Iced 0.14 (*Sequoia Tactile Craft*).
+//! Renders a calm 2-tone diagonal studio wash + ultra-subtle 64px architectural grid with exact
+//! sRGB -> Linear conversion and zero idle GPU animation ticks.
 
 use crate::theme::ThemePreset;
 use iced::Rectangle;
@@ -10,20 +10,22 @@ use iced::widget::shader::{self, Viewport};
 
 #[derive(Debug, Clone)]
 pub struct PrismBackdrop {
-    pub time: f32,
     pub preset: ThemePreset,
 }
 
 impl PrismBackdrop {
-    pub fn new(time: f32, preset: ThemePreset) -> Self {
-        Self { time, preset }
+    pub fn new(preset: ThemePreset) -> Self {
+        Self { preset }
     }
 }
 
 #[derive(Debug)]
 pub struct PrismPrimitive {
-    time: f32,
     preset_id: f32,
+    bounds_x: f32,
+    bounds_y: f32,
+    bounds_w: f32,
+    bounds_h: f32,
 }
 
 pub struct PrismPipeline {
@@ -31,7 +33,6 @@ pub struct PrismPipeline {
     uniform_buf: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
     is_srgb_target: bool,
-    phys_viewport: [f32; 4],
 }
 
 const WGSL_SRC: &str = r#"
@@ -88,44 +89,49 @@ fn encode_target(srgb: vec3<f32>) -> vec3<f32> {
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    let aspect = max(u.width, 1.0) / max(u.height, 1.0);
     let uv = in.uv;
-    // Aspect-corrected coordinates prevent stretching across ultrawide / square panes
-    let auv = vec2<f32>((uv.x - 0.5) * aspect + 0.5, uv.y);
-    let t = u.time * 0.32;
+    let diag = clamp(uv.x * 0.60 + uv.y * 0.40, 0.0, 1.0);
+    let px = uv * vec2<f32>(max(u.width, 1.0), max(u.height, 1.0));
 
-    let w1 = sin(auv.x * 3.8 + t + cos(auv.y * 2.4 - t * 0.55)) * 0.5 + 0.5;
-    let w2 = cos(auv.x * 2.9 - auv.y * 3.5 + t * 0.65) * 0.5 + 0.5;
-    let ribbon = smoothstep(0.24, 0.96, w1 * 0.64 + w2 * 0.36);
-
-    var srgb = vec3<f32>(0.04, 0.05, 0.08);
-    // Preset 0: COSMIC Aurora (Teal + Sapphire)
+    var srgb = vec3<f32>(0.078, 0.075, 0.071);
     if (u.preset < 0.5) {
-        let base = vec3<f32>(0.043, 0.062, 0.105);
-        let teal = vec3<f32>(0.18, 0.76, 0.84);
-        let blue = vec3<f32>(0.14, 0.36, 0.86);
-        srgb = base + mix(blue, teal, uv.x) * (ribbon * 0.22);
+        // Preset 0: Sequoia Terracotta (Warm Terracotta #CC6D44 tint top-left -> Charcoal #141312 -> Bronze Slate #6E7A8C bottom-right)
+        let tl = vec3<f32>(0.145, 0.100, 0.082);
+        let mid = vec3<f32>(0.078, 0.075, 0.071);
+        let br = vec3<f32>(0.090, 0.102, 0.122);
+        srgb = mix(tl, mid, smoothstep(0.0, 0.50, diag));
+        srgb = mix(srgb, br, smoothstep(0.46, 1.0, diag));
     } else if (u.preset < 1.5) {
-        // Preset 1: Obsidian Prism (Indigo + Cyan + Subtle Violet Refraction)
-        let base = vec3<f32>(0.036, 0.042, 0.072);
-        let indigo = vec3<f32>(0.45, 0.48, 0.96);
-        let cyan = vec3<f32>(0.16, 0.72, 0.96);
-        let violet = vec3<f32>(0.68, 0.32, 0.94);
-        let sheen = pow(max(0.0, sin((auv.x * 2.1 - auv.y * 0.95) * 3.14159 + t * 0.75)), 4.0);
-        srgb = base + mix(indigo, cyan, w1) * (ribbon * 0.21) + violet * (sheen * 0.15);
+        // Preset 1: Bronze Slate (Cool Graphite Slate -> Warm Charcoal Accent)
+        let tl = vec3<f32>(0.098, 0.110, 0.136);
+        let mid = vec3<f32>(0.075, 0.082, 0.094);
+        let br = vec3<f32>(0.116, 0.094, 0.084);
+        srgb = mix(tl, mid, smoothstep(0.0, 0.50, diag));
+        srgb = mix(srgb, br, smoothstep(0.46, 1.0, diag));
     } else if (u.preset < 2.5) {
-        // Preset 2: Swiss Porcelain (Sunlit Pearl & Soft Silver-Orange Warmth)
-        let base = vec3<f32>(0.955, 0.964, 0.980);
-        let sky = vec3<f32>(0.85, 0.91, 0.98);
-        let warm = vec3<f32>(0.99, 0.93, 0.90);
-        srgb = mix(base, mix(sky, warm, uv.x), ribbon * 0.42);
+        // Preset 2: Warm Porcelain (#F6F4F1 with subtle Terracotta top-left & Mist Slate bottom-right)
+        let tl = vec3<f32>(0.972, 0.948, 0.932);
+        let mid = vec3<f32>(0.965, 0.957, 0.945);
+        let br = vec3<f32>(0.928, 0.940, 0.956);
+        srgb = mix(tl, mid, smoothstep(0.0, 0.50, diag));
+        srgb = mix(srgb, br, smoothstep(0.46, 1.0, diag));
     } else {
-        // Preset 3: Hyperion Vault (Nocturnal Slate + Gold & Cipher Violet)
-        let base = vec3<f32>(0.046, 0.058, 0.092);
-        let gold = vec3<f32>(0.94, 0.70, 0.22);
-        let cipher = vec3<f32>(0.48, 0.42, 0.95);
-        srgb = base + mix(cipher, gold, smoothstep(0.32, 0.86, uv.x)) * (ribbon * 0.20);
+        // Preset 3: Vault Bronze (Satin Bronze -> Deep Charcoal -> Bronze Slate)
+        let tl = vec3<f32>(0.140, 0.118, 0.086);
+        let mid = vec3<f32>(0.078, 0.075, 0.067);
+        let br = vec3<f32>(0.094, 0.102, 0.122);
+        srgb = mix(tl, mid, smoothstep(0.0, 0.50, diag));
+        srgb = mix(srgb, br, smoothstep(0.46, 1.0, diag));
     }
+
+    // Ultra-subtle architectural hairline grid (64px)
+    let pitch = 64.0;
+    let gx = abs(fract(px.x / pitch) - 0.5) * pitch;
+    let gy = abs(fract(px.y / pitch) - 0.5) * pitch;
+    let line = 1.0 - smoothstep(0.0, 1.15, min(gx, gy));
+    let is_light = (u.preset >= 1.5 && u.preset < 2.5);
+    let grid_col = select(vec3<f32>(0.16, 0.155, 0.17), vec3<f32>(0.84, 0.83, 0.81), is_light);
+    srgb = mix(srgb, grid_col, line * 0.12);
 
     return vec4<f32>(encode_target(srgb), 1.0);
 }
@@ -206,7 +212,6 @@ impl shader::Pipeline for PrismPipeline {
             uniform_buf,
             bind_group,
             is_srgb_target: format.is_srgb(),
-            phys_viewport: [0.0, 0.0, 1.0, 1.0],
         }
     }
 }
@@ -223,14 +228,11 @@ impl shader::Primitive for PrismPrimitive {
         viewport: &Viewport,
     ) {
         let scale = viewport.scale_factor();
-        let x = (bounds.x * scale).max(0.0);
-        let y = (bounds.y * scale).max(0.0);
         let w = (bounds.width * scale).max(1.0);
         let h = (bounds.height * scale).max(1.0);
-        pipeline.phys_viewport = [x, y, w, h];
         let is_srgb: f32 = if pipeline.is_srgb_target { 1.0 } else { 0.0 };
         let mut bytes = [0u8; 32];
-        bytes[0..4].copy_from_slice(&self.time.to_le_bytes());
+        bytes[0..4].copy_from_slice(&0.0_f32.to_le_bytes());
         bytes[4..8].copy_from_slice(&self.preset_id.to_le_bytes());
         bytes[8..12].copy_from_slice(&w.to_le_bytes());
         bytes[12..16].copy_from_slice(&h.to_le_bytes());
@@ -269,13 +271,12 @@ impl shader::Primitive for PrismPrimitive {
             clip_bounds.width,
             clip_bounds.height,
         );
-        // Use strictly physical pixels from `prepare()` (scaled by `viewport.scale_factor()`)
-        let [px, py, pw, ph] = pipeline.phys_viewport;
-        let vp_w = pw.max(clip_bounds.width as f32).max(1.0);
-        let vp_h = ph.max(clip_bounds.height as f32).max(1.0);
+        // Set viewport from actual widget bounds (clamped to >= 1px) so scrolling/clipping never warps UV
+        let vp_w = self.bounds_w.max(clip_bounds.width as f32).max(1.0);
+        let vp_h = self.bounds_h.max(clip_bounds.height as f32).max(1.0);
         pass.set_viewport(
-            px.min(clip_bounds.x as f32),
-            py.min(clip_bounds.y as f32),
+            self.bounds_x.min(clip_bounds.x as f32),
+            self.bounds_y.min(clip_bounds.y as f32),
             vp_w,
             vp_h,
             0.0,
@@ -295,17 +296,20 @@ impl<M> shader::Program<M> for PrismBackdrop {
         &self,
         _state: &Self::State,
         _cursor: mouse::Cursor,
-        _bounds: Rectangle,
+        bounds: Rectangle,
     ) -> Self::Primitive {
         let preset_id = match self.preset {
-            ThemePreset::CosmicAurora => 0.0,
-            ThemePreset::ObsidianPrism => 1.0,
-            ThemePreset::SwissPorcelain => 2.0,
-            ThemePreset::HyperionVault => 3.0,
+            ThemePreset::Sequoia => 0.0,
+            ThemePreset::Slate => 1.0,
+            ThemePreset::Porcelain => 2.0,
+            ThemePreset::Bronze => 3.0,
         };
         PrismPrimitive {
-            time: self.time,
             preset_id,
+            bounds_x: bounds.x,
+            bounds_y: bounds.y,
+            bounds_w: bounds.width,
+            bounds_h: bounds.height,
         }
     }
 }

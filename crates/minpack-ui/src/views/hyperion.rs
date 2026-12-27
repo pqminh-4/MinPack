@@ -1,26 +1,24 @@
-//! Layout 04 — Hyperion Vault Dual-Pane Commander (Archive ↔ Local Folder / Archive,
-//! Working Cross-Pane Transfer Axis, Live Two-Archive Diff, and `.mpk` v2 AEAD Chunk Strip).
-//! Paired with the Right Telemetry & Crypto Inspector via `minstudio_ui::workstation_split_frame`.
+//! Layout 04 — Vault Bronze (Real Dual-Pane Commander: Archive ↔ Local Folder / Archive,
+//! Working Cross-Pane Transfer Axis, Real `.mpk` v2 AEAD Chunk Verification Strip).
 
 use crate::canvas::category_color;
 use crate::canvas::telemetry::{AeadChunkStrip, AeadVerifyVisual};
 use crate::i18n::tr;
 use crate::message::{Message, PaneSlot};
-use crate::state::{ContextMenuTarget, LocalDirState, MinPackApp, SecondaryPane};
+use crate::state::{LocalDirState, MinPackApp, SecondaryPane};
 use crate::theme::{
-    format_bytes, ghost_button, slim_scrollable, surface_style, with_alpha, workstation_cta_button,
-    workstation_pane_style, workstation_row_button,
+    elevated_card_style, format_bytes, ghost_button, primary_button, row_button, slim_scrollable,
+    surface_style, with_alpha,
 };
 use crate::views::file_list::view_sortable_file_list;
 use crate::views::icons;
-use iced::widget::{button, canvas, column, container, mouse_area, row, scrollable, space, text};
-use iced::{Alignment, Color, Element, Length, Padding};
+use crate::views::preview_pane::view_preview_body;
+use iced::widget::{button, canvas, column, container, row, scrollable, space, text};
+use iced::{Alignment, Element, Font, Length};
 use minpack_core::ArchiveFormat;
-use minstudio_ui::fonts::{MONO_BOLD, MONO_MEDIUM, UI_MEDIUM, UI_SEMIBOLD};
 
 pub fn view_hyperion<'a>(app: &'a MinPackApp) -> Element<'a, Message> {
     let p = app.palette();
-    let st = app.studio_theme();
     let t = tr(app.lang);
     let Some(tab) = app.active_tab() else {
         return space::vertical().height(0).into();
@@ -37,7 +35,7 @@ pub fn view_hyperion<'a>(app: &'a MinPackApp) -> Element<'a, Message> {
                 0u64,
                 AeadVerifyVisual::Unverified,
                 format!("0/{total_chunks} • {}", t.aead_unverified),
-                st.text_muted,
+                p.text_muted,
             ),
             Some(rep) if rep.ok => (
                 rep.chunks_verified.max(total_chunks),
@@ -48,7 +46,7 @@ pub fn view_hyperion<'a>(app: &'a MinPackApp) -> Element<'a, Message> {
                     rep.chunks_total.max(total_chunks),
                     t.aead_verified
                 ),
-                st.ok_text,
+                p.success,
             ),
             Some(rep) => (
                 rep.chunks_verified,
@@ -60,7 +58,7 @@ pub fn view_hyperion<'a>(app: &'a MinPackApp) -> Element<'a, Message> {
                     t.aead_failed,
                     rep.failures.len()
                 ),
-                st.danger_text,
+                p.danger,
             ),
         };
 
@@ -69,26 +67,29 @@ pub fn view_hyperion<'a>(app: &'a MinPackApp) -> Element<'a, Message> {
                 row![
                     icons::shield_icon(14.0, badge_col),
                     text(t.aead_chunks_title)
-                        .size(9.8)
-                        .font(MONO_BOLD)
-                        .color(st.warn_text),
+                        .size(10)
+                        .font(Font {
+                            weight: iced::font::Weight::Bold,
+                            ..Font::DEFAULT
+                        })
+                        .color(p.warning),
                     space::horizontal(),
                     text(status_label)
-                        .size(10.0)
-                        .font(MONO_MEDIUM)
+                        .size(10.5)
+                        .font(Font::MONOSPACE)
                         .color(badge_col),
                     if tab.verified_report.is_some() {
                         Element::from(
-                            button(text(t.report_btn).font(MONO_MEDIUM).size(9.5))
-                                .padding(Padding::from([2, 8]))
-                                .style(ghost_button(p, 999.0))
+                            button(text("Report").size(10))
+                                .padding([2, 8])
+                                .style(ghost_button(p, 6.0))
                                 .on_press(Message::OpenVerifyReportModal),
                         )
                     } else {
                         Element::from(
-                            button(text(t.verify_integrity).font(MONO_MEDIUM).size(9.5))
-                                .padding(Padding::from([2, 8]))
-                                .style(ghost_button(p, 999.0))
+                            button(text(t.verify_integrity).size(10))
+                                .padding([2, 8])
+                                .style(ghost_button(p, 6.0))
                                 .on_press_maybe((!busy).then_some(Message::VerifyIntegrity)),
                         )
                     },
@@ -102,13 +103,17 @@ pub fn view_hyperion<'a>(app: &'a MinPackApp) -> Element<'a, Message> {
                     palette: p,
                 })
                 .width(Length::Fill)
-                .height(Length::Fixed(12.0)),
+                .height(Length::Fixed(14.0)),
             ]
             .spacing(6),
         )
-        .padding(Padding::from([8, 12]))
+        .padding([8, 12])
         .width(Length::Fill)
-        .style(surface_style(st.warn_bg, with_alpha(st.warn, 0.42), 12.0));
+        .style(surface_style(
+            p.warning_soft,
+            with_alpha(p.warning, 0.35),
+            11.0,
+        ));
 
         root_col = root_col.push(aead_card);
     }
@@ -120,17 +125,20 @@ pub fn view_hyperion<'a>(app: &'a MinPackApp) -> Element<'a, Message> {
                 icons::file_icon_for_category(
                     minpack_core::FileCategory::ArchivesAndIso,
                     14.0,
-                    st.accent_text
+                    p.accent
                 ),
                 text(&tab.title)
-                    .size(11.8)
-                    .font(UI_SEMIBOLD)
-                    .color(st.text_primary),
+                    .size(12)
+                    .font(Font {
+                        weight: iced::font::Weight::Bold,
+                        ..Font::DEFAULT
+                    })
+                    .color(p.text_primary),
                 space::horizontal(),
                 text(tab.archive.driver.format().display_name())
-                    .size(9.8)
-                    .font(MONO_MEDIUM)
-                    .color(st.accent_text),
+                    .size(10)
+                    .font(Font::MONOSPACE)
+                    .color(p.accent),
             ]
             .spacing(7)
             .align_y(Alignment::Center),
@@ -139,17 +147,17 @@ pub fn view_hyperion<'a>(app: &'a MinPackApp) -> Element<'a, Message> {
         .spacing(7)
         .height(Length::Fill),
     )
-    .padding(11)
+    .padding(10)
     .width(Length::FillPortion(5))
     .height(Length::Fill)
-    .style(workstation_pane_style(st, 16.0));
+    .style(elevated_card_style(p, 12.0));
 
     // Middle Working Transfer Axis
     let can_l2r = !busy && !matches!(app.secondary, SecondaryPane::Empty);
     let can_r2l = !busy
         && tab.is_editable()
         && match &app.secondary {
-            SecondaryPane::Local(l) => !l.selected_paths().is_empty(),
+            SecondaryPane::Local(l) => l.selected.is_some(),
             SecondaryPane::Archive(_) => true,
             SecondaryPane::Empty => false,
         };
@@ -157,29 +165,29 @@ pub fn view_hyperion<'a>(app: &'a MinPackApp) -> Element<'a, Message> {
     let center_axis = container(
         column![
             space::vertical(),
-            button(icons::arrow_right_icon(15.0, Color::WHITE))
-                .padding(10)
-                .style(workstation_cta_button(st, 10.0))
+            button(icons::arrow_right_icon(16.0, p.accent_fg))
+                .padding([10, 10])
+                .style(primary_button(p, 9.0))
                 .on_press_maybe(can_l2r.then_some(Message::TransferLeftToRight)),
             text("L → R")
-                .size(9.2)
-                .font(MONO_MEDIUM)
-                .color(st.text_muted),
+                .size(9.5)
+                .font(Font::MONOSPACE)
+                .color(p.text_muted),
             space::vertical().height(6),
-            button(icons::arrow_left_icon(15.0, st.text_primary))
-                .padding(10)
-                .style(ghost_button(p, 10.0))
+            button(icons::arrow_left_icon(16.0, p.text_primary))
+                .padding([10, 10])
+                .style(ghost_button(p, 9.0))
                 .on_press_maybe(can_r2l.then_some(Message::TransferRightToLeft)),
             text("R → L")
-                .size(9.2)
-                .font(MONO_MEDIUM)
-                .color(st.text_muted),
+                .size(9.5)
+                .font(Font::MONOSPACE)
+                .color(p.text_muted),
             space::vertical(),
         ]
         .spacing(4)
         .align_x(Alignment::Center),
     )
-    .width(Length::Fixed(50.0))
+    .width(Length::Fixed(54.0))
     .height(Length::Fill)
     .align_x(Alignment::Center);
 
@@ -187,22 +195,19 @@ pub fn view_hyperion<'a>(app: &'a MinPackApp) -> Element<'a, Message> {
     let right_pane: Element<'a, Message> = match &app.secondary {
         SecondaryPane::Empty => container(
             column![
-                icons::hard_drive_icon(34.0, st.accent_from),
-                text(t.right_pane_empty)
-                    .font(UI_MEDIUM)
-                    .size(12.0)
-                    .color(st.text_secondary),
+                icons::hard_drive_icon(34.0, p.accent),
+                text(t.right_pane_empty).size(12).color(p.text_secondary),
                 row![
                     button(
                         row![
-                            icons::folder_icon(13.5, Color::WHITE),
-                            text(t.browse_local_folder).font(UI_SEMIBOLD).size(11.5),
+                            icons::folder_icon(14.0, p.accent_fg),
+                            text(t.browse_local_folder).size(12),
                         ]
                         .spacing(6)
                         .align_y(Alignment::Center),
                     )
-                    .padding(Padding::from([8, 14]))
-                    .style(workstation_cta_button(st, 999.0))
+                    .padding([8, 14])
+                    .style(primary_button(p, 9.0))
                     .on_press(Message::NavigateLocalDir(
                         PaneSlot::Secondary,
                         LocalDirState::default_home_dir()
@@ -211,16 +216,16 @@ pub fn view_hyperion<'a>(app: &'a MinPackApp) -> Element<'a, Message> {
                         row![
                             icons::file_icon_for_category(
                                 minpack_core::FileCategory::ArchivesAndIso,
-                                13.5,
-                                st.accent_text
+                                14.0,
+                                p.accent
                             ),
-                            text(t.open_second_archive).font(UI_MEDIUM).size(11.5),
+                            text(t.open_second_archive).size(12),
                         ]
                         .spacing(6)
                         .align_y(Alignment::Center),
                     )
-                    .padding(Padding::from([8, 14]))
-                    .style(ghost_button(p, 999.0))
+                    .padding([8, 14])
+                    .style(ghost_button(p, 9.0))
                     .on_press(Message::PickOpenArchive(PaneSlot::Secondary)),
                 ]
                 .spacing(8),
@@ -233,39 +238,36 @@ pub fn view_hyperion<'a>(app: &'a MinPackApp) -> Element<'a, Message> {
         .height(Length::Fill)
         .align_x(Alignment::Center)
         .align_y(Alignment::Center)
-        .style(workstation_pane_style(st, 16.0))
+        .style(elevated_card_style(p, 12.0))
         .into(),
 
         SecondaryPane::Local(local) => {
-            let mut list = column![].spacing(3);
+            let mut list = column![].spacing(2);
             if local.dir.parent().is_some() {
                 list = list.push(
                     button(
-                        row![
-                            icons::folder_icon(14.0, st.warn),
-                            text("..").font(MONO_MEDIUM).size(11.5)
-                        ]
-                        .spacing(8)
-                        .align_y(Alignment::Center),
+                        row![icons::folder_icon(14.0, p.warning), text("..").size(12)]
+                            .spacing(8)
+                            .align_y(Alignment::Center),
                     )
                     .width(Length::Fill)
-                    .padding(Padding::from([6, 8]))
-                    .style(workstation_row_button(st, false, false, false, 9.0))
+                    .padding([5, 8])
+                    .style(row_button(p, false, false, 7.0))
                     .on_press(Message::NavigateLocalParent(PaneSlot::Secondary)),
                 );
             }
             if let Some(ref err) = local.error {
-                list = list.push(text(err).size(11.2).color(st.danger_text));
+                list = list.push(text(err).size(11.5).color(p.danger));
             }
             for entry in local.entries.iter().take(500) {
-                let is_sel = local.is_selected(&entry.path);
+                let is_sel = local.selected.as_ref() == Some(&entry.path);
                 let icon: Element<'a, Message> = if entry.is_dir {
-                    icons::folder_icon(14.0, st.warn).into()
+                    icons::folder_icon(14.0, p.warning).into()
                 } else {
                     icons::file_icon_for_category(
                         minpack_core::FileCategory::Other,
                         14.0,
-                        st.text_secondary,
+                        p.text_secondary,
                     )
                     .into()
                 };
@@ -273,33 +275,27 @@ pub fn view_hyperion<'a>(app: &'a MinPackApp) -> Element<'a, Message> {
                     button(
                         row![
                             icon,
-                            text(&entry.name).font(UI_MEDIUM).size(11.6),
+                            text(&entry.name).size(12),
                             space::horizontal(),
                             text(crate::theme::format_short_time(entry.modified_ts))
                                 .size(9.5)
-                                .font(MONO_MEDIUM)
-                                .color(st.text_muted),
+                                .font(Font::MONOSPACE)
+                                .color(p.text_muted),
                             text(if entry.is_dir {
                                 "DIR".to_string()
                             } else {
                                 format_bytes(entry.size)
                             })
-                            .size(10.0)
-                            .font(MONO_MEDIUM)
-                            .color(st.text_muted),
+                            .size(10.5)
+                            .font(Font::MONOSPACE)
+                            .color(p.text_muted),
                         ]
                         .spacing(8)
                         .align_y(Alignment::Center),
                     )
                     .width(Length::Fill)
-                    .padding(Padding::from([6, 8]))
-                    .style(workstation_row_button(
-                        st,
-                        is_sel,
-                        !entry.is_dir,
-                        false,
-                        9.0,
-                    ))
+                    .padding([5, 8])
+                    .style(row_button(p, is_sel, false, 7.0))
                     .on_press(Message::SelectLocalEntry(
                         PaneSlot::Secondary,
                         entry.path.clone(),
@@ -310,26 +306,26 @@ pub fn view_hyperion<'a>(app: &'a MinPackApp) -> Element<'a, Message> {
             container(
                 column![
                     row![
-                        icons::hard_drive_icon(14.0, st.ok),
+                        icons::hard_drive_icon(14.0, p.success),
                         text(local.dir.display().to_string())
-                            .size(10.5)
-                            .font(MONO_MEDIUM)
-                            .color(st.text_primary),
+                            .size(11)
+                            .font(Font::MONOSPACE)
+                            .color(p.text_primary),
                         space::horizontal(),
-                        button(text(t.open_explorer_btn).font(UI_MEDIUM).size(10.0))
-                            .padding(Padding::from([3, 8]))
-                            .style(ghost_button(p, 999.0))
+                        button(text("Explorer").size(10.5))
+                            .padding([3, 7])
+                            .style(ghost_button(p, 6.0))
                             .on_press(Message::OpenFolderInExplorer(local.dir.clone())),
-                        button(text(t.choose_folder_btn).font(UI_MEDIUM).size(10.0))
-                            .padding(Padding::from([3, 8]))
-                            .style(ghost_button(p, 999.0))
+                        button(text(t.choose_folder_btn).size(10.5))
+                            .padding([3, 7])
+                            .style(ghost_button(p, 6.0))
                             .on_press(Message::PickLocalFolder(PaneSlot::Secondary)),
-                        button(text("✕").font(MONO_MEDIUM).size(10.5))
-                            .padding(Padding::from([3, 7]))
-                            .style(ghost_button(p, 999.0))
+                        button(text("✕").size(11))
+                            .padding([3, 7])
+                            .style(ghost_button(p, 6.0))
                             .on_press(Message::CloseSecondaryPane),
                     ]
-                    .spacing(5)
+                    .spacing(6)
                     .align_y(Alignment::Center),
                     scrollable(list)
                         .height(Length::Fill)
@@ -338,104 +334,128 @@ pub fn view_hyperion<'a>(app: &'a MinPackApp) -> Element<'a, Message> {
                 .spacing(7)
                 .height(Length::Fill),
             )
-            .padding(11)
+            .padding(10)
             .width(Length::FillPortion(5))
             .height(Length::Fill)
-            .style(workstation_pane_style(st, 16.0))
+            .style(elevated_card_style(p, 12.0))
             .into()
         }
 
         SecondaryPane::Archive(sec) => {
-            // Cached two-archive comparison map (zero per-frame HashMap rebuild!)
-            let diff = &app.dual_diff_cache;
+            // Live two-archive comparison map: path -> (size, crc32)
+            let left_map: std::collections::HashMap<&str, (u64, Option<u32>)> = tab
+                .archive
+                .vfs
+                .nodes
+                .iter()
+                .filter(|n| !n.is_dir && !(app.hide_junk && n.is_junk))
+                .map(|n| (n.path.as_str(), (n.size, n.crc32)))
+                .collect();
+            let mut only_right = 0usize;
+            let mut modified = 0usize;
+            let mut identical = 0usize;
+            let mut seen_right = std::collections::HashSet::new();
+            for n in sec
+                .archive
+                .vfs
+                .nodes
+                .iter()
+                .filter(|n| !n.is_dir && !(app.hide_junk && n.is_junk))
+            {
+                seen_right.insert(n.path.as_str());
+                match left_map.get(n.path.as_str()) {
+                    None => only_right += 1,
+                    Some(&(lsz, lcrc)) => {
+                        if lsz == n.size && (lcrc.is_none() || n.crc32.is_none() || lcrc == n.crc32)
+                        {
+                            identical += 1;
+                        } else {
+                            modified += 1;
+                        }
+                    }
+                }
+            }
+            let only_left = left_map.keys().filter(|k| !seen_right.contains(*k)).count();
             let diff_summary = match app.lang {
                 crate::i18n::Language::Vi => format!(
-                    "So sánh: chỉ trái {} • chỉ phải {} • khác {} • giống {}",
-                    diff.only_left, diff.only_right, diff.modified, diff.identical
+                    "So sánh: chỉ trái {only_left} • chỉ phải {only_right} • khác {modified} • giống {identical}"
                 ),
                 crate::i18n::Language::En => format!(
-                    "Compare: left-only {} • right-only {} • modified {} • same {}",
-                    diff.only_left, diff.only_right, diff.modified, diff.identical
+                    "Compare: left-only {only_left} • right-only {only_right} • modified {modified} • same {identical}"
                 ),
             };
 
             let items = sec.archive.vfs.list_dir(&sec.current_dir, app.hide_junk);
-            let mut list = column![].spacing(3);
+            let mut list = column![].spacing(2);
             if !sec.current_dir.is_empty() {
                 list = list.push(
                     button(
-                        row![
-                            icons::folder_icon(14.0, st.warn),
-                            text("..").font(MONO_MEDIUM).size(11.5)
-                        ]
-                        .spacing(8)
-                        .align_y(Alignment::Center),
+                        row![icons::folder_icon(14.0, p.warning), text("..").size(12)]
+                            .spacing(8)
+                            .align_y(Alignment::Center),
                     )
                     .width(Length::Fill)
-                    .padding(Padding::from([6, 8]))
-                    .style(workstation_row_button(st, false, false, false, 9.0))
+                    .padding([5, 8])
+                    .style(row_button(p, false, false, 7.0))
                     .on_press(Message::NavigateParent(PaneSlot::Secondary)),
                 );
             }
             for item in items.into_iter().take(500) {
                 let is_sel = sec.selection.is_selected(&item.path);
-                let msg = if item.is_dir && !app.modifiers.command() && !app.modifiers.shift() {
+                let msg = if item.is_dir {
                     Message::NavigateDir(PaneSlot::Secondary, item.path.clone())
                 } else {
                     Message::SelectEntry(PaneSlot::Secondary, item.path.clone())
                 };
                 let icon: Element<'a, Message> = if item.is_dir {
-                    icons::folder_icon(14.0, st.warn).into()
+                    icons::folder_icon(14.0, p.warning).into()
                 } else {
                     let cat = minpack_core::FileCategory::classify(&item.extension, item.encrypted);
                     icons::file_icon_for_category(cat, 14.0, category_color(cat, p)).into()
                 };
                 let (diff_tag, diff_col) = if item.is_dir {
-                    ("", st.text_muted)
+                    ("", p.text_muted)
                 } else {
-                    match diff.left_entries.get(item.path.as_str()) {
-                        None => ("NEW", st.ok_text),
+                    match left_map.get(item.path.as_str()) {
+                        None => ("NEW", p.success),
                         Some(&(lsz, lcrc))
                             if lsz == item.size
                                 && (lcrc.is_none()
                                     || item.crc32.is_none()
                                     || lcrc == item.crc32) =>
                         {
-                            ("=", st.text_muted)
+                            ("=", p.text_muted)
                         }
-                        Some(_) => ("DIFF", st.warn_text),
+                        Some(_) => ("DIFF", p.warning),
                     }
                 };
-                let row_btn = button(
-                    row![
-                        icon,
-                        text(item.name).font(UI_MEDIUM).size(11.6),
-                        space::horizontal(),
-                        text(diff_tag).size(9.5).font(MONO_BOLD).color(diff_col),
-                        text(if item.is_dir {
-                            "DIR".to_string()
-                        } else {
-                            format_bytes(item.size)
-                        })
-                        .size(10.0)
-                        .font(MONO_MEDIUM)
-                        .color(st.text_muted),
-                    ]
-                    .spacing(8)
-                    .align_y(Alignment::Center),
-                )
-                .width(Length::Fill)
-                .padding(Padding::from([6, 8]))
-                .style(workstation_row_button(st, is_sel, !item.is_dir, false, 9.0))
-                .on_press(msg);
-
-                list = list.push(mouse_area(row_btn).on_right_press(Message::OpenContextMenu(
-                    ContextMenuTarget::Entry {
-                        slot: PaneSlot::Secondary,
-                        path: item.path.clone(),
-                        is_dir: item.is_dir,
-                    },
-                )));
+                list = list.push(
+                    button(
+                        row![
+                            icon,
+                            text(item.name).size(12),
+                            space::horizontal(),
+                            text(diff_tag)
+                                .size(9.5)
+                                .font(Font::MONOSPACE)
+                                .color(diff_col),
+                            text(if item.is_dir {
+                                "DIR".to_string()
+                            } else {
+                                format_bytes(item.size)
+                            })
+                            .size(10.5)
+                            .font(Font::MONOSPACE)
+                            .color(p.text_muted),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                    )
+                    .width(Length::Fill)
+                    .padding([5, 8])
+                    .style(row_button(p, is_sel, false, 7.0))
+                    .on_press(msg),
+                );
             }
 
             container(
@@ -444,36 +464,39 @@ pub fn view_hyperion<'a>(app: &'a MinPackApp) -> Element<'a, Message> {
                         icons::file_icon_for_category(
                             minpack_core::FileCategory::ArchivesAndIso,
                             14.0,
-                            st.warn
+                            p.warning
                         ),
                         text(&sec.title)
-                            .size(11.8)
-                            .font(UI_SEMIBOLD)
-                            .color(st.text_primary),
+                            .size(12)
+                            .font(Font {
+                                weight: iced::font::Weight::Bold,
+                                ..Font::DEFAULT
+                            })
+                            .color(p.text_primary),
                         space::horizontal(),
-                        button(text(t.local_folder_badge).font(MONO_MEDIUM).size(9.2))
-                            .padding(Padding::from([3, 8]))
-                            .style(ghost_button(p, 999.0))
+                        button(text(t.local_folder_badge).size(9.5))
+                            .padding([3, 7])
+                            .style(ghost_button(p, 6.0))
                             .on_press(Message::NavigateLocalDir(
                                 PaneSlot::Secondary,
                                 LocalDirState::default_home_dir()
                             )),
-                        button(text("✕").font(MONO_MEDIUM).size(10.5))
-                            .padding(Padding::from([3, 7]))
-                            .style(ghost_button(p, 999.0))
+                        button(text("✕").size(11))
+                            .padding([3, 7])
+                            .style(ghost_button(p, 6.0))
                             .on_press(Message::CloseSecondaryPane),
                     ]
                     .spacing(6)
                     .align_y(Alignment::Center),
                     container(
                         text(diff_summary)
-                            .size(9.8)
-                            .font(MONO_MEDIUM)
-                            .color(st.accent_text),
+                            .size(10)
+                            .font(Font::MONOSPACE)
+                            .color(p.accent),
                     )
-                    .padding(Padding::from([4, 8]))
+                    .padding([4, 8])
                     .width(Length::Fill)
-                    .style(surface_style(p.input_bg, st.border_hairline, 8.0)),
+                    .style(surface_style(p.input_bg, p.border_subtle, 6.0)),
                     scrollable(list)
                         .height(Length::Fill)
                         .style(slim_scrollable(p)),
@@ -481,19 +504,34 @@ pub fn view_hyperion<'a>(app: &'a MinPackApp) -> Element<'a, Message> {
                 .spacing(7)
                 .height(Length::Fill),
             )
-            .padding(11)
+            .padding(10)
             .width(Length::FillPortion(5))
             .height(Length::Fill)
-            .style(workstation_pane_style(st, 16.0))
+            .style(elevated_card_style(p, 12.0))
             .into()
         }
     };
 
+    // Compact live RAM preview drawer on far right
+    let preview_drawer = container(
+        scrollable(view_preview_body(app, true))
+            .height(Length::Fill)
+            .style(slim_scrollable(p)),
+    )
+    .padding(10)
+    .width(Length::Fixed(310.0))
+    .height(Length::Fill)
+    .style(elevated_card_style(p, 12.0));
+
     root_col = root_col.push(
-        row![left_pane, center_axis, right_pane]
+        row![left_pane, center_axis, right_pane, preview_drawer]
             .spacing(8)
             .height(Length::Fill),
     );
 
-    root_col.width(Length::Fill).into()
+    container(root_col)
+        .padding(12)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
 }

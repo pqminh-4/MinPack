@@ -12,7 +12,6 @@ path = "src/main.rs"
 minpack-shared = { path = "../minpack-shared" }
 minpack-core = { path = "../minpack-core" }
 minpack-updater = { path = "../minpack-updater" }
-minstudio-ui = { path = "../../vendor/mindesign/crates/minstudio-ui" }
 iced = { version = "0.14", features = [
     "wgpu",
     "canvas",
@@ -21,10 +20,12 @@ iced = { version = "0.14", features = [
     "svg",
     "markdown",
     "tokio",
+    "advanced",
     "advanced-shaping",
 ] }
-tokio = { version = "1", features = ["rt-multi-thread"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
 rfd = "0.18"
+window-vibrancy = "0.8"
 chrono.workspace = true
 zeroize.workspace = true
 blake3.workspace = true
@@ -34,13 +35,23 @@ tempfile.workspace = true
 image = { version = "0.25", default-features = false, features = ["png"] }
 
 [target.'cfg(windows)'.dependencies]
+raw-window-handle = "0.6"
+winreg = "0.56"
 windows-core = "0.58"
 windows = { version = "0.58", features = [
+    "implement",
     "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
     "Win32_System_DataExchange",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
     "Win32_System_Ole",
+    "Win32_System_SystemInformation",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }

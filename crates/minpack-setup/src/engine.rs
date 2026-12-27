@@ -66,6 +66,8 @@ pub struct SetupArgs {
     pub target_dir_explicit: bool,
     pub updated_from: Option<String>,
     pub preview: Option<String>,
+    pub qa_capture: Option<PathBuf>,
+    pub qa_light: bool,
     pub unknown_args: Vec<String>,
 }
 
@@ -261,6 +263,8 @@ where
         target_dir_explicit: false,
         updated_from: None,
         preview: None,
+        qa_capture: None,
+        qa_light: false,
         unknown_args: Vec::new(),
     };
 
@@ -338,6 +342,14 @@ where
             #[cfg(debug_assertions)]
             "--preview" => {
                 args.preview = it.next();
+            }
+            #[cfg(debug_assertions)]
+            "--qa-capture" => {
+                args.qa_capture = it.next().map(PathBuf::from);
+            }
+            #[cfg(debug_assertions)]
+            "--qa-light" => {
+                args.qa_light = true;
             }
             _ => {
                 args.unknown_args.push(arg);

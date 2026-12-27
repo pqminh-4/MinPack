@@ -1,4 +1,4 @@
-//! True Squarified Space Treemap (`iced::widget::canvas`) for Obsidian Prism.
+//! True Squarified Space Treemap (`iced::widget::canvas`) for MinPack Slate Treemap layout.
 //! - Uses Bruls-Huizing-van Wijk squarified strip packing for balanced aspect ratios
 //! - Clears hover cleanly on `CursorLeft`
 //! - Aggregates tail nodes beyond 11 blocks into an interactive `Other` bucket
@@ -14,7 +14,6 @@ use minpack_core::{FileCategory, TreemapNode};
 pub struct SpaceTreemapCanvas {
     pub nodes: Vec<TreemapNode>,
     pub active_path: Option<String>,
-    pub other_label: &'static str,
     pub palette: Palette,
 }
 
@@ -23,14 +22,14 @@ pub struct TreemapState {
     hovered_idx: Option<usize>,
 }
 
-pub(crate) struct TileRect {
-    pub(crate) node: TreemapNode,
-    pub(crate) is_other_bucket: bool,
-    pub(crate) rect: Rectangle,
+struct TileRect {
+    node: TreemapNode,
+    is_other_bucket: bool,
+    rect: Rectangle,
 }
 
 /// Prepares up to 11 primary nodes + an aggregated `Other` bucket for remaining items.
-fn prepare_display_nodes(nodes: &[TreemapNode], other_label: &str) -> Vec<(TreemapNode, bool)> {
+fn prepare_display_nodes(nodes: &[TreemapNode]) -> Vec<(TreemapNode, bool)> {
     const MAX_PRIMARY: usize = 11;
     if nodes.len() <= MAX_PRIMARY + 1 {
         return nodes.iter().cloned().map(|n| (n, false)).collect();
@@ -52,7 +51,7 @@ fn prepare_display_nodes(nodes: &[TreemapNode], other_label: &str) -> Vec<(Treem
     let file_count_sum: u64 = tail.iter().map(|n| n.file_count).sum();
     out.push((
         TreemapNode {
-            label: format!("{other_label} ({})", tail.len()),
+            label: format!("Other ({} items)", tail.len()),
             path: String::new(),
             is_dir: false,
             file_count: file_count_sum,
@@ -89,15 +88,11 @@ fn worst_aspect_ratio(row_areas: &[f64], side: f64) -> f64 {
     worst
 }
 
-pub(crate) fn layout_squarified(
-    nodes: &[TreemapNode],
-    bounds: Size,
-    other_label: &str,
-) -> Vec<TileRect> {
+fn layout_squarified(nodes: &[TreemapNode], bounds: Size) -> Vec<TileRect> {
     if nodes.is_empty() || bounds.width < 24.0 || bounds.height < 24.0 {
         return Vec::new();
     }
-    let prepared = prepare_display_nodes(nodes, other_label);
+    let prepared = prepare_display_nodes(nodes);
     let total_weight: f64 = prepared
         .iter()
         .map(|(n, _)| (n.uncompressed_bytes.max(1)) as f64)
@@ -107,7 +102,7 @@ pub(crate) fn layout_squarified(
     }
 
     let total_area = (bounds.width as f64) * (bounds.height as f64);
-    let items: Vec<(TreemapNode, bool, f64)> = prepared
+    let mut items: Vec<(TreemapNode, bool, f64)> = prepared
         .into_iter()
         .map(|(n, is_other)| {
             let area = ((n.uncompressed_bytes.max(1) as f64) / total_weight) * total_area;
@@ -195,6 +190,7 @@ pub(crate) fn layout_squarified(
         cursor = row_end;
     }
 
+    let _ = &mut items;
     out
 }
 
@@ -208,7 +204,7 @@ impl canvas::Program<Message> for SpaceTreemapCanvas {
         bounds: Rectangle,
         cursor: mouse::Cursor,
     ) -> Option<Action<Message>> {
-        let tiles = layout_squarified(&self.nodes, bounds.size(), self.other_label);
+        let tiles = layout_squarified(&self.nodes, bounds.size());
         let hit = cursor.position_in(bounds).and_then(|pt| {
             tiles
                 .iter()
@@ -257,7 +253,7 @@ impl canvas::Program<Message> for SpaceTreemapCanvas {
         _cursor: mouse::Cursor,
     ) -> Vec<Geometry> {
         let mut frame = Frame::new(renderer, bounds.size());
-        let tiles = layout_squarified(&self.nodes, bounds.size(), self.other_label);
+        let tiles = layout_squarified(&self.nodes, bounds.size());
 
         for (idx, t) in tiles.iter().enumerate() {
             let node = &t.node;

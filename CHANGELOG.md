@@ -3,40 +3,60 @@
 All notable changes to MinPack are documented in this file.
 Release workflows read bilingual notes for each tag directly from the matching `## [vX.Y.Z]` section below.
 
+## [v0.5.0]
+
+### Tiếng Việt
+- **Giao diện mới *Tactile Archive Studio — Sequoia Tactile Craft* (`minpack-ui`, `minpack-setup`)**:
+  - Bảng màu 2 tông riêng của MinPack: **Warm Terracotta (`#CC6D44` / `#B55830`) + Bronze Slate (`#6E7A8C`)** trên nền Dark Charcoal/Bronze (`#141312`) và **Warm Porcelain Light (`#F6F4F1`)**, đạt chuẩn tương phản WCAG AA/AAA tự động trên cả 4 chủ đề `Sequoia`, `Slate`, `Porcelain`, `Bronze` (tương thích đọc ngược khóa cài đặt cũ).
+  - Phông nền WGSL tĩnh siêu nhẹ kèm lưới kiến trúc `64px` — tắt hoàn toàn vòng tick nhàn rỗi (0% GPU lãng phí khi đứng yên), thẻ kính mờ viền `1px`, nút chính Satin Terracotta và logo thống nhất `MinLogo v2.0` giải mã đồng bộ ngay Frame 0.
+  - Gỡ bỏ hoàn toàn phụ thuộc đồ họa trung gian cũ (100% Pure Rust `Iced 0.14` + `wgpu` DX12 gốc).
+- **Gia cố Windows 11 & Trình cài đặt 1-file (`minpack-ui`, `minpack-setup`, `minpack-shared`)**:
+  - Port lớp bảo vệ Win32 `WM_STYLECHANGING` borderless maximize guard + `DWMWA_USE_IMMERSIVE_DARK_MODE` và chuyển toàn bộ sang `window::latest()`.
+  - Đồng bộ `minpack-setup` sang `minpack-shared`, sửa triệt để vệt nhòe bóng `iced_tiny_skia`, cắt khung cuộn khi mở rộng Customize, lỗi kẹt thanh tiến trình ở 72% và lỗi treo `MessageBoxW` khi chạy CLI trong pipe/CI; bổ sung cờ `--repair`, `--allow-downgrade`, `--no-system-integration`, `--lang <vi|en>` cùng bộ test ràng buộc bố cục cửa sổ.
+- **Bảo mật Lõi & CI/Release tự động (`minpack-core`, `minpack-cli`, `minpack-shell-win`, `minpack-updater`)**:
+  - Giữ toàn bộ bản vá bảo mật P0–P3 (Zip-Slip/ADS/symlink guard, giới hạn `/MediaBox` PDF, sửa `.mpk` v2 trong RAM có `zeroize`, chuẩn hóa đường dẫn ngắn Windows 8.3 ở `mpk`, khóa kiểm thử COM `ACTIVE_OBJECTS`, Auto-Update Ed25519 v2).
+  - Bổ sung quy trình phát hành tự động GitHub Actions Ed25519 OTA kiểm tra fail-fast khóa ký không BOM.
+
+### English
+- **Redesigned *Tactile Archive Studio — Sequoia Tactile Craft* UI (`minpack-ui`, `minpack-setup`)**:
+  - Crafted MinPack 2-tone palette: **Warm Terracotta (`#CC6D44` / `#B55830`) + Bronze Slate (`#6E7A8C`)** over Dark Charcoal/Bronze (`#141312`) and **Warm Porcelain Light (`#F6F4F1`)**, with automated WCAG AA/AAA contrast tests across all 4 themes (`Sequoia`, `Slate`, `Porcelain`, `Bronze`) and backward-compatible legacy theme loading.
+  - Static lightweight WGSL backdrop with `64px` architectural hairline grid (0% idle GPU draw ticks), crisp `1px`-rimmed frosted surfaces, Satin Terracotta CTAs, and synchronous Frame-0 `MinLogo v2.0` rendering.
+  - Zero external UI shim dependencies — 100% stock Pure Rust `Iced 0.14` + DirectX 12 `wgpu`.
+- **Windows 11 Chrome & 1-File Installer Hardening (`minpack-ui`, `minpack-setup`, `minpack-shared`)**:
+  - Ported native Win32 `WM_STYLECHANGING` borderless maximize guard + `DWMWA_USE_IMMERSIVE_DARK_MODE` and switched window targeting to `window::latest()`.
+  - Decoupled `minpack-setup` onto `minpack-shared`, eliminated `iced_tiny_skia` shadow blur smears, fixed Customize expand clipping, fixed 72% extraction progress clamp, prevented `MessageBoxW` hangs on piped CLI invocations, and added `--repair`, `--allow-downgrade`, `--no-system-integration`, `--lang <vi|en>` plus automated window layout tests.
+- **Core Security & Automated OTA Releases (`minpack-core`, `minpack-cli`, `minpack-shell-win`, `minpack-updater`)**:
+  - Preserves all P0–P3 security hardening (Zip-Slip/ADS/symlink guards, bounded PDF `/MediaBox`, in-RAM zeroized `.mpk` v2 editing, Windows 8.3 short-path canonicalization in `mpk`, serialized COM `ACTIVE_OBJECTS` tests, and Ed25519 v2 Auto-Update).
+  - Automated GitHub Actions release pipeline with fail-fast BOM-free Ed25519 key validation and dual SHA-256 + BLAKE3 manifest signing.
+
 ## [v0.4.2]
 
 ### Tiếng Việt
-- **Sửa lỗi hiển thị trình cài đặt (`minpack-setup`) trên bộ vẽ CPU `iced_tiny_skia`**: Gỡ bỏ `Shadow` có `blur_radius` lớn trên thẻ tùy chỉnh và nút CTA gây vệt bóng đen đè lên danh sách checkbox và hào quang tràn xuống chân trang.
-- **Tối ưu bố cục & thay đổi kích thước cửa sổ trình cài đặt**: Loại bỏ xung đột `scrollable(body)` với `Space::new().height(Length::Fill)`, tăng biên chiều cao an toàn khi mở rộng `Tùy chỉnh cài đặt`, và làm mới `AuroraBackdrop` cache ngay khi đổi kích thước cửa sổ.
+- Khắc phục lỗi nhòe bóng `iced_tiny_skia` và cắt khung cuộn khi mở rộng Customize trong `minpack-setup`.
 
 ### English
-- **Fixed `minpack-setup` rendering glitches on `iced_tiny_skia` CPU renderer**: Removed large `blur_radius` `Shadow` styles on cards and CTA buttons that caused dark shadow artifacts over customization checkboxes and overflowing glow over the footer.
-- **Installer layout & resize polish**: Removed conflicting outer `scrollable(body)` around `Length::Fill` layout spacers, increased expanded Customize height headroom, and cleared `AuroraBackdrop` cache on window resize and screen transitions.
+- Fixed `iced_tiny_skia` shadow blur artifacts and Customize scrollable clipping in `minpack-setup`.
 
 ## [v0.4.1]
 
 ### Tiếng Việt
-- **Bảo mật & Toàn vẹn Lõi (`minpack-core`)**: Chặn Zip-Slip/ADS/ổ đĩa khi sửa kho nén; giới hạn bộ nhớ `/MediaBox` PDF chống OOM DoS; bảo toàn tệp đích hiện có khi giải nén sai mật khẩu (ZIP/7z/RAR); chống ghi đè qua symlink; hỗ trợ multi-stream `.gz`/`.bz2`, đọc tên tệp & `mtime` trong header Gzip; và **sửa `.mpk` v2 hoàn toàn trong RAM có zeroize** (`<= 256 MiB`, 0 byte plaintext ra `%TEMP%`, xoay salt + nonce mới).
-- **Tính năng định dạng & Hủy tác vụ**: Hỗ trợ tạo mới `.tar` & `.tar.bz2`, nén ZIP Store (mức 0) & ánh xạ mức nén `ZipZstd`, phủ `CancelToken` đầy đủ, nạp font hệ thống cho xem trước SVG `<text>`, và định tuyến `.avif` an toàn sang Hex Viewer.
-- **Trải nghiệm Giao diện Pro Workstation (`minpack-ui`)**: Thêm hộp thoại xác nhận xóa (`ConfirmDelete`), hộp thoại `About`, hộp thoại `Properties` (tính BLAKE3 & SHA-256 trên RAM), `Image Lightbox` (25%–400% + Fit + cuộn 2D), Menu chuột phải nội bộ cho tệp & thẻ Tab, bố cục **3 cột Miller thực thụ**, dropdown đủ **10 bảng mã**, zoom PDF trực quan 2D, chuyển tệp sang Explorer bằng Clipboard `CF_HDROP`, và lưu bền bỉ mọi tùy chọn Kính mờ / Dock / Inspector.
-- **Kiến trúc & Trình cài đặt (`minpack-shared`, `minpack-setup`, `minpack-updater`)**: Tách crate siêu nhẹ `minpack-shared` hợp nhất đăng ký Windows Shell (Win11 Sparse Package vs HKCU fallback không trùng menu); thêm `--repair`, `--lang <vi|en>`, `--allow-downgrade`, chống hạ phiên bản âm thầm & nhận diện cài đặt ở `--target-dir` tùy chỉnh; gia cố chống rollback `highestSeenVersion` cho Auto-Update Ed25519 v2.
+- Gia cố bảo mật P0–P3 (`minpack-core`, `minpack-cli`, `minpack-shell-win`, `minpack-updater`) và tách crate dùng chung `minpack-shared`.
 
 ### English
-- **Core Security & Integrity (`minpack-core`)**: Blocked Zip-Slip/ADS/drive prefixes during archive edits; bounded PDF `/MediaBox` rasterization against OOM DoS; preserved existing destination files on wrong-password extraction (ZIP/7z/RAR); blocked symlink overwrites; added multi-stream `.gz`/`.bz2` decoding, Gzip header filename/`mtime` restoration, and **zero-disk in-RAM zeroized `.mpk` v2 modify** (`<= 256 MiB`, zero temp plaintext, fresh salt + nonce).
-- **Format & Cancellation Parity**: Added `.tar` & `.tar.bz2` creation, ZIP Store level 0 & `ZipZstd` level mapping, full `CancelToken` coverage, cached system font loading for SVG `<text>`, and safe `.avif` -> Hex Viewer routing.
-- **Pro Workstation UI (`minpack-ui`)**: Added `ConfirmDelete`, `About`, `Properties` (on-demand RAM BLAKE3 & SHA-256), `Image Lightbox` (25%–400% + Fit + 2D pan), internal right-click context menu for entries & tabs, true **3-column Miller browser**, full **10-encoding** live dropdown, visual 2D PDF zoom, Windows Explorer `CF_HDROP` clipboard transfer, and persistent Glass / Dock / Inspector settings.
-- **Architecture & Installer (`minpack-shared`, `minpack-setup`, `minpack-updater`)**: Extracted lightweight `minpack-shared` unifying Windows Shell registration (Win11 Sparse Package vs HKCU fallback); added `--repair`, `--lang <vi|en>`, `--allow-downgrade`, silent downgrade protection & custom `--target-dir` detection; hardened Ed25519 v2 Auto-Update with `highestSeenVersion` anti-rollback.
+- P0–P3 security hardening across core, CLI, shell extension, and updater, plus extraction of `minpack-shared`.
 
 ## [v0.4.0]
 
 ### Tiếng Việt
-- Giao diện MinDesign v3.2 Pro Workstation không viền kính mờ xuyên thấu Windows 11 thật (DX12 DirectComposition + `WS_EX_NOREDIRECTIONBITMAP`) kèm tùy chọn lưu bền bỉ 5 chế độ hiển thị, Độ mờ nền và Độ đục Dock.
-- Lớp bảo vệ cửa sổ không viền `WM_STYLECHANGING` ngăn hoàn toàn bóng nút `_ [] x` mặc định của Windows khi phóng to, khôi phục hay kéo Aero Snap.
-- Gia cố toàn diện lõi `minpack-core`: chặn path traversal/symlink overwrite/PDF OOM DoS, sửa `.mpk` v2 in-RAM zeroized modify (0 byte plaintext ra `%TEMP%`), bổ sung nén `.tar` & `.tar.bz2`, và bảo vệ tệp đích khi giải nén sai mật khẩu (ZIP/7z/RAR).
-- Hợp nhất đăng ký Windows Shell (Win11 Sparse Package + HKCU fallback không trùng menu) qua crate nội bộ `minpack-shared` và tăng cường bảo mật Ed25519 v2 Auto-Update.
+- Nâng cấp lõi xử lý đa nhân, lớp bảo vệ `WM_STYLECHANGING` và quy trình ký phát hành Ed25519 v2 trên GitHub Actions.
 
 ### English
-- MinDesign v3.2 Pro Workstation borderless UI with true Windows 11 see-through frosted glass (DX12 DirectComposition + `WS_EX_NOREDIRECTIONBITMAP`) and persistent glass, frost, dock, and inspector settings.
-- Win32 `WM_STYLECHANGING` frameless guard preventing ghost native caption buttons across maximize, restore, minimize, and Aero Snap.
-- Hardened `minpack-core`: blocked mutation path traversal, symlink overwrites, and PDF OOM DoS; added zero-disk in-RAM zeroized `.mpk` v2 modify, `.tar`/`.tar.bz2` creation, and wrong-password destination preservation (ZIP/7z/RAR).
-- Unified Windows Shell integration (true Win11 Sparse Package vs HKCU fallback without duplicate menus) via `minpack-shared`, plus tightened Ed25519 v2 Auto-Update verification.
+- Core engine upgrades, Win32 `WM_STYLECHANGING` guard, and GitHub Actions Ed25519 v2 release pipeline.
+
+## [v0.3.0]
+
+### Tiếng Việt
+- Gia cố bảo mật lõi, `.mpk` v2 Vault, xem trước trực tiếp từ RAM và Windows 11 Explorer Context Menu COM DLL.
+
+### English
+- Core security hardening, `.mpk` v2 Vault, zero-disk RAM previews, and Windows 11 Explorer Context Menu COM DLL.
