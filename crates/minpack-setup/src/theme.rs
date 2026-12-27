@@ -35,24 +35,12 @@ impl SetupTheme {
         }
     }
 
-    pub fn palette(self, translucent: bool) -> Palette {
+    pub fn palette(self) -> Palette {
         match self {
             Self::SequoiaDark => Palette {
-                base_bg: if translucent {
-                    rgba(20, 19, 18, 0.84)
-                } else {
-                    hex(0x141312)
-                },
-                card_bg: if translucent {
-                    rgba(31, 29, 27, 0.86)
-                } else {
-                    hex(0x1F1D1B)
-                },
-                card_elevated: if translucent {
-                    rgba(40, 37, 34, 0.90)
-                } else {
-                    hex(0x282522)
-                },
+                base_bg: hex(0x141312),
+                card_bg: hex(0x1F1D1B),
+                card_elevated: hex(0x282522),
                 pill_bg: rgba(255, 250, 245, 0.06),
                 input_bg: rgba(17, 16, 15, 0.90),
                 warning_bg: rgba(236, 106, 122, 0.10),
@@ -61,30 +49,23 @@ impl SetupTheme {
                 border_strong: rgba(255, 250, 245, 0.18),
                 text_primary: hex(0xF5F2EE),
                 text_secondary: hex(0xB9B2AA),
-                text_muted: hex(0x888078),
+                text_muted: hex(0x8D857D),
                 accent: hex(0xCC6D44),
                 accent_alt: hex(0x6E7A8C),
                 accent_soft: rgba(204, 109, 68, 0.16),
                 accent_border: rgba(204, 109, 68, 0.44),
                 accent_fg: hex(0x141312),
                 success: hex(0x42C98A),
-                danger: hex(0xEC6A7A),
-                danger_hover: hex(0xD94C5E),
+                danger: hex(0xF07585),
+                danger_btn_bg: hex(0xC9384B),
+                danger_hover: hex(0xB42B3E),
                 danger_fg: hex(0xFFFFFF),
                 track_bg: rgba(255, 250, 245, 0.09),
                 is_dark: true,
             },
             Self::WarmPorcelain => Palette {
-                base_bg: if translucent {
-                    rgba(246, 244, 241, 0.90)
-                } else {
-                    hex(0xF6F4F1)
-                },
-                card_bg: if translucent {
-                    rgba(255, 255, 255, 0.90)
-                } else {
-                    hex(0xFFFFFF)
-                },
+                base_bg: hex(0xF6F4F1),
+                card_bg: hex(0xFFFFFF),
                 card_elevated: hex(0xFFFFFF),
                 pill_bg: rgba(28, 24, 21, 0.055),
                 input_bg: hex(0xEDE9E3),
@@ -102,6 +83,7 @@ impl SetupTheme {
                 accent_fg: hex(0xFFFFFF),
                 success: hex(0x157A4B),
                 danger: hex(0xBE2929),
+                danger_btn_bg: hex(0xBE2929),
                 danger_hover: hex(0x9E2020),
                 danger_fg: hex(0xFFFFFF),
                 track_bg: hex(0xE5E0D8),
@@ -132,6 +114,7 @@ pub struct Palette {
     pub accent_fg: Color,
     pub success: Color,
     pub danger: Color,
+    pub danger_btn_bg: Color,
     pub danger_hover: Color,
     pub danger_fg: Color,
     pub track_bg: Color,
@@ -296,7 +279,7 @@ pub fn danger_button(p: Palette, status: button::Status) -> button::Style {
     let bg = match status {
         button::Status::Hovered | button::Status::Pressed => p.danger_hover,
         button::Status::Disabled => p.pill_bg,
-        button::Status::Active => p.danger,
+        button::Status::Active => p.danger_btn_bg,
     };
     button::Style {
         background: Some(Background::Color(bg)),
@@ -444,5 +427,86 @@ pub fn setup_checkbox(p: Palette, status: checkbox::Status) -> checkbox::Style {
             radius: 5.0.into(),
         },
         text_color: Some(p.text_primary),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn linearize(c: f32) -> f32 {
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    }
+
+    fn rel_lum(c: Color) -> f32 {
+        0.2126 * linearize(c.r) + 0.7152 * linearize(c.g) + 0.0722 * linearize(c.b)
+    }
+
+    fn contrast_ratio(fg: Color, bg: Color) -> f32 {
+        let (hi, lo) = {
+            let l1 = rel_lum(fg);
+            let l2 = rel_lum(bg);
+            if l1 >= l2 { (l1, l2) } else { (l2, l1) }
+        };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    #[test]
+    fn setup_themes_meet_wcag_aa_contrast_and_omit_tiny_skia_blur_shadows() {
+        let statuses = [
+            button::Status::Active,
+            button::Status::Hovered,
+            button::Status::Pressed,
+            button::Status::Disabled,
+        ];
+
+        for theme in [SetupTheme::SequoiaDark, SetupTheme::WarmPorcelain] {
+            let p = theme.palette();
+
+            assert!(
+                contrast_ratio(p.text_primary, p.base_bg) >= 7.0
+                    && contrast_ratio(p.text_primary, p.card_bg) >= 7.0,
+                "{theme:?} text_primary below 7.0:1"
+            );
+            assert!(
+                contrast_ratio(p.text_secondary, p.base_bg) >= 4.5
+                    && contrast_ratio(p.text_secondary, p.card_bg) >= 4.5,
+                "{theme:?} text_secondary below 4.5:1"
+            );
+            assert!(
+                contrast_ratio(p.text_muted, p.base_bg) >= 4.5
+                    && contrast_ratio(p.text_muted, p.card_bg) >= 4.5,
+                "{theme:?} text_muted below 4.5:1"
+            );
+            assert!(
+                contrast_ratio(p.accent_fg, p.accent) >= 4.5,
+                "{theme:?} accent_fg on accent below 4.5:1"
+            );
+            assert!(
+                contrast_ratio(p.danger, p.base_bg) >= 4.5
+                    && contrast_ratio(p.danger, p.card_bg) >= 4.5,
+                "{theme:?} danger text below 4.5:1"
+            );
+            assert!(
+                contrast_ratio(p.danger_fg, p.danger_btn_bg) >= 4.5,
+                "{theme:?} danger_fg on danger_btn_bg below 4.5:1"
+            );
+            assert!(
+                contrast_ratio(p.accent, p.card_bg) >= 4.5,
+                "{theme:?} accent on card_bg below 4.5:1"
+            );
+
+            // Prevent regression of iced_tiny_skia blur_radius smear artifacts
+            assert_eq!(frosted_card(p).shadow.blur_radius, 0.0);
+            for st in statuses {
+                assert_eq!(primary_cta_button(p, st).shadow.blur_radius, 0.0);
+                assert_eq!(solid_accent_button(p, st).shadow.blur_radius, 0.0);
+                assert_eq!(danger_button(p, st).shadow.blur_radius, 0.0);
+            }
+        }
     }
 }

@@ -10,11 +10,17 @@ fn scan_payload_dir(dir: &Path) -> (u64, usize) {
         for entry in entries.flatten() {
             let path = entry.path();
             println!("cargo:rerun-if-changed={}", path.display());
-            if path.is_dir() {
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
                 let (b, f) = scan_payload_dir(&path);
                 bytes = bytes.saturating_add(b);
                 files = files.saturating_add(f);
-            } else if let Ok(meta) = entry.metadata() {
+            } else if meta.is_file() {
                 bytes = bytes.saturating_add(meta.len());
                 files = files.saturating_add(1);
             }
@@ -104,7 +110,7 @@ fn main() {
             .join("assets")
             .join("icons")
             .join("icon.ico");
-        let pkg_ver = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.2.2".into());
+        let pkg_ver = env!("CARGO_PKG_VERSION").to_string();
         let mut res = winresource::WindowsResource::new();
         if ico_path.exists() {
             res.set_icon(&ico_path.display().to_string());

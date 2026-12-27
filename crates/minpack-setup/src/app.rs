@@ -65,6 +65,7 @@ enum Screen {
         created_desktop: bool,
         added_to_path: bool,
         registered_context_menu: bool,
+        registered_file_associations: bool,
         needs_self_cleanup_worker: bool,
     },
     Error {
@@ -75,7 +76,7 @@ enum Screen {
 
 #[derive(Debug, Clone)]
 pub enum Message {
-    ChromeReady(bool),
+    ChromeReady,
     DragWindow,
     MinimizeWindow,
     CloseWindow,
@@ -102,7 +103,7 @@ pub enum Message {
     FinishAndExit,
     RetryFromError,
     #[cfg(debug_assertions)]
-    QaCaptureTrigger,
+    QaTick,
     #[cfg(debug_assertions)]
     QaScreenshotCaptured(window::Screenshot),
 }
@@ -118,7 +119,6 @@ pub struct SetupApp {
     screen: Screen,
     lang: Lang,
     theme: SetupTheme,
-    translucent: bool,
     backdrop_cache: canvas::Cache,
     hero_handle: image::Handle,
 
@@ -138,6 +138,7 @@ pub struct SetupApp {
     // Uninstall & Completion options
     remove_user_data: bool,
     launch_after_finish: bool,
+    return_to_uninstall_on_error: bool,
 
     // Running state
     progress: f32,
@@ -148,11 +149,16 @@ pub struct SetupApp {
     anim_phase: f32,
     rx: Option<Arc<Mutex<mpsc::Receiver<ProgressEvent>>>>,
     preview_mode: bool,
+    #[cfg(debug_assertions)]
+    qa_ticks: u8,
 }
 
 impl SetupApp {
     pub fn initial_height(args: &SetupArgs) -> f32 {
-        let has_existing = detect_existing_install().is_some();
+        Self::initial_height_for(args, detect_existing_install().is_some())
+    }
+
+    pub fn initial_height_for(args: &SetupArgs, has_existing: bool) -> f32 {
         let extra = if has_existing { 42.0 } else { 0.0 };
         match args.preview.as_deref() {
             Some("expanded") => 606.0 + extra,
@@ -178,16 +184,26 @@ impl SetupApp {
 
         let saved_manifest = load_install_manifest(&initial_target);
         let free_space_bytes = available_disk_space(&initial_target);
-        let mut lang = saved_manifest
-            .as_ref()
-            .map(|m| {
-                if m.language.eq_ignore_ascii_case("en") {
-                    Lang::En
-                } else {
-                    Lang::Vi
-                }
-            })
-            .unwrap_or_else(Lang::detect);
+        let mut lang = if let Some(ref ov) = args.lang_override {
+            if ov.eq_ignore_ascii_case("en") {
+                Lang::En
+            } else {
+                Lang::Vi
+            }
+        } else {
+            saved_manifest
+                .as_ref()
+                .and_then(|m| {
+                    if m.language.eq_ignore_ascii_case("en") {
+                        Some(Lang::En)
+                    } else if m.language.eq_ignore_ascii_case("vi") {
+                        Some(Lang::Vi)
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or_else(Lang::detect)
+        };
         let mut theme = if args.qa_light {
             SetupTheme::WarmPorcelain
         } else if args.qa_capture.is_some() {
@@ -205,7 +221,12 @@ impl SetupApp {
         let mut speed_bps = 0.0f64;
         let mut steps = Vec::new();
 
-        let screen = if let Some(ref p) = args.preview {
+        #[cfg(debug_assertions)]
+        let preview_arg = args.preview.clone();
+        #[cfg(not(debug_assertions))]
+        let preview_arg: Option<String> = None;
+
+        let screen = if let Some(ref p) = preview_arg {
             preview_mode = true;
             lang = Lang::Vi;
             match p.as_str() {
@@ -247,6 +268,7 @@ impl SetupApp {
                     created_desktop: true,
                     added_to_path: true,
                     registered_context_menu: true,
+                    registered_file_associations: true,
                     needs_self_cleanup_worker: false,
                 },
                 "uninstall" => {
@@ -278,12 +300,12 @@ impl SetupApp {
             ),
         };
 
+        let remove_user_data = args.remove_data;
         let app = Self {
             args,
             screen,
             lang,
             theme,
-            translucent: false,
             backdrop_cache: canvas::Cache::new(),
             hero_handle: decode_hero_icon(),
             existing,
@@ -296,8 +318,9 @@ impl SetupApp {
             add_to_path: c_path,
             register_context_menu: c_ctx,
             register_file_associations: c_assoc,
-            remove_user_data: false,
+            remove_user_data,
             launch_after_finish: true,
+            return_to_uninstall_on_error: false,
             progress,
             current_file,
             current_file_size,
@@ -306,24 +329,16 @@ impl SetupApp {
             anim_phase: 0.0,
             rx: None,
             preview_mode,
+            #[cfg(debug_assertions)]
+            qa_ticks: 0,
         };
 
         let is_dark = app.theme.is_dark();
         let target_h = app.desired_height();
-        let mut tasks = vec![
-            win_chrome::apply_frameless_chrome(is_dark, Message::ChromeReady),
+        let boot_task = Task::batch([
+            win_chrome::apply_frameless_chrome(is_dark, || Message::ChromeReady),
             resize_window(target_h),
-        ];
-        #[cfg(debug_assertions)]
-        if app.args.qa_capture.is_some() {
-            tasks.push(Task::perform(
-                async {
-                    tokio::time::sleep(Duration::from_millis(900)).await;
-                },
-                |_| Message::QaCaptureTrigger,
-            ));
-        }
-        let boot_task = Task::batch(tasks);
+        ]);
         (app, boot_task)
     }
 
@@ -343,14 +358,26 @@ impl SetupApp {
         if matches!(self.screen, Screen::Running { .. }) {
             subs.push(time::every(Duration::from_millis(50)).map(|_| Message::Tick));
         }
+        #[cfg(debug_assertions)]
+        if self.args.qa_capture.is_some() {
+            subs.push(time::every(Duration::from_millis(100)).map(|_| Message::QaTick));
+        }
         Subscription::batch(subs)
     }
 
     fn desired_height(&self) -> f32 {
-        match &self.screen {
+        Self::height_for_screen(
+            &self.screen,
+            self.customize_expanded,
+            self.existing.is_some(),
+        )
+    }
+
+    fn height_for_screen(screen: &Screen, customize_expanded: bool, has_existing: bool) -> f32 {
+        match screen {
             Screen::Welcome => {
-                let extra_banner = if self.existing.is_some() { 42.0 } else { 0.0 };
-                if self.customize_expanded {
+                let extra_banner = if has_existing { 42.0 } else { 0.0 };
+                if customize_expanded {
                     606.0 + extra_banner
                 } else {
                     396.0 + extra_banner
@@ -377,10 +404,7 @@ impl SetupApp {
 
     pub fn update(&mut self, msg: Message) -> Task<Message> {
         match msg {
-            Message::ChromeReady(translucent) => {
-                self.translucent = translucent;
-                Task::none()
-            }
+            Message::ChromeReady => Task::none(),
             Message::DragWindow => window::latest().then(|id| match id {
                 Some(id) => window::drag(id),
                 None => Task::none(),
@@ -433,7 +457,7 @@ impl SetupApp {
             Message::ToggleTheme => {
                 self.theme = self.theme.toggle();
                 self.backdrop_cache.clear();
-                win_chrome::apply_frameless_chrome(self.theme.is_dark(), Message::ChromeReady)
+                win_chrome::apply_frameless_chrome(self.theme.is_dark(), || Message::ChromeReady)
             }
             Message::ToggleCustomize => {
                 self.customize_expanded = !self.customize_expanded;
@@ -511,7 +535,15 @@ impl SetupApp {
                 if self.preview_mode {
                     return Task::none();
                 }
-                let target = PathBuf::from(self.target_dir_input.trim());
+                let from_uninstall_screen = matches!(self.screen, Screen::UninstallConfirm);
+                let target = if from_uninstall_screen {
+                    self.existing
+                        .as_ref()
+                        .map(|e| e.install_dir.clone())
+                        .unwrap_or_else(|| PathBuf::from(self.target_dir_input.trim()))
+                } else {
+                    PathBuf::from(self.target_dir_input.trim())
+                };
                 let resolved_target = if target.as_os_str().is_empty() {
                     crate::engine::default_install_dir()
                 } else {
@@ -526,7 +558,7 @@ impl SetupApp {
                         message: self
                             .lang
                             .insufficient_space_err(&format_bytes(req), &format_bytes(free)),
-                        was_uninstall: false,
+                        was_uninstall: from_uninstall_screen,
                     };
                     self.backdrop_cache.clear();
                     return resize_window(self.desired_height());
@@ -538,18 +570,23 @@ impl SetupApp {
                     add_to_path: self.add_to_path,
                     register_context_menu: self.register_context_menu,
                     register_file_associations: self.register_file_associations,
+                    skip_os_integration: self.args.no_system_integration,
                     language: match self.lang {
                         Lang::Vi => "vi".to_string(),
                         Lang::En => "en".to_string(),
                     },
                 };
-                self.begin_worker(false, Some(opts), None)
+                self.begin_worker(false, from_uninstall_screen, Some(opts), None)
             }
             Message::StartUninstall => {
                 if self.preview_mode {
                     return Task::none();
                 }
-                let target = PathBuf::from(self.target_dir_input.trim());
+                let target = self
+                    .existing
+                    .as_ref()
+                    .map(|e| e.install_dir.clone())
+                    .unwrap_or_else(|| PathBuf::from(self.target_dir_input.trim()));
                 let opts = UninstallOptions {
                     target_dir: if target.as_os_str().is_empty() {
                         crate::engine::default_install_dir()
@@ -557,8 +594,9 @@ impl SetupApp {
                         target
                     },
                     remove_user_data: self.remove_user_data,
+                    skip_os_integration: self.args.no_system_integration,
                 };
-                self.begin_worker(true, None, Some(opts))
+                self.begin_worker(true, true, None, Some(opts))
             }
             Message::Tick => {
                 self.anim_phase += 0.033;
@@ -615,6 +653,7 @@ impl SetupApp {
                             created_desktop,
                             added_to_path,
                             registered_context_menu,
+                            registered_file_associations,
                             needs_self_cleanup_worker,
                         } => {
                             self.progress = 1.0;
@@ -626,13 +665,13 @@ impl SetupApp {
                                 created_desktop,
                                 added_to_path,
                                 registered_context_menu,
+                                registered_file_associations,
                                 needs_self_cleanup_worker,
                             };
                             resize_needed = true;
                         }
                         ProgressEvent::Failed(err) => {
-                            let was_uninstall =
-                                matches!(self.screen, Screen::Running { is_uninstall: true });
+                            let was_uninstall = self.return_to_uninstall_on_error;
                             self.rx = None;
                             self.screen = Screen::Error {
                                 message: err,
@@ -674,10 +713,17 @@ impl SetupApp {
                 resize_window(self.desired_height())
             }
             #[cfg(debug_assertions)]
-            Message::QaCaptureTrigger => window::latest().then(|maybe_id| match maybe_id {
-                Some(id) => window::screenshot(id).map(Message::QaScreenshotCaptured),
-                None => iced::exit(),
-            }),
+            Message::QaTick => {
+                self.qa_ticks = self.qa_ticks.saturating_add(1);
+                if self.qa_ticks == 8 {
+                    window::latest().then(|maybe_id| match maybe_id {
+                        Some(id) => window::screenshot(id).map(Message::QaScreenshotCaptured),
+                        None => iced::exit(),
+                    })
+                } else {
+                    Task::none()
+                }
+            }
             #[cfg(debug_assertions)]
             Message::QaScreenshotCaptured(shot) => {
                 if let Some(ref out_path) = self.args.qa_capture {
@@ -700,9 +746,11 @@ impl SetupApp {
     fn begin_worker(
         &mut self,
         is_uninstall: bool,
+        return_to_uninstall_on_error: bool,
         install_opts: Option<InstallOptions>,
         uninstall_opts: Option<UninstallOptions>,
     ) -> Task<Message> {
+        self.return_to_uninstall_on_error = return_to_uninstall_on_error;
         let step_count = if is_uninstall { 3 } else { 4 };
         self.steps = (0..step_count)
             .map(|_| StepItem {
@@ -762,7 +810,7 @@ impl SetupApp {
     }
 
     pub fn view(&self) -> Element<'_, Message> {
-        let p = self.theme.palette(self.translucent);
+        let p = self.theme.palette();
 
         let bg = canvas(SequoiaBackdrop {
             palette: p,
@@ -782,6 +830,7 @@ impl SetupApp {
                 created_desktop,
                 added_to_path,
                 registered_context_menu,
+                registered_file_associations,
                 ..
             } => self.view_finished(
                 p,
@@ -791,6 +840,7 @@ impl SetupApp {
                 *created_desktop,
                 *added_to_path,
                 *registered_context_menu,
+                *registered_file_associations,
             ),
             Screen::Error { message, .. } => self.view_error(p, message),
         };
@@ -1322,6 +1372,7 @@ impl SetupApp {
         created_desktop: bool,
         added_to_path: bool,
         registered_context_menu: bool,
+        registered_file_associations: bool,
     ) -> Element<'_, Message> {
         let badge = canvas(SuccessHeroBadge { is_error: false })
             .width(82)
@@ -1366,6 +1417,9 @@ impl SetupApp {
             }
             if registered_context_menu {
                 pills = pills.push(done_pill(p, self.lang.pill_explorer()));
+            }
+            if registered_file_associations {
+                pills = pills.push(done_pill(p, self.lang.pill_file_assoc()));
             }
             col = col.push(Space::new().height(4)).push(pills);
 
@@ -1433,6 +1487,11 @@ impl SetupApp {
             .map(|e| e.version.as_str())
             .unwrap_or(APP_VERSION);
 
+        let installed_dir_display = self
+            .existing
+            .as_ref()
+            .map(|e| e.install_dir.display().to_string())
+            .unwrap_or_else(|| self.target_dir_input.clone());
         let header = row![
             image(self.hero_handle.clone()).width(50).height(50),
             column![
@@ -1440,7 +1499,7 @@ impl SetupApp {
                     .size(19)
                     .font(FONT_BOLD)
                     .color(p.text_primary),
-                text(self.lang.manage_sub(installed_ver, &self.target_dir_input))
+                text(self.lang.manage_sub(installed_ver, &installed_dir_display))
                     .size(12)
                     .color(p.text_secondary),
             ]
@@ -1603,4 +1662,103 @@ fn resize_window(height: f32) -> Task<Message> {
         Some(id) => window::resize(id, Size::new(WINDOW_WIDTH, height)),
         None => Task::none(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::parse_args_from;
+
+    #[test]
+    fn setup_window_layout_bounds_guarantee_headroom_and_initial_height_parity() {
+        // Horizontal width must fit 2-column checkbox grid + path input + Browse CTA cleanly
+        const { assert!(WINDOW_WIDTH >= 560.0 && WINDOW_WIDTH <= 720.0) };
+
+        // Vertical content budget components:
+        // titlebar (42) + outer padding (40) + hero (74) + customize card + CTA (46) + footer (20) + spacings
+        const MIN_WELCOME_COLLAPSED: f32 = 42.0 + 40.0 + 74.0 + 78.0 + 46.0 + 20.0 + 56.0; // 356px
+        const MIN_WELCOME_EXPANDED: f32 = 42.0 + 40.0 + 74.0 + 242.0 + 46.0 + 20.0 + 70.0; // 534px
+        const BANNER_HEIGHT: f32 = 42.0;
+
+        for has_existing in [false, true] {
+            let banner = if has_existing { BANNER_HEIGHT } else { 0.0 };
+
+            let h_collapsed = SetupApp::height_for_screen(&Screen::Welcome, false, has_existing);
+            let h_expanded = SetupApp::height_for_screen(&Screen::Welcome, true, has_existing);
+
+            assert!(
+                h_collapsed >= MIN_WELCOME_COLLAPSED + banner + 24.0,
+                "Collapsed Welcome height {h_collapsed} lacks headroom (existing={has_existing})"
+            );
+            assert!(
+                h_expanded >= MIN_WELCOME_EXPANDED + banner + 40.0,
+                "Expanded Customize height {h_expanded} lacks headroom (existing={has_existing})"
+            );
+            assert!(
+                h_expanded - h_collapsed >= 200.0,
+                "Expanded Customize must grow window by >= 200px (got {})",
+                h_expanded - h_collapsed
+            );
+
+            // initial_height_for must exactly match height_for_screen on boot (no first-frame clip)
+            let default_args = parse_args_from(Vec::<String>::new());
+            assert_eq!(
+                SetupApp::initial_height_for(&default_args, has_existing),
+                h_collapsed
+            );
+
+            let exp_args = parse_args_from(["--preview", "expanded"]);
+            assert_eq!(
+                SetupApp::initial_height_for(&exp_args, has_existing),
+                h_expanded
+            );
+
+            let uninst_args = parse_args_from(["--uninstall"]);
+            assert_eq!(
+                SetupApp::initial_height_for(&uninst_args, has_existing),
+                SetupApp::height_for_screen(&Screen::UninstallConfirm, false, has_existing)
+            );
+        }
+
+        // Running, Finished, and Error screens must stay comfortably above minimum content height
+        assert!(
+            SetupApp::height_for_screen(
+                &Screen::Running {
+                    is_uninstall: false
+                },
+                false,
+                false
+            ) >= 400.0
+        );
+        assert!(
+            SetupApp::height_for_screen(&Screen::Running { is_uninstall: true }, false, false)
+                >= 360.0
+        );
+        assert!(
+            SetupApp::height_for_screen(
+                &Screen::Finished {
+                    is_uninstall: false,
+                    target_dir: PathBuf::from("MinPack"),
+                    created_start_menu: true,
+                    created_desktop: true,
+                    added_to_path: true,
+                    registered_context_menu: true,
+                    registered_file_associations: true,
+                    needs_self_cleanup_worker: false,
+                },
+                false,
+                false
+            ) >= 420.0
+        );
+        assert!(
+            SetupApp::height_for_screen(
+                &Screen::Error {
+                    message: "err".into(),
+                    was_uninstall: false,
+                },
+                false,
+                false
+            ) >= 380.0
+        );
+    }
 }

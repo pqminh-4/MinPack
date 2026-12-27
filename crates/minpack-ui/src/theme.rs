@@ -109,7 +109,7 @@ impl ThemePreset {
                 border_subtle: rgba(255, 250, 245, 0.065),
                 text_primary: hex(0xF5F2EE),
                 text_secondary: hex(0xB9B2AA),
-                text_muted: hex(0x888078),
+                text_muted: hex(0x8D857D),
                 accent: hex(0xCC6D44),     // Warm Terracotta
                 accent_alt: hex(0x6E7A8C), // Bronze Slate
                 accent_soft: rgba(204, 109, 68, 0.16),
@@ -141,7 +141,7 @@ impl ThemePreset {
                 border_subtle: rgba(240, 244, 252, 0.065),
                 text_primary: hex(0xF1F3F7),
                 text_secondary: hex(0xABB3C2),
-                text_muted: hex(0x7C8596),
+                text_muted: hex(0x838C9E),
                 accent: hex(0x8899B4),     // Satin Slate
                 accent_alt: hex(0xCC6D44), // Warm Terracotta
                 accent_soft: rgba(136, 153, 180, 0.16),
@@ -181,8 +181,8 @@ impl ThemePreset {
                 accent_fg: hex(0xFFFFFF),
                 success: hex(0x157A4B),
                 success_soft: rgba(21, 122, 75, 0.10),
-                warning: hex(0xB46308),
-                warning_soft: rgba(180, 99, 8, 0.11),
+                warning: hex(0x9E5506),
+                warning_soft: rgba(158, 85, 6, 0.11),
                 danger: hex(0xBE2929),
                 danger_soft: rgba(190, 41, 41, 0.10),
                 purple: hex(0x6D3CD4),
@@ -205,7 +205,7 @@ impl ThemePreset {
                 border_subtle: rgba(255, 250, 242, 0.065),
                 text_primary: hex(0xF5F2EC),
                 text_secondary: hex(0xB9B2A7),
-                text_muted: hex(0x888176),
+                text_muted: hex(0x8E867B),
                 accent: hex(0xD8A852),
                 accent_alt: hex(0x6E7A8C),
                 accent_soft: rgba(216, 168, 82, 0.16),
@@ -647,4 +647,123 @@ pub fn format_short_time(ts: Option<i64>) -> String {
     chrono::DateTime::<chrono::Utc>::from_timestamp(secs, 0)
         .map(|dt| dt.format("%Y-%m-%d %H:%M").to_string())
         .unwrap_or_else(|| "—".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn linearize(channel: f32) -> f32 {
+        if channel <= 0.04045 {
+            channel / 12.92
+        } else {
+            ((channel + 0.055) / 1.055).powf(2.4)
+        }
+    }
+
+    fn relative_luminance(c: Color) -> f32 {
+        0.2126 * linearize(c.r) + 0.7152 * linearize(c.g) + 0.0722 * linearize(c.b)
+    }
+
+    fn blend_over(fg: Color, bg: Color) -> Color {
+        let a = fg.a.clamp(0.0, 1.0);
+        Color::from_rgb(
+            fg.r * a + bg.r * (1.0 - a),
+            fg.g * a + bg.g * (1.0 - a),
+            fg.b * a + bg.b * (1.0 - a),
+        )
+    }
+
+    fn contrast_ratio(fg: Color, bg: Color) -> f32 {
+        let l1 = relative_luminance(fg);
+        let l2 = relative_luminance(bg);
+        let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    #[test]
+    fn all_four_theme_palettes_meet_wcag_aa_contrast() {
+        for preset in ThemePreset::ALL {
+            let p = preset.palette();
+            let card = blend_over(p.card_bg, p.window_bg);
+            let surface = blend_over(p.surface, p.window_bg);
+            let input = blend_over(p.input_bg, p.window_bg);
+
+            // Primary body text must exceed WCAG AAA (>= 7.0:1) on every surface
+            for (label, bg) in [
+                ("window_bg", p.window_bg),
+                ("topbar_bg", p.topbar_bg),
+                ("subbar_bg", p.subbar_bg),
+                ("sidebar_bg", p.sidebar_bg),
+                ("statusbar_bg", p.statusbar_bg),
+                ("surface_elevated", p.surface_elevated),
+                ("surface", surface),
+                ("card_bg", card),
+                ("input_bg", input),
+            ] {
+                let cr = contrast_ratio(p.text_primary, bg);
+                assert!(
+                    cr >= 7.0,
+                    "{:?} text_primary on {label} contrast {cr:.2}:1 < 7.0:1",
+                    preset
+                );
+            }
+
+            // Secondary & muted text must satisfy WCAG AA normal text (>= 4.5:1)
+            for (label, bg) in [
+                ("window_bg", p.window_bg),
+                ("topbar_bg", p.topbar_bg),
+                ("card_bg", card),
+                ("surface", surface),
+            ] {
+                let sec_cr = contrast_ratio(p.text_secondary, bg);
+                assert!(
+                    sec_cr >= 4.5,
+                    "{:?} text_secondary on {label} contrast {sec_cr:.2}:1 < 4.5:1",
+                    preset
+                );
+                let muted_cr = contrast_ratio(p.text_muted, bg);
+                assert!(
+                    muted_cr >= 4.5,
+                    "{:?} text_muted on {label} contrast {muted_cr:.2}:1 < 4.5:1",
+                    preset
+                );
+            }
+
+            // Primary CTA label ink on accent fill must meet WCAG AA (>= 4.5:1)
+            let cta_cr = contrast_ratio(p.accent_fg, p.accent);
+            assert!(
+                cta_cr >= 4.5,
+                "{:?} accent_fg on accent contrast {cta_cr:.2}:1 < 4.5:1",
+                preset
+            );
+
+            // Brand accent & semantic badges must meet WCAG AA on cards (>= 4.5:1) and >= 3.0:1 UI on window_bg
+            let accent_card_cr = contrast_ratio(p.accent, card);
+            assert!(
+                accent_card_cr >= 4.5,
+                "{:?} accent on card_bg contrast {accent_card_cr:.2}:1 < 4.5:1",
+                preset
+            );
+            let accent_win_cr = contrast_ratio(p.accent, p.window_bg);
+            assert!(
+                accent_win_cr >= 3.0,
+                "{:?} accent on window_bg UI contrast {accent_win_cr:.2}:1 < 3.0:1",
+                preset
+            );
+            for (sem_name, sem_col) in [
+                ("success", p.success),
+                ("warning", p.warning),
+                ("danger", p.danger),
+            ] {
+                let cr_card = contrast_ratio(sem_col, card);
+                let cr_win = contrast_ratio(sem_col, p.window_bg);
+                assert!(
+                    cr_card >= 4.5 && cr_win >= 4.5,
+                    "{:?} {sem_name} contrast (card={cr_card:.2}:1, win={cr_win:.2}:1) < 4.5:1",
+                    preset
+                );
+            }
+        }
+    }
 }
