@@ -47,7 +47,7 @@ cargo run --release -p minpack-ui
 .\target\release\mpk.exe update --yes
 
 # Phát hành phiên bản mới lên GitHub Releases chỉ với 1 lệnh (build + 1-file setup + ký Ed25519 + upload)
-powershell -ExecutionPolicy Bypass -File scripts\release-github.ps1 -Version "0.2.0"
+powershell -ExecutionPolicy Bypass -File scripts\release-github.ps1 -Version "0.5.0"
 
 # Chạy benchmark đa nhân
 .\target\release\mpk.exe bench --size-mb 32
