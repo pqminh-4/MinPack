@@ -1,4 +1,4 @@
-//! Layout 02 — Obsidian Prism (Live WGSL Refraction Backdrop + Squarified Space Treemap
+//! Layout 02 — Bronze Slate Treemap (Static WGSL Studio Backdrop + Squarified Space Treemap
 //! + Sortable Virtualized File List + Real Throughput Waveform + RAM Preview).
 
 use crate::canvas::telemetry::ThroughputWave;
@@ -149,9 +149,9 @@ pub fn view_prism<'a>(app: &'a MinPackApp) -> Element<'a, Message> {
     .width(Length::Fill)
     .height(Length::Fill);
 
-    // Live WGSL Refraction Shader behind Obsidian Prism cards!
-    if app.theme == ThemePreset::ObsidianPrism {
-        let bg = shader(PrismBackdrop::new(app.shader_time, app.theme))
+    // Static WGSL Studio Backdrop behind Bronze Slate Treemap cards
+    if app.theme == ThemePreset::Slate {
+        let bg = shader(PrismBackdrop::new(app.theme))
             .width(Length::Fill)
             .height(Length::Fill);
         stack![bg, foreground]

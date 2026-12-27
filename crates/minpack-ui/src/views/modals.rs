@@ -1377,14 +1377,8 @@ pub fn theme_badge_row<'a>(app: &'a MinPackApp) -> Element<'a, Message> {
     let mut r = row![].spacing(4);
     for preset in ThemePreset::ALL {
         let on = app.theme == preset;
-        let short = match preset {
-            ThemePreset::CosmicAurora => "Sequoia",
-            ThemePreset::ObsidianPrism => "Slate",
-            ThemePreset::SwissPorcelain => "Porcelain",
-            ThemePreset::HyperionVault => "Bronze",
-        };
         r = r.push(
-            button(text(short).size(10.5))
+            button(text(preset.short_label()).size(10.5))
                 .padding([4, 8])
                 .style(seg_button(p, on, 999.0))
                 .on_press(Message::SelectTheme(preset)),

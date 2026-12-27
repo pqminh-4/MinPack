@@ -195,7 +195,7 @@ fn settings_atomic_persistence_and_cooldown_and_clock_rollback() {
 
     let mut s = AppSettings::default();
     assert!(s.should_auto_check(1_700_000_000));
-    s.theme = "ObsidianPrism".into();
+    s.theme = "Slate".into();
     s.layout = "TreemapList".into();
     s.language = "en".into();
     s.skipped_version = Some("0.2.2".into());

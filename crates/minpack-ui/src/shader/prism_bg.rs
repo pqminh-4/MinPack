@@ -1,6 +1,6 @@
-//! Real-time DirectX 12 (`wgpu`) WGSL Fragment Shader for Iced 0.14.
-//! Renders silky iridescent aurora/prism light ribbons with exact sRGB -> Linear conversion,
-//! aspect-ratio correction, and proper viewport/scissor clipping for Obsidian Prism & Welcome.
+//! Static DirectX 12 (`wgpu`) WGSL Fragment Shader for Iced 0.14 (*Sequoia Tactile Craft*).
+//! Renders a calm 2-tone diagonal studio wash + ultra-subtle 64px architectural grid with exact
+//! sRGB -> Linear conversion and zero idle GPU animation ticks.
 
 use crate::theme::ThemePreset;
 use iced::Rectangle;
@@ -10,19 +10,17 @@ use iced::widget::shader::{self, Viewport};
 
 #[derive(Debug, Clone)]
 pub struct PrismBackdrop {
-    pub time: f32,
     pub preset: ThemePreset,
 }
 
 impl PrismBackdrop {
-    pub fn new(time: f32, preset: ThemePreset) -> Self {
-        Self { time, preset }
+    pub fn new(preset: ThemePreset) -> Self {
+        Self { preset }
     }
 }
 
 #[derive(Debug)]
 pub struct PrismPrimitive {
-    time: f32,
     preset_id: f32,
     bounds_x: f32,
     bounds_y: f32,
@@ -95,33 +93,33 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let diag = clamp(uv.x * 0.60 + uv.y * 0.40, 0.0, 1.0);
     let px = uv * vec2<f32>(max(u.width, 1.0), max(u.height, 1.0));
 
-    var srgb = vec3<f32>(0.072, 0.068, 0.076);
+    var srgb = vec3<f32>(0.078, 0.075, 0.071);
     if (u.preset < 0.5) {
-        // Preset 0: Sequoia Terracotta (Warm Terracotta Amber top-left -> Cool Bronze Slate bottom-right)
-        let tl = vec3<f32>(0.145, 0.102, 0.088);
-        let mid = vec3<f32>(0.078, 0.074, 0.082);
-        let br = vec3<f32>(0.088, 0.102, 0.128);
+        // Preset 0: Sequoia Terracotta (Warm Terracotta #CC6D44 tint top-left -> Charcoal #141312 -> Bronze Slate #6E7A8C bottom-right)
+        let tl = vec3<f32>(0.145, 0.100, 0.082);
+        let mid = vec3<f32>(0.078, 0.075, 0.071);
+        let br = vec3<f32>(0.090, 0.102, 0.122);
         srgb = mix(tl, mid, smoothstep(0.0, 0.50, diag));
         srgb = mix(srgb, br, smoothstep(0.46, 1.0, diag));
     } else if (u.preset < 1.5) {
-        // Preset 1: Obsidian Slate (Neutral Graphite -> Cool Indigo Slate)
-        let tl = vec3<f32>(0.095, 0.102, 0.145);
-        let mid = vec3<f32>(0.070, 0.072, 0.086);
-        let br = vec3<f32>(0.102, 0.096, 0.098);
+        // Preset 1: Bronze Slate (Cool Graphite Slate -> Warm Charcoal Accent)
+        let tl = vec3<f32>(0.098, 0.110, 0.136);
+        let mid = vec3<f32>(0.075, 0.082, 0.094);
+        let br = vec3<f32>(0.116, 0.094, 0.084);
         srgb = mix(tl, mid, smoothstep(0.0, 0.50, diag));
         srgb = mix(srgb, br, smoothstep(0.46, 1.0, diag));
     } else if (u.preset < 2.5) {
-        // Preset 2: Warm Porcelain (Soft Terracotta Warmth -> Alabaster -> Cool Mist Slate)
-        let tl = vec3<f32>(0.968, 0.946, 0.925);
-        let mid = vec3<f32>(0.962, 0.956, 0.944);
-        let br = vec3<f32>(0.924, 0.938, 0.956);
+        // Preset 2: Warm Porcelain (#F6F4F1 with subtle Terracotta top-left & Mist Slate bottom-right)
+        let tl = vec3<f32>(0.972, 0.948, 0.932);
+        let mid = vec3<f32>(0.965, 0.957, 0.945);
+        let br = vec3<f32>(0.928, 0.940, 0.956);
         srgb = mix(tl, mid, smoothstep(0.0, 0.50, diag));
         srgb = mix(srgb, br, smoothstep(0.46, 1.0, diag));
     } else {
-        // Preset 3: Vault Bronze (Champagne Bronze -> Charcoal -> Muted Plum)
-        let tl = vec3<f32>(0.135, 0.114, 0.082);
-        let mid = vec3<f32>(0.078, 0.074, 0.068);
-        let br = vec3<f32>(0.106, 0.096, 0.134);
+        // Preset 3: Vault Bronze (Satin Bronze -> Deep Charcoal -> Bronze Slate)
+        let tl = vec3<f32>(0.140, 0.118, 0.086);
+        let mid = vec3<f32>(0.078, 0.075, 0.067);
+        let br = vec3<f32>(0.094, 0.102, 0.122);
         srgb = mix(tl, mid, smoothstep(0.0, 0.50, diag));
         srgb = mix(srgb, br, smoothstep(0.46, 1.0, diag));
     }
@@ -234,7 +232,7 @@ impl shader::Primitive for PrismPrimitive {
         let h = (bounds.height * scale).max(1.0);
         let is_srgb: f32 = if pipeline.is_srgb_target { 1.0 } else { 0.0 };
         let mut bytes = [0u8; 32];
-        bytes[0..4].copy_from_slice(&self.time.to_le_bytes());
+        bytes[0..4].copy_from_slice(&0.0_f32.to_le_bytes());
         bytes[4..8].copy_from_slice(&self.preset_id.to_le_bytes());
         bytes[8..12].copy_from_slice(&w.to_le_bytes());
         bytes[12..16].copy_from_slice(&h.to_le_bytes());
@@ -301,13 +299,12 @@ impl<M> shader::Program<M> for PrismBackdrop {
         bounds: Rectangle,
     ) -> Self::Primitive {
         let preset_id = match self.preset {
-            ThemePreset::CosmicAurora => 0.0,
-            ThemePreset::ObsidianPrism => 1.0,
-            ThemePreset::SwissPorcelain => 2.0,
-            ThemePreset::HyperionVault => 3.0,
+            ThemePreset::Sequoia => 0.0,
+            ThemePreset::Slate => 1.0,
+            ThemePreset::Porcelain => 2.0,
+            ThemePreset::Bronze => 3.0,
         };
         PrismPrimitive {
-            time: self.time,
             preset_id,
             bounds_x: bounds.x,
             bounds_y: bounds.y,

@@ -1,29 +1,29 @@
-//! Dual Design System for MinPack Setup (macOS Sequoia / Arc Tactile Craft):
-//! - Sequoia Terracotta Dark (Warm Terracotta Amber + Bronze Slate)
-//! - Warm Porcelain Light (Warm Alabaster + Deep Terracotta)
+//! Dual Design System for MinPack Setup (*Sequoia Tactile Craft*):
+//! - `SequoiaDark` (`#141312` Charcoal Bronze + Warm Terracotta `#CC6D44` + Bronze Slate `#6E7A8C`)
+//! - `WarmPorcelain` (`#F6F4F1` Warm Porcelain + Deep Terracotta `#B55830` + Bronze Slate)
 //!
-//! Note: blur_radius shadows omitted to avoid iced_tiny_skia blur artifacts.
+//! Note: `Shadow` blur_radius is intentionally omitted to prevent `iced_tiny_skia` smear artifacts.
 
 use iced::gradient;
 use iced::widget::{button, checkbox, container, text_input};
-use iced::{Background, Border, Color, Radians, Shadow, Theme};
+use iced::{Background, Border, Color, Radians, Theme};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SetupTheme {
     #[default]
-    CosmicAurora,
-    SwissPorcelain,
+    SequoiaDark,
+    WarmPorcelain,
 }
 
 impl SetupTheme {
     pub fn is_dark(self) -> bool {
-        matches!(self, Self::CosmicAurora)
+        matches!(self, Self::SequoiaDark)
     }
 
     pub fn toggle(self) -> Self {
         match self {
-            Self::CosmicAurora => Self::SwissPorcelain,
-            Self::SwissPorcelain => Self::CosmicAurora,
+            Self::SequoiaDark => Self::WarmPorcelain,
+            Self::WarmPorcelain => Self::SequoiaDark,
         }
     }
 
@@ -37,48 +37,48 @@ impl SetupTheme {
 
     pub fn palette(self, translucent: bool) -> Palette {
         match self {
-            Self::CosmicAurora => Palette {
+            Self::SequoiaDark => Palette {
                 base_bg: if translucent {
-                    rgba(18, 17, 19, 0.84)
+                    rgba(20, 19, 18, 0.84)
                 } else {
-                    hex(0x121113)
+                    hex(0x141312)
                 },
                 card_bg: if translucent {
-                    rgba(29, 27, 32, 0.84)
+                    rgba(31, 29, 27, 0.86)
                 } else {
-                    hex(0x1D1B20)
+                    hex(0x1F1D1B)
                 },
                 card_elevated: if translucent {
-                    rgba(37, 34, 40, 0.90)
+                    rgba(40, 37, 34, 0.90)
                 } else {
-                    hex(0x252228)
+                    hex(0x282522)
                 },
-                pill_bg: rgba(255, 255, 255, 0.06),
-                input_bg: rgba(16, 15, 18, 0.88),
+                pill_bg: rgba(255, 250, 245, 0.06),
+                input_bg: rgba(17, 16, 15, 0.90),
                 warning_bg: rgba(236, 106, 122, 0.10),
                 warning_border: rgba(236, 106, 122, 0.30),
-                border: rgba(255, 255, 255, 0.10),
-                border_strong: rgba(255, 255, 255, 0.17),
-                text_primary: hex(0xF4F2EE),
-                text_secondary: hex(0xB5AFA8),
-                text_muted: hex(0x827C76),
-                accent: hex(0xE0864B),
-                accent_alt: hex(0x7C92B0),
-                accent_soft: rgba(224, 134, 75, 0.16),
-                accent_border: rgba(224, 134, 75, 0.40),
-                accent_fg: hex(0x1D0E05),
+                border: rgba(255, 250, 245, 0.105),
+                border_strong: rgba(255, 250, 245, 0.18),
+                text_primary: hex(0xF5F2EE),
+                text_secondary: hex(0xB9B2AA),
+                text_muted: hex(0x888078),
+                accent: hex(0xCC6D44),
+                accent_alt: hex(0x6E7A8C),
+                accent_soft: rgba(204, 109, 68, 0.16),
+                accent_border: rgba(204, 109, 68, 0.44),
+                accent_fg: hex(0x141312),
                 success: hex(0x42C98A),
                 danger: hex(0xEC6A7A),
                 danger_hover: hex(0xD94C5E),
                 danger_fg: hex(0xFFFFFF),
-                track_bg: rgba(255, 255, 255, 0.09),
+                track_bg: rgba(255, 250, 245, 0.09),
                 is_dark: true,
             },
-            Self::SwissPorcelain => Palette {
+            Self::WarmPorcelain => Palette {
                 base_bg: if translucent {
-                    rgba(246, 244, 239, 0.90)
+                    rgba(246, 244, 241, 0.90)
                 } else {
-                    hex(0xF6F4EF)
+                    hex(0xF6F4F1)
                 },
                 card_bg: if translucent {
                     rgba(255, 255, 255, 0.90)
@@ -86,25 +86,25 @@ impl SetupTheme {
                     hex(0xFFFFFF)
                 },
                 card_elevated: hex(0xFFFFFF),
-                pill_bg: rgba(24, 22, 20, 0.055),
-                input_bg: hex(0xEFECE6),
+                pill_bg: rgba(28, 24, 21, 0.055),
+                input_bg: hex(0xEDE9E3),
                 warning_bg: hex(0xFFF3EE),
                 warning_border: hex(0xEBB9A5),
-                border: rgba(24, 22, 20, 0.11),
-                border_strong: rgba(24, 22, 20, 0.18),
-                text_primary: hex(0x181716),
-                text_secondary: hex(0x4F4B47),
-                text_muted: hex(0x7D7770),
-                accent: hex(0xC2571A),
-                accent_alt: hex(0x365578),
-                accent_soft: rgba(194, 87, 26, 0.10),
-                accent_border: rgba(194, 87, 26, 0.34),
+                border: rgba(28, 24, 21, 0.11),
+                border_strong: rgba(28, 24, 21, 0.18),
+                text_primary: hex(0x1A1816),
+                text_secondary: hex(0x524D48),
+                text_muted: hex(0x726C65),
+                accent: hex(0xB55830),
+                accent_alt: hex(0x556275),
+                accent_soft: rgba(181, 88, 48, 0.11),
+                accent_border: rgba(181, 88, 48, 0.34),
                 accent_fg: hex(0xFFFFFF),
                 success: hex(0x157A4B),
                 danger: hex(0xBE2929),
                 danger_hover: hex(0x9E2020),
                 danger_fg: hex(0xFFFFFF),
-                track_bg: hex(0xE5E1D8),
+                track_bg: hex(0xE5E0D8),
                 is_dark: false,
             },
         }
@@ -158,7 +158,6 @@ pub fn frosted_card(p: Palette) -> container::Style {
             width: 1.0,
             radius: 12.0.into(),
         },
-        shadow: Shadow::default(),
         ..Default::default()
     }
 }
@@ -223,21 +222,45 @@ pub fn lang_group_container(p: Palette) -> container::Style {
     }
 }
 
-/// Tactile macOS Sequoia Satin Terracotta Primary CTA (~4% vertical sheen, zero neon glow).
+/// Tactile Sequoia Satin Terracotta Primary CTA (~4% vertical sheen, zero blur shadow).
 pub fn primary_cta_button(p: Palette, status: button::Status) -> button::Style {
     let (top, bottom) = match status {
         button::Status::Hovered => (
-            if p.is_dark { hex(0xEB955B) } else { hex(0xD46221) },
-            if p.is_dark { hex(0xD87A3F) } else { hex(0xB64F15) },
+            if p.is_dark {
+                hex(0xE08358)
+            } else {
+                hex(0xC46238)
+            },
+            if p.is_dark {
+                hex(0xD3744A)
+            } else {
+                hex(0xAD512A)
+            },
         ),
         button::Status::Pressed => (
-            if p.is_dark { hex(0xCB7036) } else { hex(0xA64711) },
-            if p.is_dark { hex(0xBC642D) } else { hex(0x963E0D) },
+            if p.is_dark {
+                hex(0xBF6139)
+            } else {
+                hex(0x9E4925)
+            },
+            if p.is_dark {
+                hex(0xB25630)
+            } else {
+                hex(0x8F401F)
+            },
         ),
         button::Status::Disabled => (p.pill_bg, p.pill_bg),
         button::Status::Active => (
-            if p.is_dark { hex(0xE68D52) } else { hex(0xCC5C1D) },
-            if p.is_dark { hex(0xD1763B) } else { hex(0xB24C14) },
+            if p.is_dark {
+                hex(0xD8784E)
+            } else {
+                hex(0xB55830)
+            },
+            if p.is_dark {
+                hex(0xCC6D44)
+            } else {
+                hex(0xA34B26)
+            },
         ),
     };
 
@@ -261,7 +284,6 @@ pub fn primary_cta_button(p: Palette, status: button::Status) -> button::Style {
             width: 1.0,
             radius: 10.0.into(),
         },
-        shadow: Shadow::default(),
         ..Default::default()
     }
 }
@@ -288,7 +310,6 @@ pub fn danger_button(p: Palette, status: button::Status) -> button::Style {
             width: 1.0,
             radius: 9.0.into(),
         },
-        shadow: Shadow::default(),
         ..Default::default()
     }
 }

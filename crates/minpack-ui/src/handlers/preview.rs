@@ -1,6 +1,6 @@
 //! Zero-Extract RAM Preview Loader with Monotonic Anti-Race Request IDs,
 //! Automatic Unlock Prompting for Encrypted Entries, PDF Zoom, Safe Markdown Links,
-//! Full Syntect Language Mapping, and Swiss Porcelain RAM Thumbnail Cache.
+//! Full Syntect Language Mapping, and Warm Porcelain RAM Thumbnail Cache.
 
 use crate::handlers::archive::{classify_core_err, is_auth_failure, open_unlock_modal};
 use crate::message::{LoadedPreviewPayload, Message, OpenFailureKind};
@@ -219,7 +219,7 @@ fn spawn_preview_from_archive(
 }
 
 /// Spawns async RAM thumbnail decoding for up to 8 image/SVG files in the current folder
-/// when Swiss Porcelain Editorial layout is active (0 temp files on disk!).
+/// when Warm Porcelain Editorial layout is active (0 temp files on disk!).
 pub fn maybe_spawn_filmstrip_thumbnails(app: &mut MinPackApp) -> Task<Message> {
     if app.layout != LayoutMode::SwissEditorial {
         return Task::none();

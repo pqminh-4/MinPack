@@ -72,7 +72,7 @@ pub struct AppSettings {
     pub window_width: Option<f32>,
     pub window_height: Option<f32>,
     pub window_maximized: bool,
-    // MinDesign v3.2 Glass & Pro Workstation persistence
+    // Optional window & workspace appearance persistence
     pub glass_mode: Option<String>,
     pub backdrop_frost: Option<f32>,
     pub menu_expanded_frost: Option<f32>,
@@ -85,7 +85,7 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             schema_version: SETTINGS_SCHEMA_VERSION,
-            theme: "CosmicAurora".to_string(),
+            theme: "Sequoia".to_string(),
             layout: "MillerColumns".to_string(),
             language: "vi".to_string(),
             hide_os_junk: true,

@@ -3,12 +3,12 @@
 //! Note: Because `minpack-setup` renders via `tiny-skia` CPU + `softbuffer` GDI BitBlt (which does
 //! not composite per-pixel DWM alpha), `apply_frameless_chrome` enables Windows 11 native
 //! `DWMWCP_ROUND` rounded corners and `DWMWA_USE_IMMERSIVE_DARK_MODE` cleanly while keeping
-//! crisp opaque Aurora/Porcelain rendering (no muddied alpha wash-out and no Win11 21H2 drag lag).
+//! crisp opaque Sequoia Dark / Warm Porcelain rendering (no muddied alpha wash-out and no Win11 21H2 drag lag).
 
 use iced::{Task, window};
 
 pub fn apply_frameless_chrome<M: Send + 'static>(is_dark: bool, on_done: fn(bool) -> M) -> Task<M> {
-    window::oldest().then(move |maybe_id| match maybe_id {
+    window::latest().then(move |maybe_id| match maybe_id {
         Some(id) => window::run(id, move |win| {
             let translucent = apply_to_window(win, is_dark);
             on_done(translucent)

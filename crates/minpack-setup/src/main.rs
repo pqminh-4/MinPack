@@ -1,7 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 //! Pure-Rust 1-File Windows Installer, Uninstaller & Silent Auto-Updater (`MinPack_X.Y.Z_x64-setup.exe`).
-//! - Interactive UI: Native Iced 0.14 (`tiny-skia` CPU) Frameless COSMIC Aurora / Swiss Porcelain
+//! - Interactive UI: Native Iced 0.14 (`tiny-skia` CPU) Frameless Sequoia Dark / Warm Porcelain
 //! - Silent Auto-Update (`--silent`): 100% Headless fast-path with saved preference preservation & logging
 //! - Zero `powershell.exe` / Zero `cmd.exe` / Zero UAC / Zero NSIS / Zero WebView2
 

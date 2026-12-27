@@ -67,9 +67,9 @@ impl MinPackApp {
     ) -> (Self, Task<Message>) {
         let settings = AppSettings::load_default();
         let theme = if qa_light {
-            ThemePreset::SwissPorcelain
+            ThemePreset::Porcelain
         } else if qa_capture_path.is_some() {
-            ThemePreset::CosmicAurora
+            ThemePreset::Sequoia
         } else {
             ThemePreset::from_key(&settings.theme)
         };
@@ -164,7 +164,6 @@ impl MinPackApp {
             core_loads: initial_loads,
             cpu_sampler,
             wave_samples: initial_wave,
-            shader_time: 0.0,
             toast: welcome_toast,
 
             settings,
@@ -188,7 +187,7 @@ impl MinPackApp {
             ));
         }
         if app.settings.window_maximized {
-            tasks.push(window::oldest().then(|maybe_id| match maybe_id {
+            tasks.push(window::latest().then(|maybe_id| match maybe_id {
                 Some(id) => window::maximize(id, true),
                 None => Task::none(),
             }));

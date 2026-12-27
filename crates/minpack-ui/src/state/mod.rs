@@ -214,7 +214,7 @@ pub struct MinPackApp {
     pub preview_pdf_zoom: f32,
     pub preview_request_id: u64,
 
-    /// RAM-cached thumbnails for Swiss Porcelain Filmstrip (`(archive_path, entry_path) -> Handle`)
+    /// RAM-cached thumbnails for Warm Porcelain Filmstrip (`(archive_path, entry_path) -> Handle`)
     pub thumbnails: HashMap<(PathBuf, String), image::Handle>,
     pub thumb_inflight: HashSet<(PathBuf, String)>,
 
@@ -234,7 +234,6 @@ pub struct MinPackApp {
     pub core_loads: Vec<f32>,
     pub cpu_sampler: CpuTelemetrySampler,
     pub wave_samples: Vec<f32>,
-    pub shader_time: f32,
     pub toast: Option<(String, bool)>,
 
     pub settings: AppSettings,

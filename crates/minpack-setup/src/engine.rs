@@ -68,6 +68,8 @@ pub struct SetupArgs {
     pub target_dir_explicit: bool,
     pub updated_from: Option<String>,
     pub preview: Option<String>,
+    pub qa_capture: Option<PathBuf>,
+    pub qa_light: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -254,6 +256,8 @@ where
         target_dir_explicit: false,
         updated_from: None,
         preview: None,
+        qa_capture: None,
+        qa_light: false,
     };
 
     let mut it = iter.into_iter().map(Into::into);
@@ -306,6 +310,14 @@ where
             #[cfg(debug_assertions)]
             "--preview" => {
                 args.preview = it.next();
+            }
+            #[cfg(debug_assertions)]
+            "--qa-capture" => {
+                args.qa_capture = it.next().map(PathBuf::from);
+            }
+            #[cfg(debug_assertions)]
+            "--qa-light" => {
+                args.qa_light = true;
             }
             _ => {}
         }
@@ -578,7 +590,10 @@ where
         .map(|e| e.install_dir)
         .filter(|old| !paths_equal_ci(old, target));
 
-    let total_expected = 1;
+    // Keep `#[allow(clippy::unnecessary_min_or_max)]` because `PAYLOAD_UNCOMPRESSED_BYTES` is 0
+    // in payload-less dev builds, but > 20 MB in release builds with `MINPACK_SETUP_PAYLOAD_DIR`.
+    #[allow(clippy::unnecessary_min_or_max)]
+    let total_expected = PAYLOAD_UNCOMPRESSED_BYTES.max(1);
 
     // Step 0: Extract Zstd package entry-by-entry with real byte-proportional progress
     emit(ProgressEvent::StepStarted {

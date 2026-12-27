@@ -1,7 +1,7 @@
 //! Crisp inline monoline & dual-tone SVG icon library (zero missing glyphs, zero emoji).
 
-use iced::{Color, ContentFit, Element, Length};
 use iced::widget::{image, svg};
+use iced::{Color, ContentFit, Element, Length};
 use minpack_core::FileCategory;
 use std::sync::OnceLock;
 

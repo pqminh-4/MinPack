@@ -1,4 +1,4 @@
-//! Layout 03 — Swiss Porcelain (Editorial Light + Interactive Composition Bar
+//! Layout 03 — Warm Porcelain (Editorial Light + Interactive Composition Bar
 //! + Real RAM Thumbnail Filmstrip + Full Sortable Virtualized Table + Preview).
 
 use crate::canvas::telemetry::CompositionBar;

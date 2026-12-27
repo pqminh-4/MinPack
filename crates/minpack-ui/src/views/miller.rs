@@ -1,4 +1,4 @@
-//! Layout 01 — COSMIC Aurora (Miller Columns + Interactive Sunburst + Real Win32 CPU Telemetry).
+//! Layout 01 — Sequoia Terracotta (Miller Columns + Interactive Sunburst + Real Win32 CPU Telemetry).
 
 use crate::canvas::category_color;
 use crate::canvas::sunburst::SunburstChart;

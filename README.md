@@ -6,11 +6,11 @@
 
 - **100% Native Rust `Iced 0.14` (DirectX 12 `wgpu`, không dùng WebView2/Node.js)**:
   - Khởi động tức thì, chỉ 1 tiến trình `MinPack.exe` (~20–30 MB RAM), không sinh `msedgewebview2.exe`.
-  - **4 Theme Preset & 4 Bố cục chuyển nóng (`Ctrl+Shift+T`, `Alt+1..4`)**:
-    1. **COSMIC Aurora** *(mặc định)* — Cột Miller 3 tầng, vòng Sunburst tỷ trọng nén 2 lớp (`iced::widget::canvas`) và biểu đồ tải 16 luồng CPU Rust.
-    2. **Obsidian Prism** — WGSL GPU Shader (`iced::widget::shader`), Bản đồ dung lượng Space Treemap tương tác click-to-filter, sóng thông lượng MB/s trực tiếp và trình xem mã `iced_highlighter`.
-    3. **Swiss Porcelain** — Giao diện sáng sứ tối giản, thanh phân bổ thành phần kho nén chạy suốt đỉnh và Filmstrip xem nhanh.
-    4. **Hyperion Vault** — Dual-Pane Commander hai khung song song, trục thao tác dọc, dải xác thực 32 khối AEAD 1 MiB và bảng lệnh nổi `Ctrl+K`.
+  - **4 Theme Preset *Sequoia Tactile Craft* & 4 Bố cục chuyển nóng (`Ctrl+Shift+T`, `Alt+1..4`)**:
+    1. **Sequoia** *(mặc định — Warm Terracotta `#CC6D44` + Bronze Slate `#6E7A8C` trên nền `#141312`)* — Cột Miller 3 tầng, vòng Sunburst tỷ trọng nén 2 lớp (`iced::widget::canvas`) và biểu đồ tải 16 luồng CPU Rust.
+    2. **Slate** — Phông nền WGSL tĩnh siêu nhẹ (`iced::widget::shader`, 0% GPU nhàn rỗi) + lưới kiến trúc `64px`, Bản đồ dung lượng Space Treemap tương tác click-to-filter, sóng thông lượng MB/s trực tiếp và trình xem mã `iced_highlighter`.
+    3. **Porcelain** *(Warm Porcelain Light `#F6F4F1` + Deep Terracotta `#B55830`)* — Giao diện sáng sứ ấm tối giản, thanh phân bổ thành phần kho nén chạy suốt đỉnh và Filmstrip xem nhanh.
+    4. **Bronze** — Dual-Pane Commander hai khung song song, trục thao tác dọc, dải xác thực 32 khối AEAD 1 MiB và bảng lệnh nổi `Ctrl+K`.
   - **Song ngữ Tiếng Việt & English (`VI/EN`)** chuyển đổi trực tiếp không cần khởi động lại.
 - **Lõi Rust đa nhân (`minpack-core`)**:
   - `.zip` (Deflate / Zstd đa luồng Rayon, WinZip AES-256, ghi đè header UTF-8 không nén lại `rewrite_zip_utf8`)
@@ -29,8 +29,9 @@
   - Tự kiểm tra nền theo chu kỳ 6 giờ (hoặc thủ công qua `Ctrl+K` / `mpk update`), xác thực chữ ký **Ed25519 (`latest.json.sig`)** với khóa công khai nhúng trong binary + kiểm tra song song **SHA-256 & BLAKE3** + khóa tên miền GitHub chính chủ.
   - Tự nhận diện chế độ **Bản cài đặt 1 tệp thuần Rust (`MinPack_X.Y.Z_x64-setup.exe`, 0 UAC)** hoặc **Portable Swap** (tự sao lưu `.bak`, xử lý khóa DLL Explorer qua `.old` và tự rollback nếu lỗi).
   - Lưu bền vững cấu hình người dùng (Theme, Layout, VI/EN, `autoCheckUpdates`, bản bỏ qua) tại `%APPDATA%\MinPack\settings.json`.
-- **Tích hợp Windows 11**:
-  - Hiệu ứng nền **Windows 11 Mica** (`window-vibrancy`), kéo-thả kho nén trực tiếp vào cửa sổ, CLI đa nhân `mpk.exe`, bộ cài đặt thuần Rust 1-file (`minpack-setup`), và Windows 11 Explorer Context Menu COM DLL (`minpack_shell_win.dll` thực thi `IExplorerCommand`).
+- **Kiến trúc Workspace 7 crate & Tích hợp Windows 11**:
+  - 7 crate độc lập: `minpack-shared` (cài đặt nguyên tử, swap tệp, registry Shell dùng chung), `minpack-core`, `minpack-updater`, `minpack-cli`, `minpack-shell-win`, `minpack-ui`, `minpack-setup`.
+  - Hiệu ứng nền **Windows 11 Mica** (`window-vibrancy` ở `minpack-ui`, DWM bo góc trực tiếp ở `minpack-setup`), kéo-thả kho nén trực tiếp vào cửa sổ, CLI đa nhân `mpk.exe`, bộ cài đặt thuần Rust 1-file (`minpack-setup`), và Windows 11 Explorer Context Menu COM DLL (`minpack_shell_win.dll` thực thi `IExplorerCommand`).
 
 ## Lệnh phát triển & Đóng gói (100% Pure Rust)
 

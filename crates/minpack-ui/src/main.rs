@@ -397,4 +397,28 @@ mod tests {
         assert!(app.unlock_password.is_empty());
         assert!(app.create_form.password.is_empty());
     }
+
+    #[test]
+    fn theme_preset_keys_roundtrip_and_accept_legacy_aliases() {
+        use crate::theme::ThemePreset;
+
+        assert_eq!(ThemePreset::default(), ThemePreset::Sequoia);
+        assert_eq!(ThemePreset::Sequoia.to_key(), "Sequoia");
+        assert_eq!(ThemePreset::Slate.to_key(), "Slate");
+        assert_eq!(ThemePreset::Porcelain.to_key(), "Porcelain");
+        assert_eq!(ThemePreset::Bronze.to_key(), "Bronze");
+
+        for preset in ThemePreset::ALL {
+            assert_eq!(ThemePreset::from_key(preset.to_key()), preset);
+        }
+
+        // Backward compatibility with legacy settings.json keys
+        assert_eq!(ThemePreset::from_key("CosmicAurora"), ThemePreset::Sequoia);
+        assert_eq!(ThemePreset::from_key("ObsidianPrism"), ThemePreset::Slate);
+        assert_eq!(
+            ThemePreset::from_key("SwissPorcelain"),
+            ThemePreset::Porcelain
+        );
+        assert_eq!(ThemePreset::from_key("HyperionVault"), ThemePreset::Bronze);
+    }
 }

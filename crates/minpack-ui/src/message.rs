@@ -125,7 +125,7 @@ pub enum Message {
     #[cfg(debug_assertions)]
     DemoArchiveReady(Result<PathBuf, String>),
 
-    // Local Filesystem Dual-Pane (Hyperion Vault)
+    // Local Filesystem Dual-Pane (Vault Bronze)
     PickLocalFolder(PaneSlot),
     NavigateLocalDir(PaneSlot, PathBuf),
     NavigateLocalParent(PaneSlot),
@@ -147,7 +147,7 @@ pub enum Message {
     TreemapClicked(String),
     SetEncoding(EncodingChoice),
 
-    // Zero-Extract RAM Preview & Swiss Filmstrip Thumbnails
+    // Zero-Extract RAM Preview & Warm Porcelain Filmstrip Thumbnails
     PreviewLoaded {
         request_id: u64,
         entry_path: String,

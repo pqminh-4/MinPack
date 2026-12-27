@@ -1,8 +1,8 @@
-//! Design system & 4 Native Iced 0.14 Theme Presets with true Windows 11 Mica translucency:
-//! 1. CosmicAurora   (COSMIC × Iced Dark Frosted)
-//! 2. ObsidianPrism  (Obsidian × Live WGSL Refraction)
-//! 3. SwissPorcelain (Braun × Crisp Light Editorial)
-//! 4. HyperionVault  (Dual-Pane Commander × Argon2id Gold)
+//! Design system & 4 Native Iced 0.14 Theme Presets (*Tactile Archive Studio — Sequoia Craft*):
+//! 1. Sequoia   (Warm Terracotta `#CC6D44` + Bronze Slate `#6E7A8C` on Dark Charcoal `#141312`)
+//! 2. Slate     (Bronze Slate Graphite + Warm Terracotta Secondary)
+//! 3. Porcelain (Warm Porcelain Light `#F6F4F1` + Deep Terracotta `#B55830`)
+//! 4. Bronze    (Vault Bronze Charcoal + Satin Bronze Gold + Dual-Pane Commander)
 
 use iced::gradient::Linear;
 use iced::widget::{button, container, scrollable, text_editor, text_input};
@@ -11,67 +11,72 @@ use iced::{Background, Border, Color, Gradient, Radians, Shadow, Theme, Vector};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ThemePreset {
     #[default]
-    CosmicAurora,
-    ObsidianPrism,
-    SwissPorcelain,
-    HyperionVault,
+    Sequoia,
+    Slate,
+    Porcelain,
+    Bronze,
 }
 
 impl ThemePreset {
-    pub const ALL: [Self; 4] = [
-        Self::CosmicAurora,
-        Self::ObsidianPrism,
-        Self::SwissPorcelain,
-        Self::HyperionVault,
-    ];
+    pub const ALL: [Self; 4] = [Self::Sequoia, Self::Slate, Self::Porcelain, Self::Bronze];
 
     pub fn next(self) -> Self {
         match self {
-            Self::CosmicAurora => Self::ObsidianPrism,
-            Self::ObsidianPrism => Self::SwissPorcelain,
-            Self::SwissPorcelain => Self::HyperionVault,
-            Self::HyperionVault => Self::CosmicAurora,
+            Self::Sequoia => Self::Slate,
+            Self::Slate => Self::Porcelain,
+            Self::Porcelain => Self::Bronze,
+            Self::Bronze => Self::Sequoia,
         }
     }
 
     pub fn name(self) -> &'static str {
         match self {
-            Self::CosmicAurora => "Sequoia Terracotta",
-            Self::ObsidianPrism => "Obsidian Slate",
-            Self::SwissPorcelain => "Warm Porcelain",
-            Self::HyperionVault => "Vault Bronze",
+            Self::Sequoia => "Sequoia Terracotta",
+            Self::Slate => "Bronze Slate",
+            Self::Porcelain => "Warm Porcelain",
+            Self::Bronze => "Vault Bronze",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Sequoia => "Sequoia",
+            Self::Slate => "Slate",
+            Self::Porcelain => "Porcelain",
+            Self::Bronze => "Bronze",
         }
     }
 
     pub fn to_key(self) -> &'static str {
         match self {
-            Self::CosmicAurora => "CosmicAurora",
-            Self::ObsidianPrism => "ObsidianPrism",
-            Self::SwissPorcelain => "SwissPorcelain",
-            Self::HyperionVault => "HyperionVault",
+            Self::Sequoia => "Sequoia",
+            Self::Slate => "Slate",
+            Self::Porcelain => "Porcelain",
+            Self::Bronze => "Bronze",
         }
     }
 
     pub fn from_key(key: &str) -> Self {
         match key {
-            "ObsidianPrism" => Self::ObsidianPrism,
-            "SwissPorcelain" => Self::SwissPorcelain,
-            "HyperionVault" => Self::HyperionVault,
-            _ => Self::CosmicAurora,
+            "Slate" | "ObsidianPrism" => Self::Slate,
+            "Porcelain" | "SwissPorcelain" => Self::Porcelain,
+            "Bronze" | "HyperionVault" => Self::Bronze,
+            "Sequoia" | "CosmicAurora" => Self::Sequoia,
+            _ => Self::Sequoia,
         }
     }
 
     pub fn default_layout(self) -> LayoutMode {
         match self {
-            Self::CosmicAurora => LayoutMode::MillerColumns,
-            Self::ObsidianPrism => LayoutMode::TreemapList,
-            Self::SwissPorcelain => LayoutMode::SwissEditorial,
-            Self::HyperionVault => LayoutMode::DualPane,
+            Self::Sequoia => LayoutMode::MillerColumns,
+            Self::Slate => LayoutMode::TreemapList,
+            Self::Porcelain => LayoutMode::SwissEditorial,
+            Self::Bronze => LayoutMode::DualPane,
         }
     }
 
     pub fn is_dark(self) -> bool {
-        !matches!(self, Self::SwissPorcelain)
+        !matches!(self, Self::Porcelain)
     }
 
     pub fn highlighter_theme(self) -> iced::highlighter::Theme {
@@ -90,26 +95,26 @@ impl ThemePreset {
     /// window background layers use refined alpha so desktop Mica shows through cleanly.
     pub fn palette_with_backdrop(self, translucent: bool) -> Palette {
         let mut p = match self {
-            // 1. Sequoia Terracotta (Default Dark — Warm Terracotta Amber + Bronze Slate)
-            Self::CosmicAurora => Palette {
-                window_bg: hex(0x121113),
-                topbar_bg: hex(0x181619),
-                subbar_bg: hex(0x151417),
-                sidebar_bg: hex(0x151417),
-                surface: rgba(27, 25, 29, 0.88),
-                surface_elevated: hex(0x232026),
-                card_bg: rgba(29, 27, 32, 0.86),
-                input_bg: rgba(16, 15, 18, 0.84),
-                border: rgba(255, 255, 255, 0.095),
-                border_subtle: rgba(255, 255, 255, 0.06),
-                text_primary: hex(0xF4F2EE),
-                text_secondary: hex(0xB5AFA8),
-                text_muted: hex(0x827C76),
-                accent: hex(0xE0864B),      // Warm Terracotta Amber
-                accent_alt: hex(0x7C92B0),  // Cool Bronze Slate
-                accent_soft: rgba(224, 134, 75, 0.16),
-                accent_border: rgba(224, 134, 75, 0.40),
-                accent_fg: hex(0x1D0E05),
+            // 1. Sequoia Terracotta (Default Dark — Warm Terracotta #CC6D44 + Bronze Slate #6E7A8C on #141312)
+            Self::Sequoia => Palette {
+                window_bg: hex(0x141312),
+                topbar_bg: hex(0x1B1917),
+                subbar_bg: hex(0x171614),
+                sidebar_bg: hex(0x171514),
+                surface: rgba(30, 28, 26, 0.88),
+                surface_elevated: hex(0x262320),
+                card_bg: rgba(32, 30, 28, 0.86),
+                input_bg: rgba(18, 17, 16, 0.86),
+                border: rgba(255, 250, 245, 0.10),
+                border_subtle: rgba(255, 250, 245, 0.065),
+                text_primary: hex(0xF5F2EE),
+                text_secondary: hex(0xB9B2AA),
+                text_muted: hex(0x888078),
+                accent: hex(0xCC6D44),     // Warm Terracotta
+                accent_alt: hex(0x6E7A8C), // Bronze Slate
+                accent_soft: rgba(204, 109, 68, 0.16),
+                accent_border: rgba(204, 109, 68, 0.44),
+                accent_fg: hex(0x141312),
                 success: hex(0x42C98A),
                 success_soft: rgba(66, 201, 138, 0.13),
                 warning: hex(0xE8B24A),
@@ -117,31 +122,31 @@ impl ThemePreset {
                 danger: hex(0xEC6A7A),
                 danger_soft: rgba(236, 106, 122, 0.14),
                 purple: hex(0xA492F2),
-                blue: hex(0x6D9FE8),
-                row_hover: rgba(255, 255, 255, 0.05),
-                statusbar_bg: hex(0x100F12),
+                blue: hex(0x6E7A8C),
+                row_hover: rgba(255, 250, 245, 0.05),
+                statusbar_bg: hex(0x11100F),
                 is_dark: true,
             },
-            // 2. Obsidian Slate (Neutral Graphite + Cool Steel Indigo)
-            Self::ObsidianPrism => Palette {
-                window_bg: hex(0x111216),
-                topbar_bg: hex(0x17181E),
-                subbar_bg: hex(0x14151B),
-                sidebar_bg: hex(0x131419),
-                surface: rgba(25, 27, 34, 0.86),
-                surface_elevated: hex(0x21242E),
-                card_bg: rgba(28, 30, 38, 0.86),
-                input_bg: rgba(15, 16, 21, 0.86),
-                border: rgba(255, 255, 255, 0.095),
-                border_subtle: rgba(255, 255, 255, 0.06),
+            // 2. Bronze Slate (Cool Graphite Slate + Warm Terracotta Secondary)
+            Self::Slate => Palette {
+                window_bg: hex(0x131518),
+                topbar_bg: hex(0x191C21),
+                subbar_bg: hex(0x16181D),
+                sidebar_bg: hex(0x15171C),
+                surface: rgba(26, 29, 36, 0.88),
+                surface_elevated: hex(0x222630),
+                card_bg: rgba(29, 32, 40, 0.86),
+                input_bg: rgba(16, 18, 22, 0.86),
+                border: rgba(240, 244, 252, 0.10),
+                border_subtle: rgba(240, 244, 252, 0.065),
                 text_primary: hex(0xF1F3F7),
-                text_secondary: hex(0xA9B1C2),
-                text_muted: hex(0x767F92),
-                accent: hex(0x8393F5),
-                accent_alt: hex(0x66A7E8),
-                accent_soft: rgba(131, 147, 245, 0.16),
-                accent_border: rgba(131, 147, 245, 0.40),
-                accent_fg: hex(0x0B0E1D),
+                text_secondary: hex(0xABB3C2),
+                text_muted: hex(0x7C8596),
+                accent: hex(0x8899B4),     // Satin Slate
+                accent_alt: hex(0xCC6D44), // Warm Terracotta
+                accent_soft: rgba(136, 153, 180, 0.16),
+                accent_border: rgba(136, 153, 180, 0.42),
+                accent_fg: hex(0x101318),
                 success: hex(0x42C98A),
                 success_soft: rgba(66, 201, 138, 0.13),
                 warning: hex(0xE8B24A),
@@ -149,30 +154,30 @@ impl ThemePreset {
                 danger: hex(0xEC6A7A),
                 danger_soft: rgba(236, 106, 122, 0.14),
                 purple: hex(0xB497F5),
-                blue: hex(0x66A7E8),
-                row_hover: rgba(255, 255, 255, 0.05),
-                statusbar_bg: hex(0x0F1014),
+                blue: hex(0x6E7A8C),
+                row_hover: rgba(240, 244, 252, 0.05),
+                statusbar_bg: hex(0x101215),
                 is_dark: true,
             },
-            // 3. Warm Porcelain (Light — Warm Alabaster + Deep Terracotta & Slate)
-            Self::SwissPorcelain => Palette {
-                window_bg: hex(0xF6F4EF),
-                topbar_bg: hex(0xFAF9F6),
-                subbar_bg: hex(0xF3F1EC),
-                sidebar_bg: hex(0xF2EFEA),
+            // 3. Warm Porcelain (Light — #F6F4F1 + Deep Terracotta #B55830 + Bronze Slate)
+            Self::Porcelain => Palette {
+                window_bg: hex(0xF6F4F1),
+                topbar_bg: hex(0xFAF8F5),
+                subbar_bg: hex(0xF1EEE9),
+                sidebar_bg: hex(0xF0EDE8),
                 surface: rgba(255, 255, 255, 0.90),
                 surface_elevated: hex(0xFFFFFF),
                 card_bg: rgba(255, 255, 255, 0.88),
-                input_bg: hex(0xEFECE6),
-                border: rgba(24, 22, 20, 0.11),
-                border_subtle: rgba(24, 22, 20, 0.07),
-                text_primary: hex(0x181716),
-                text_secondary: hex(0x4F4B47),
-                text_muted: hex(0x7D7770),
-                accent: hex(0xC2571A),      // Deep Terracotta
-                accent_alt: hex(0x365578),  // Cool Bronze Slate
-                accent_soft: rgba(194, 87, 26, 0.10),
-                accent_border: rgba(194, 87, 26, 0.30),
+                input_bg: hex(0xEDE9E3),
+                border: rgba(28, 24, 21, 0.11),
+                border_subtle: rgba(28, 24, 21, 0.07),
+                text_primary: hex(0x1A1816),
+                text_secondary: hex(0x524D48),
+                text_muted: hex(0x726C65),
+                accent: hex(0xB55830),     // Deep Warm Terracotta
+                accent_alt: hex(0x556275), // Deep Bronze Slate (from #6E7A8C)
+                accent_soft: rgba(181, 88, 48, 0.11),
+                accent_border: rgba(181, 88, 48, 0.34),
                 accent_fg: hex(0xFFFFFF),
                 success: hex(0x157A4B),
                 success_soft: rgba(21, 122, 75, 0.10),
@@ -181,31 +186,31 @@ impl ThemePreset {
                 danger: hex(0xBE2929),
                 danger_soft: rgba(190, 41, 41, 0.10),
                 purple: hex(0x6D3CD4),
-                blue: hex(0x255CC4),
-                row_hover: rgba(24, 22, 20, 0.045),
-                statusbar_bg: hex(0xFAF9F6),
+                blue: hex(0x556275),
+                row_hover: rgba(28, 24, 21, 0.045),
+                statusbar_bg: hex(0xFAF8F5),
                 is_dark: false,
             },
-            // 4. Vault Bronze (Deep Charcoal + Champagne Gold & Muted Plum)
-            Self::HyperionVault => Palette {
-                window_bg: hex(0x131210),
-                topbar_bg: hex(0x191714),
-                subbar_bg: hex(0x161412),
-                sidebar_bg: hex(0x151411),
-                surface: rgba(28, 26, 23, 0.88),
-                surface_elevated: hex(0x24211D),
-                card_bg: rgba(31, 28, 24, 0.86),
-                input_bg: rgba(17, 16, 14, 0.86),
-                border: rgba(255, 255, 255, 0.095),
-                border_subtle: rgba(255, 255, 255, 0.06),
+            // 4. Vault Bronze (Deep Charcoal Bronze + Satin Vault Gold & Bronze Slate)
+            Self::Bronze => Palette {
+                window_bg: hex(0x141311),
+                topbar_bg: hex(0x1B1915),
+                subbar_bg: hex(0x171512),
+                sidebar_bg: hex(0x161411),
+                surface: rgba(30, 27, 23, 0.88),
+                surface_elevated: hex(0x26221D),
+                card_bg: rgba(32, 29, 25, 0.86),
+                input_bg: rgba(18, 16, 14, 0.86),
+                border: rgba(255, 250, 242, 0.10),
+                border_subtle: rgba(255, 250, 242, 0.065),
                 text_primary: hex(0xF5F2EC),
                 text_secondary: hex(0xB9B2A7),
-                text_muted: hex(0x847D72),
-                accent: hex(0xDEAE48),
-                accent_alt: hex(0x9587E8),
-                accent_soft: rgba(222, 174, 72, 0.15),
-                accent_border: rgba(222, 174, 72, 0.40),
-                accent_fg: hex(0x1B1404),
+                text_muted: hex(0x888176),
+                accent: hex(0xD8A852),
+                accent_alt: hex(0x6E7A8C),
+                accent_soft: rgba(216, 168, 82, 0.16),
+                accent_border: rgba(216, 168, 82, 0.42),
+                accent_fg: hex(0x181308),
                 success: hex(0x42C98A),
                 success_soft: rgba(66, 201, 138, 0.13),
                 warning: hex(0xE8B24A),
@@ -213,9 +218,9 @@ impl ThemePreset {
                 danger: hex(0xEC6A7A),
                 danger_soft: rgba(236, 106, 122, 0.14),
                 purple: hex(0x9587E8),
-                blue: hex(0x6D9FE8),
-                row_hover: rgba(255, 255, 255, 0.05),
-                statusbar_bg: hex(0x100F0D),
+                blue: hex(0x6E7A8C),
+                row_hover: rgba(255, 250, 242, 0.05),
+                statusbar_bg: hex(0x11100E),
                 is_dark: true,
             },
         };
@@ -403,10 +408,16 @@ pub fn primary_button(p: Palette, radius: f32) -> impl Fn(&Theme, button::Status
             )
         };
         let (top, bottom) = match status {
-            button::Status::Hovered => (lift(p.accent, 0.05), lift(p.accent, -0.02)),
-            button::Status::Pressed => (lift(p.accent, -0.05), lift(p.accent, -0.10)),
+            button::Status::Hovered => (lift(p.accent, 0.06), lift(p.accent, 0.01)),
+            button::Status::Pressed => (lift(p.accent, -0.04), lift(p.accent, -0.08)),
             button::Status::Disabled => (with_alpha(p.accent, 0.38), with_alpha(p.accent, 0.38)),
-            _ => (lift(p.accent, 0.03), lift(p.accent, -0.04)),
+            _ => {
+                if p.is_dark {
+                    (lift(p.accent, 0.04), p.accent)
+                } else {
+                    (p.accent, lift(p.accent, -0.05))
+                }
+            }
         };
         let satin = Background::Gradient(Gradient::Linear(
             Linear::new(Radians(std::f32::consts::PI))

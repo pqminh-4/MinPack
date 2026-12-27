@@ -30,7 +30,7 @@ jobs:
       - name: Run Clippy (all workspace targets, warnings denied)
         run: cargo clippy --workspace --all-targets -- -D warnings
 
-      - name: Run Workspace Test Suite (all 6 crates)
+      - name: Run Workspace Test Suite (all 7 crates)
         run: cargo test --workspace
 
       - name: Validate Windows 11 Sparse AppxManifest.xml

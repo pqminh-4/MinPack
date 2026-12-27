@@ -1,7 +1,7 @@
 //! Frameless Native Iced 0.14 (`tiny-skia`) Installer & Maintenance Application.
 
 use crate::backdrop::{
-    AuroraBackdrop, AuroraProgressBar, ChromeGlyph, ChromeIcon, SpinnerIconHalo, StepStatusDot,
+    ChromeGlyph, ChromeIcon, SequoiaBackdrop, SequoiaProgressBar, SpinnerIconHalo, StepStatusDot,
     StepVisualState, SuccessHeroBadge,
 };
 use crate::engine::{
@@ -33,11 +33,16 @@ const FONT_SEMIBOLD: Font = Font {
 };
 
 fn decode_hero_icon() -> image::Handle {
-    let img = ::image::load_from_memory(HERO_ICON_PNG)
-        .expect("embedded hero PNG")
-        .to_rgba8();
-    let (w, h) = img.dimensions();
-    image::Handle::from_rgba(w, h, img.into_raw())
+    static HANDLE: std::sync::OnceLock<image::Handle> = std::sync::OnceLock::new();
+    HANDLE
+        .get_or_init(|| {
+            let img = ::image::load_from_memory(HERO_ICON_PNG)
+                .expect("embedded hero PNG")
+                .to_rgba8();
+            let (w, h) = img.dimensions();
+            image::Handle::from_rgba(w, h, img.into_raw())
+        })
+        .clone()
 }
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, mpsc};
@@ -96,6 +101,10 @@ pub enum Message {
     OpenInstalledFolder,
     FinishAndExit,
     RetryFromError,
+    #[cfg(debug_assertions)]
+    QaCaptureTrigger,
+    #[cfg(debug_assertions)]
+    QaScreenshotCaptured(window::Screenshot),
 }
 
 #[derive(Debug, Clone)]
@@ -110,6 +119,7 @@ pub struct SetupApp {
     lang: Lang,
     theme: SetupTheme,
     translucent: bool,
+    backdrop_cache: canvas::Cache,
     hero_handle: image::Handle,
 
     existing: Option<ExistingInstall>,
@@ -143,14 +153,14 @@ pub struct SetupApp {
 impl SetupApp {
     pub fn initial_height(args: &SetupArgs) -> f32 {
         let has_existing = detect_existing_install().is_some();
-        let extra = if has_existing { 36.0 } else { 0.0 };
+        let extra = if has_existing { 42.0 } else { 0.0 };
         match args.preview.as_deref() {
-            Some("expanded") => 580.0 + extra,
+            Some("expanded") => 606.0 + extra,
             Some("progress") => 430.0,
             Some("done") => 445.0,
             Some("uninstall") => 465.0,
             _ if args.uninstall => 465.0,
-            _ => 390.0 + extra,
+            _ => 396.0 + extra,
         }
     }
 
@@ -178,10 +188,14 @@ impl SetupApp {
                 }
             })
             .unwrap_or_else(Lang::detect);
-        let mut theme = if detect_system_prefers_light_theme() {
-            SetupTheme::SwissPorcelain
+        let mut theme = if args.qa_light {
+            SetupTheme::WarmPorcelain
+        } else if args.qa_capture.is_some() {
+            SetupTheme::SequoiaDark
+        } else if detect_system_prefers_light_theme() {
+            SetupTheme::WarmPorcelain
         } else {
-            SetupTheme::CosmicAurora
+            SetupTheme::SequoiaDark
         };
         let mut customize_expanded = false;
         let mut preview_mode = false;
@@ -236,7 +250,7 @@ impl SetupApp {
                     needs_self_cleanup_worker: false,
                 },
                 "uninstall" => {
-                    theme = SetupTheme::SwissPorcelain;
+                    theme = SetupTheme::WarmPorcelain;
                     Screen::UninstallConfirm
                 }
                 _ => Screen::Welcome,
@@ -270,6 +284,7 @@ impl SetupApp {
             lang,
             theme,
             translucent: false,
+            backdrop_cache: canvas::Cache::new(),
             hero_handle: decode_hero_icon(),
             existing,
             action,
@@ -295,10 +310,20 @@ impl SetupApp {
 
         let is_dark = app.theme.is_dark();
         let target_h = app.desired_height();
-        let boot_task = Task::batch([
+        let mut tasks = vec![
             win_chrome::apply_frameless_chrome(is_dark, Message::ChromeReady),
             resize_window(target_h),
-        ]);
+        ];
+        #[cfg(debug_assertions)]
+        if app.args.qa_capture.is_some() {
+            tasks.push(Task::perform(
+                async {
+                    tokio::time::sleep(Duration::from_millis(900)).await;
+                },
+                |_| Message::QaCaptureTrigger,
+            ));
+        }
+        let boot_task = Task::batch(tasks);
         (app, boot_task)
     }
 
@@ -324,11 +349,11 @@ impl SetupApp {
     fn desired_height(&self) -> f32 {
         match &self.screen {
             Screen::Welcome => {
-                let extra_banner = if self.existing.is_some() { 36.0 } else { 0.0 };
+                let extra_banner = if self.existing.is_some() { 42.0 } else { 0.0 };
                 if self.customize_expanded {
-                    580.0 + extra_banner
+                    606.0 + extra_banner
                 } else {
-                    390.0 + extra_banner
+                    396.0 + extra_banner
                 }
             }
             Screen::UninstallConfirm => 465.0,
@@ -356,11 +381,11 @@ impl SetupApp {
                 self.translucent = translucent;
                 Task::none()
             }
-            Message::DragWindow => window::oldest().then(|id| match id {
+            Message::DragWindow => window::latest().then(|id| match id {
                 Some(id) => window::drag(id),
                 None => Task::none(),
             }),
-            Message::MinimizeWindow => window::oldest().then(|id| match id {
+            Message::MinimizeWindow => window::latest().then(|id| match id {
                 Some(id) => window::minimize(id, true),
                 None => Task::none(),
             }),
@@ -371,12 +396,14 @@ impl SetupApp {
                 self.exit_cleanly(false)
             }
             Message::SystemEvent(ev) => {
-                if let Event::Keyboard(keyboard::Event::KeyPressed {
-                    key: keyboard::Key::Named(named),
-                    ..
-                }) = ev
-                {
-                    match named {
+                match ev {
+                    Event::Window(window::Event::Resized(_)) => {
+                        self.backdrop_cache.clear();
+                    }
+                    Event::Keyboard(keyboard::Event::KeyPressed {
+                        key: keyboard::Key::Named(named),
+                        ..
+                    }) => match named {
                         keyboard::key::Named::Escape => {
                             if !matches!(self.screen, Screen::Running { .. }) {
                                 return self.exit_cleanly(false);
@@ -388,7 +415,8 @@ impl SetupApp {
                             }
                         }
                         _ => {}
-                    }
+                    },
+                    _ => {}
                 }
                 Task::none()
             }
@@ -404,10 +432,12 @@ impl SetupApp {
             }
             Message::ToggleTheme => {
                 self.theme = self.theme.toggle();
+                self.backdrop_cache.clear();
                 win_chrome::apply_frameless_chrome(self.theme.is_dark(), Message::ChromeReady)
             }
             Message::ToggleCustomize => {
                 self.customize_expanded = !self.customize_expanded;
+                self.backdrop_cache.clear();
                 resize_window(self.desired_height())
             }
             Message::TargetDirChanged(v) => {
@@ -474,6 +504,7 @@ impl SetupApp {
             }
             Message::GoToUninstall => {
                 self.screen = Screen::UninstallConfirm;
+                self.backdrop_cache.clear();
                 resize_window(self.desired_height())
             }
             Message::StartInstall => {
@@ -497,6 +528,7 @@ impl SetupApp {
                             .insufficient_space_err(&format_bytes(req), &format_bytes(free)),
                         was_uninstall: false,
                     };
+                    self.backdrop_cache.clear();
                     return resize_window(self.desired_height());
                 }
                 let opts = InstallOptions {
@@ -612,6 +644,7 @@ impl SetupApp {
                 }
 
                 if resize_needed {
+                    self.backdrop_cache.clear();
                     resize_window(self.desired_height())
                 } else {
                     Task::none()
@@ -637,7 +670,29 @@ impl SetupApp {
                 } else {
                     Screen::Welcome
                 };
+                self.backdrop_cache.clear();
                 resize_window(self.desired_height())
+            }
+            #[cfg(debug_assertions)]
+            Message::QaCaptureTrigger => window::latest().then(|maybe_id| match maybe_id {
+                Some(id) => window::screenshot(id).map(Message::QaScreenshotCaptured),
+                None => iced::exit(),
+            }),
+            #[cfg(debug_assertions)]
+            Message::QaScreenshotCaptured(shot) => {
+                if let Some(ref out_path) = self.args.qa_capture {
+                    if let Some(parent) = out_path.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    if let Some(img) = ::image::RgbaImage::from_raw(
+                        shot.size.width,
+                        shot.size.height,
+                        shot.rgba.to_vec(),
+                    ) {
+                        let _ = img.save(out_path);
+                    }
+                }
+                iced::exit()
             }
         }
     }
@@ -681,6 +736,7 @@ impl SetupApp {
             }
         });
 
+        self.backdrop_cache.clear();
         resize_window(self.desired_height())
     }
 
@@ -708,9 +764,9 @@ impl SetupApp {
     pub fn view(&self) -> Element<'_, Message> {
         let p = self.theme.palette(self.translucent);
 
-        let bg = canvas(AuroraBackdrop {
+        let bg = canvas(SequoiaBackdrop {
             palette: p,
-            accent_phase: self.anim_phase,
+            cache: &self.backdrop_cache,
         })
         .width(Length::Fill)
         .height(Length::Fill);
@@ -741,7 +797,7 @@ impl SetupApp {
 
         let foreground = column![
             self.view_titlebar(p),
-            scrollable(body).width(Length::Fill).height(Length::Fill),
+            container(body).width(Length::Fill).height(Length::Fill),
         ]
         .width(Length::Fill)
         .height(Length::Fill);
@@ -1148,7 +1204,7 @@ impl SetupApp {
         .align_y(Alignment::Center)
         .width(Length::Fill);
 
-        let bar = canvas(AuroraProgressBar {
+        let bar = canvas(SequoiaProgressBar {
             progress: self.progress,
             phase: self.anim_phase,
             palette: p,
@@ -1543,7 +1599,7 @@ fn bullet_row<'a>(p: Palette, label: &'a str) -> Element<'a, Message> {
 }
 
 fn resize_window(height: f32) -> Task<Message> {
-    window::oldest().then(move |maybe_id| match maybe_id {
+    window::latest().then(move |maybe_id| match maybe_id {
         Some(id) => window::resize(id, Size::new(WINDOW_WIDTH, height)),
         None => Task::none(),
     })

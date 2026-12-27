@@ -1,4 +1,4 @@
-//! Welcome Screen with Animated WGSL Backdrop, Quick Archive/Vault Actions,
+//! Welcome Screen with Static Sequoia WGSL Backdrop, Quick Archive/Vault Actions,
 //! Clickable Recent Archives, and Debug-Only Sample Generator (hidden in release builds!).
 
 use crate::i18n::tr;
@@ -19,7 +19,7 @@ pub fn view_welcome<'a>(app: &'a MinPackApp) -> Element<'a, Message> {
     let p = app.palette();
     let t = tr(app.lang);
 
-    let bg_shader = shader(PrismBackdrop::new(app.shader_time, app.theme))
+    let bg_shader = shader(PrismBackdrop::new(app.theme))
         .width(Length::Fill)
         .height(Length::Fill);
 

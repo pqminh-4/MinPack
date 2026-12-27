@@ -1,4 +1,4 @@
-//! True Squarified Space Treemap (`iced::widget::canvas`) for Obsidian Prism.
+//! True Squarified Space Treemap (`iced::widget::canvas`) for MinPack Slate Treemap layout.
 //! - Uses Bruls-Huizing-van Wijk squarified strip packing for balanced aspect ratios
 //! - Clears hover cleanly on `CursorLeft`
 //! - Aggregates tail nodes beyond 11 blocks into an interactive `Other` bucket

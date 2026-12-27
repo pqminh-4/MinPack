@@ -26,7 +26,7 @@ pub fn windows_build_number() -> u32 {
 /// Applies native Windows 11 Mica (or Windows 10 Acrylic fallback) matching Dark/Light theme,
 /// and invokes `on_done(translucent)` so the UI adjusts `window_bg` alpha cleanly.
 pub fn apply_native_backdrop<M: Send + 'static>(is_dark: bool, on_done: fn(bool) -> M) -> Task<M> {
-    window::oldest().then(move |maybe_id| match maybe_id {
+    window::latest().then(move |maybe_id| match maybe_id {
         Some(id) => window::run(id, move |win| {
             #[cfg(target_os = "windows")]
             let translucent = {

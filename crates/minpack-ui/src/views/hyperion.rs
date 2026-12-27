@@ -1,4 +1,4 @@
-//! Layout 04 — Hyperion Vault (Real Dual-Pane Commander: Archive ↔ Local Folder / Archive,
+//! Layout 04 — Vault Bronze (Real Dual-Pane Commander: Archive ↔ Local Folder / Archive,
 //! Working Cross-Pane Transfer Axis, Real `.mpk` v2 AEAD Chunk Verification Strip).
 
 use crate::canvas::category_color;

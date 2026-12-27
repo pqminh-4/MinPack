@@ -1,9 +1,9 @@
-//! Custom Iced 0.14 `tiny-skia` Canvas primitives:
-//! - `AuroraBackdrop`: Translucent COSMIC Aurora / Swiss Porcelain frosted surface + ambient glow + hairline rim
-//! - `AuroraProgressBar`: Smooth cyan-to-cobalt gradient progress bar with shimmer highlight
-//! - `StepStatusDot`: Vector emerald checkmark / spinning cyan ring / muted pending ring
-//! - `SuccessHeroBadge`: Glowing radial emerald-cyan completion badge
-//! - `SpinnerIconHalo`: Spinning cyan aurora ring behind the app icon during installation
+//! Custom Iced 0.14 `tiny-skia` Canvas primitives (*Sequoia Tactile Craft*):
+//! - `SequoiaBackdrop`: Cached 2-tone diagonal Sequoia Dark / Warm Porcelain studio surface + hairline rim
+//! - `SequoiaProgressBar`: Warm Terracotta to Bronze Slate gradient progress bar with specular highlight
+//! - `StepStatusDot`: Vector emerald checkmark / spinning terracotta ring / muted pending ring
+//! - `SuccessHeroBadge`: Radial emerald completion badge (or crimson error badge)
+//! - `SpinnerIconHalo`: Spinning terracotta halo ring behind the app icon during installation
 
 use crate::theme::{Palette, hex, rgba};
 use iced::mouse;
@@ -11,13 +11,12 @@ use iced::widget::canvas::{self, Frame, Geometry, Path, Stroke, gradient};
 use iced::{Color, Point, Rectangle, Renderer, Size, Theme};
 use std::f32::consts::{PI, TAU};
 
-pub struct AuroraBackdrop {
+pub struct SequoiaBackdrop<'a> {
     pub palette: Palette,
-    #[allow(dead_code)]
-    pub accent_phase: f32,
+    pub cache: &'a canvas::Cache,
 }
 
-impl<M> canvas::Program<M> for AuroraBackdrop {
+impl<M> canvas::Program<M> for SequoiaBackdrop<'_> {
     type State = ();
 
     fn draw(
@@ -28,62 +27,63 @@ impl<M> canvas::Program<M> for AuroraBackdrop {
         bounds: Rectangle,
         _cursor: mouse::Cursor,
     ) -> Vec<Geometry> {
-        let mut frame = Frame::new(renderer, bounds.size());
-        let w = bounds.width;
-        let h = bounds.height;
+        let geom = self.cache.draw(renderer, bounds.size(), |frame| {
+            let w = bounds.width;
+            let h = bounds.height;
 
-        // 1. Calm 2-tone diagonal ambient wash (Sequoia Terracotta Dark / Warm Porcelain Light)
-        if self.palette.is_dark {
-            let base_grad = gradient::Linear::new(Point::ORIGIN, Point::new(w, h))
-                .add_stop(0.0, rgba(35, 25, 22, self.palette.base_bg.a))
-                .add_stop(0.48, self.palette.base_bg)
-                .add_stop(1.0, rgba(21, 24, 31, self.palette.base_bg.a));
-            frame.fill_rectangle(Point::ORIGIN, bounds.size(), base_grad);
-        } else {
-            let base_grad = gradient::Linear::new(Point::ORIGIN, Point::new(w, h))
-                .add_stop(0.0, rgba(249, 243, 236, self.palette.base_bg.a))
-                .add_stop(0.52, self.palette.base_bg)
-                .add_stop(1.0, rgba(238, 242, 248, self.palette.base_bg.a));
-            frame.fill_rectangle(Point::ORIGIN, bounds.size(), base_grad);
-        }
+            // 1. Calm 2-tone diagonal ambient wash (Sequoia Dark #141312 / Warm Porcelain #F6F4F1)
+            if self.palette.is_dark {
+                let base_grad = gradient::Linear::new(Point::ORIGIN, Point::new(w, h))
+                    .add_stop(0.0, rgba(36, 25, 21, self.palette.base_bg.a))
+                    .add_stop(0.48, self.palette.base_bg)
+                    .add_stop(1.0, rgba(22, 25, 30, self.palette.base_bg.a));
+                frame.fill_rectangle(Point::ORIGIN, bounds.size(), base_grad);
+            } else {
+                let base_grad = gradient::Linear::new(Point::ORIGIN, Point::new(w, h))
+                    .add_stop(0.0, rgba(249, 243, 238, self.palette.base_bg.a))
+                    .add_stop(0.52, self.palette.base_bg)
+                    .add_stop(1.0, rgba(237, 240, 246, self.palette.base_bg.a));
+                frame.fill_rectangle(Point::ORIGIN, bounds.size(), base_grad);
+            }
 
-        // 2. Subtle top divider below 42px custom titlebar
-        let divider = Path::line(Point::new(0.0, 42.0), Point::new(w, 42.0));
-        frame.stroke(
-            &divider,
-            Stroke::default()
-                .with_color(if self.palette.is_dark {
-                    rgba(255, 255, 255, 0.07)
-                } else {
-                    rgba(15, 23, 42, 0.07)
-                })
-                .with_width(1.0),
-        );
+            // 2. Subtle top divider below 42px custom titlebar
+            let divider = Path::line(Point::new(0.0, 42.0), Point::new(w, 42.0));
+            frame.stroke(
+                &divider,
+                Stroke::default()
+                    .with_color(if self.palette.is_dark {
+                        rgba(255, 250, 245, 0.075)
+                    } else {
+                        rgba(28, 24, 21, 0.075)
+                    })
+                    .with_width(1.0),
+            );
 
-        // 4. Crisp 1px inset hairline frame border
-        let border_rect = Path::rectangle(Point::new(0.5, 0.5), Size::new(w - 1.0, h - 1.0));
-        frame.stroke(
-            &border_rect,
-            Stroke::default()
-                .with_color(if self.palette.is_dark {
-                    rgba(255, 255, 255, 0.13)
-                } else {
-                    rgba(15, 23, 42, 0.11)
-                })
-                .with_width(1.0),
-        );
+            // 3. Crisp 1px inset hairline frame border
+            let border_rect = Path::rectangle(Point::new(0.5, 0.5), Size::new(w - 1.0, h - 1.0));
+            frame.stroke(
+                &border_rect,
+                Stroke::default()
+                    .with_color(if self.palette.is_dark {
+                        rgba(255, 250, 245, 0.13)
+                    } else {
+                        rgba(28, 24, 21, 0.11)
+                    })
+                    .with_width(1.0),
+            );
+        });
 
-        vec![frame.into_geometry()]
+        vec![geom]
     }
 }
 
-pub struct AuroraProgressBar {
+pub struct SequoiaProgressBar {
     pub progress: f32,
     pub phase: f32,
     pub palette: Palette,
 }
 
-impl<M> canvas::Program<M> for AuroraProgressBar {
+impl<M> canvas::Program<M> for SequoiaProgressBar {
     type State = ();
 
     fn draw(
@@ -317,7 +317,7 @@ impl<M> canvas::Program<M> for SpinnerIconHalo {
         frame.stroke(
             &Path::circle(c, r),
             Stroke::default()
-                .with_color(rgba(224, 134, 75, 0.22))
+                .with_color(rgba(204, 109, 68, 0.24))
                 .with_width(2.0),
         );
 
